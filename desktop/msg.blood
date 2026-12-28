@@ -110,7 +110,12 @@ fn State.on(mut s: State, move msg: Msg) {
         .ChatVulnerability { key, component, id } => s.chat_about_vulnerability(key, component, id)
         .Open(url) => {
             s.context = .None
-            s.deeds.push(.Open(url.clone()))
+            // An address may come from the AI or from a package, and macOS opens anything it
+            // is given: files, apps, its own settings.
+            if vigia.web_link(url) is .Some(l) { s.deeds.push(.Open(l.url.clone())) } else {
+                let said = s.t("It is not the address of a public web page, so it was not opened.")
+                s.notify(said, .Error)
+            }
         }
         .OpenContext { about, x, y } => {
             s.select(about)

@@ -2,7 +2,7 @@
 /// A note in brackets tells apart two messages that English writes with the same words.
 namespace vigia.desktop
 
-const ES: [(str, str); 609] = [
+const ES: [(str, str); 616] = [
     (" or ", " o ")
     (" · {count} could not be read", " · {count} no se han podido leer")
     (" · {count} failed", " · {count} con error")
@@ -612,4 +612,11 @@ const ES: [(str, str); 609] = [
     ("↑ ↓  or  K J", "↑ ↓  o  K J")
     ("Enter Full Screen", "Usar pantalla completa")
     ("You have not chosen an AI provider. Without one, this run finds what is installed and its known vulnerabilities, and leaves out the analysis.", "No has elegido un proveedor de IA. Sin él, esta ejecución encuentra qué hay instalado y sus vulnerabilidades conocidas, y deja fuera el análisis.")
+    ("Apply the AI's fix", "Aplicar el arreglo de la IA")
+    ("It is not the address of a public web page, so it was not opened.", "No es la dirección de una página web pública, así que no se ha abierto.")
+    ("Not a public web page: {url}", "No es una página web pública: {url}")
+    ("The AI proposed this command when it analyzed {name}, after reading pages anyone can write. vigia only lets it flip a known switch: make sure it is what you want.", "La IA propuso este comando al analizar {name}, tras leer páginas que cualquiera puede escribir. vigia solo le deja cambiar un ajuste conocido: comprueba que es lo que quieres.")
+    ("The AI says: {what}", "Según la IA: {what}")
+    ("The AI wrote this after reading pages anyone can write. vigia did not check it.", "La IA lo ha escrito tras leer páginas que cualquiera puede escribir. vigia no lo ha comprobado.")
+    ("Written by the AI", "Escrito por la IA")
 ]

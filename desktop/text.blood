@@ -137,6 +137,18 @@ fn Metrics.fitted(m: Metrics, t: Type, text: str, width: f32) -> str {
     if lines.is_empty() || lines[0].is_empty() { "" } else { lines[0][0].text.clone() }
 }
 
+/// `text` on one line, cut with an ellipsis where it starts.
+fn Metrics.fitted_end(m: Metrics, t: Type, text: str, width: f32) -> str {
+    if m.width(t, text) <= width { return text.clone() }
+    let from_: u64 = 0
+    while from_ < text.len() {
+        from_ += std.text.decode_char(text, from_).len
+        let kept = "…${text[from_..]}"
+        if m.width(t, kept) <= width { return kept }
+    }
+    "…"
+}
+
 test "long text is broken and cut where it ends" {
     let m = Metrics {}
     let words = "The quick brown fox jumps over the lazy dog"
@@ -146,6 +158,8 @@ test "long text is broken and cut where it ends" {
     let two = m.lines(.Ui, words, 100.0, 2, false)
     assert two.len() == 2 && two[1][0].text.ends_with("…")
     assert m.fitted(.Ui, "short", 100.0) == "short" && m.fitted(.Ui, words, 60.0).ends_with("…")
+    let host = m.fitted_end(.Ui, "nvd.nist.gov.security.advisories.evil.example", 120.0)
+    assert host.starts_with("…") && host.ends_with(".evil.example") && m.width(.Ui, host) <= 120.0 && m.fitted_end(.Ui, "short", 100.0) == "short"
 }
 
 test "code between backticks loses them" {

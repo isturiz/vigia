@@ -139,13 +139,15 @@ fn confirm_layer(s: State, mut v: ui.View<Msg>) {
     let .Some(c) = s.check(id) else { return }
     let .Some(fix) = c.check.fix else { return }
     let t = s.theme
-    let label = s.told_check(c.check, fix.label)
+    let label = s.fix_label(c.check, fix)
+    let by_ai: Option<str> = if c.check.origin is .Agent { component } { .Some(s.name_of(component)) } else { .None }
     let wide: f32 = 520.0
     dialog(s, mut v, "confirm-fix", s.f("{what}?", [("what", label.clone())]), s.headline(c.check, c.status), wide, .CancelFix) { mut v =>
         v.key(.Enter, ui.Mods {}, .ConfirmFix)
         paragraph(s, mut v, "words", .Caption, s.t("vigia will run this command, then check the setting again:"), t.muted, wide - 32.0)
         let paper = v.style(ui.Style { overlay: true, radius: 6.0, bg: .Some(rgb(t.layer2)) })
         v.col("command", ui.Box { pad: ui.Insets.all(10.0), style: paper }) { mut v => passage(s, mut v, "words", .Mono, fix.action.describe(), wide - 52.0) }
+        if by_ai is .Some(name) { paragraph(s, mut v, "by-ai", .Ui, s.f("The AI proposed this command when it analyzed {name}, after reading pages anyone can write. vigia only lets it flip a known switch: make sure it is what you want.", [("name", name)]), t.warning.fg, wide - 32.0) }
         v.row("acts", ui.Box { gap: 8.0, align: .Center, justify: .End }) { mut v =>
             button(s, mut v, Button { key: "cancel-fix", label: s.t("Cancel"), look: .Ghost, does: .CancelFix })
             button(s, mut v, Button { key: "confirm-fix-button", label: label.clone(), look: .Contrast, does: .ConfirmFix })

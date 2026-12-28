@@ -113,7 +113,8 @@ fn State.step_words(s: State, row: Row) -> (str, str) {
     if row is .Check(i) {
         let c = d.checks[i]
         let problem = s.headline(c.check, c.status)
-        return if c.check.fix is .Some(fix) { (s.told_check(c.check, fix.label), problem) } else { (problem, without_ticks(s.told_check(c.check, c.check.remediation))) }
+        let fix: Option<vigia.Fix> = if c.check.origin is .Builtin { c.check.fix.clone() } else { .None }
+        return if fix is .Some(f) { (s.fix_label(c.check, f), problem) } else { (problem, without_ticks(s.told_check(c.check, c.check.remediation))) }
     }
     let .Finding(i) = row else { return ("", "") }
     let f = d.findings[i]
@@ -146,10 +147,15 @@ priv fn step_row(s: State, mut v: ui.View<Msg>, row: Row, w: f32) {
     }
     let tag_w = if tag is .Some(p) { p.width(s) + 12.0 } else { 0.0 }
     let room = w - 28.0 - tag_w - STEP_END - 24.0
+    // Every verdict is in the words of the AI.
+    let by_ai = match row { .Check(i) => origin_of_check(d.checks[i].check.origin) is .Ai, _ => true }
     let g = open_row_to(s, mut v, "step:${about.key()}", "$title. $why", 11.0, .OpenInAttention(about.clone()))
     v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 2.0 }) { mut v =>
         say_in(s, mut v, "title", .UiStrong, title, t.text, room)
-        say_in(s, mut v, "why", .Caption, why, t.muted, room)
+        v.row("why-row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            if by_ai { symbol(mut v, Origin.Ai.icon(), 10.0, t.icon) }
+            say_in(s, mut v, "why", .Caption, why, t.muted, room - (if by_ai { 17.0 } else { 0.0 }))
+        }
     }
     v.space()
     if tag is .Some(p) { pill(s, mut v, "tag", p) }

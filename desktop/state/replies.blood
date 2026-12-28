@@ -230,7 +230,8 @@ priv fn State.event(mut s: State, event: vigia.Event) {
 /// The notification's text: the first item, and how many more there are.
 fn State.notice_body(s: State, notice: vigia.Notice) -> Option<str> {
     if notice.items.is_empty() { return .None }
-    let first = notice.items[0].subject.clone()
+    let subject = notice.items[0].subject.clone()
+    let first = if notice.items[0].by_ai { s.f("The AI says: {what}", [("what", subject)]) } else { subject }
     if notice.items.len() == 1 { return .Some(first) }
     .Some(s.f("{first} and {count} more", [("first", first), ("count", "${notice.items.len() - 1}")]))
 }

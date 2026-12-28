@@ -157,7 +157,7 @@ fn State.context_items(s: State) -> Vec<Item> {
             let .Some(c) = s.check(id) else { return items }
             if c.status is .Fail {
                 if c.check.fix is .Some(fix) {
-                    items.push(.Action { label: s.told_check(c.check, fix.label), keys: "", disabled: !idle, does: .Fix(id.clone()) })
+                    items.push(.Action { label: s.fix_label(c.check, fix), keys: "", disabled: !idle, does: .Fix(id.clone()) })
                     items.push(.Line)
                 }
             }

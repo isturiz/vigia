@@ -140,7 +140,7 @@ priv fn component_page(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) 
     if f.assessment is .Some(a) {
         // What the analysis concluded.
         let heading = if f.superseded() { s.f("Previous analysis, of {version}", [("version", a.version.clone())]) } else { s.t("Analysis") }
-        part(s, mut v, "analysis", heading, .Some(s.origin_pill(.Ai))) { mut v => prose(s, mut v, "summary", a.summary, w) }
+        part(s, mut v, "analysis", heading, .Some(s.ai_pill())) { mut v => prose(s, mut v, "summary", a.summary, w) }
     } else if !c.is_missing() {
         part(s, mut v, "analysis", s.t("Analysis"), .None) { mut v =>
             paragraph(s, mut v, "words", .Caption, s.t("Not analyzed yet. It is in the queue for the next runs, or use Re-analyze."), t.muted, w)
@@ -152,7 +152,7 @@ priv fn component_page(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) 
     part(s, mut v, "details", s.t("Details"), .None) { mut v => component_facts(s, mut v, f, w) }
     history_part(s, mut v, f, w)
     if f.assessment is .Some(a) {
-        if !a.sources.is_empty() { part(s, mut v, "sources", s.t("Sources"), .None) { mut v => links(s, mut v, "assessment", a.sources, w) } }
+        if !a.sources.is_empty() { part(s, mut v, "sources", s.t("Sources"), .Some(s.ai_pill())) { mut v => links(s, mut v, "assessment", a.sources, w) } }
     }
 }
 
@@ -270,7 +270,7 @@ priv fn used_fact(s: State, mut v: ui.View<Msg>, i: u64, usage: vigia.Usage, w: 
 priv fn triage_part(s: State, mut v: ui.View<Msg>, f: vigia.Finding, a: vigia.Assessment, w: f32) {
     if a.vulnerabilities.is_empty() { return }
     let t = s.theme
-    part(s, mut v, "triage", s.t("Vulnerabilities"), .None) { mut v =>
+    part(s, mut v, "triage", s.t("Vulnerabilities"), .Some(s.ai_pill())) { mut v =>
         card(s, mut v, "card") { mut v =>
             for i in 0..a.vulnerabilities.len() {
                 let x = a.vulnerabilities[i]
@@ -303,7 +303,7 @@ priv fn upgrade_part(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) {
     let advice: Option<vigia.UpgradeAssessment> = if f.assessment is .Some(a) { a.upgrade.clone() } else { .None }
     let way = f.upgrade_way()
     let target = if advice is .Some(u) { u.target_version.clone() } else if way.is_some() && c.latest_version is .Some(latest) { latest.clone() } else { return }
-    part(s, mut v, "upgrade", s.f("Upgrade to {target}", [("target", target.clone())]), .None) { mut v =>
+    part(s, mut v, "upgrade", s.f("Upgrade to {target}", [("target", target.clone())]), if advice.is_some() { .Some(s.ai_pill()) } else { .None }) { mut v =>
         if advice is .Some(u) { prose(s, mut v, "advice", u.recommendation, w) }
         if way is .Some(.Command(line)) {
             if c.installed_by() is .Some(by) {
@@ -559,7 +559,7 @@ priv fn check_page(s: State, mut v: ui.View<Msg>, c: vigia.CheckResult, w: f32) 
     facts.push((s.t("Last checked"), capitalize(s.ago(c.evaluated_at))))
     check_facts(s, mut v, facts, check.id, w)
     if c.status is .Fail && check.fix is .Some(fix) {
-        part(s, mut v, "fix", s.t("Fix"), .None) { mut v =>
+        part(s, mut v, "fix", s.t("Fix"), if check.origin is .Agent(_) { .Some(s.ai_pill()) } else { .None }) { mut v =>
             command_box(s, mut v, "copy-fix", fix.action.command(), w)
             if fix.action.other_shells() is .Some(other) { prose(s, mut v, "shells", s.f("That is for fish; in other shells, `{other}`.", [("other", other.clone())]), w) }
         }
@@ -582,7 +582,7 @@ priv fn State.check_actions(s: State, c: vigia.CheckResult, ignoring: bool) -> V
     if c.status is .Fail && c.check.fix is .Some(fix) {
         let busy = s.fixing == .Some(id.clone())
         all.push(Button {
-            key: "apply-fix", label: if busy { s.t("Applying…") } else { s.told_check(c.check, fix.label) }, look: .Contrast, busy, disabled: !s.can_act() || s.fixing.is_some(), does: .Fix(id.clone())
+            key: "apply-fix", label: if busy { s.t("Applying…") } else { s.fix_label(c.check, fix) }, look: .Contrast, busy, disabled: !s.can_act() || s.fixing.is_some(), does: .Fix(id.clone())
         })
     }
     all.push(Button {
@@ -604,6 +604,10 @@ priv fn by_hand(s: State, mut v: ui.View<Msg>, check: vigia.ConfigCheck, w: f32)
         v.row("title", ui.Box { min_h: 24.0, align: .Center }) { mut v =>
             say(mut v, .UiStrong, s.t(if check.fix.is_some() { "By hand" } else { "How to fix it" }), s.theme.text)
             v.space()
+            if check.origin is .Agent(_) {
+                pill(s, mut v, "tag", s.ai_pill())
+                gap(mut v, "after-tag", 8.0)
+            }
             button(s, mut v, Button { key: key.clone(), label: s.t(if s.just_copied(key) { "Copied" } else { "Copy" }), look: .Ghost, size: .Small, does: .Copy { key: key.clone(), words: remedy.clone() } })
         }
         prose(s, mut v, "remedy", remedy, w)
@@ -625,7 +629,7 @@ priv fn how_checked(s: State, mut v: ui.View<Msg>, check: vigia.ConfigCheck, w: 
         for i in 0..check.probes.len() { command_box(s, mut v, "copy-probe$i", check.probes[i].describe(), w) }
         if check.probes.len() > 1 { say(mut v, .Caption, s.t("It passes when any of these does."), s.theme.muted) }
     }
-    if !check.sources.is_empty() { part(s, mut v, "sources", s.t("Sources"), .None) { mut v => links(s, mut v, "check", check.sources, w) } }
+    if !check.sources.is_empty() { part(s, mut v, "sources", s.t("Sources"), if check.origin is .Agent(_) { .Some(s.ai_pill()) } else { .None }) { mut v => links(s, mut v, "check", check.sources, w) } }
 }
 
 // --- Ignored risks ---------------------------------------------------------------------------

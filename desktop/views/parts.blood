@@ -317,18 +317,30 @@ fn chat_about_vulnerability(s: State, mut v: ui.View<Msg>, place: str, component
         s.t("Copy this vulnerability, to paste in any AI chat"), .Ghost, 24.0, false, .ChatVulnerability { key: key.clone(), component: component.clone(), id: id.clone() })
 }
 
-/// A URL that opens in the browser.
+/// A URL that opens in the browser. Where it leads stands out from the rest of the address,
+/// and is never cut at its end: that is the part that says whose it is.
 fn link(s: State, mut v: ui.View<Msg>, key: str, url: str, w: f32) {
     let t = s.theme
-    let shown = url.strip_prefix("https://") ?? url.clone()
-    if shown.ends_with("/") { shown = shown[0..shown.len() - 1].clone() }
+    let .Some(l) = vigia.web_link(url) else {
+        paragraph(s, mut v, key, .Ui, s.f("Not a public web page: {url}", [("url", vigia.one_line(url))]), t.muted, w)
+        return
+    }
+    let (scheme, rest) = l.around_host()
+    if rest == "/" { rest = "" }
+    let host = s.metrics.fitted_end(.UiStrong, l.host, w - 20.0)
+    let before = if l.open { scheme } else { "" }
+    let room = w - 20.0 - s.metrics.width(.Ui, before) - s.metrics.width(.UiStrong, host) - 4.0
     let st = v.style(ui.Style { radius: 4.0, hover_bg: .Some(t.touched()), bg: .Some(ui.Color.clear()) })
-    let g = v.open_row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center, style: st })
-    press(mut v, url, 0, .Open(url.clone()))
-    say(mut v, .Ui, s.metrics.fitted(.Ui, shown, w - 20.0), t.accent_text)
+    let g = v.open_row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, style: st })
+    press(mut v, l.url, 0, .Open(l.url.clone()))
+    // Anyone on the way can read and change what is not `https`.
+    if before != "" { say(mut v, .Ui, before, t.warning.fg) }
+    say(mut v, .UiStrong, host, t.accent_text)
+    if rest != "" && room > 24.0 { say(mut v, .Ui, s.metrics.fitted(.Ui, rest, room), t.muted) }
+    gap(mut v, "before-arrow", 4.0)
     symbol(mut v, "arrow.up.right", 10.0, t.icon)
     v.end(move g)
-    listen(s, mut v, key, if shown.len() + 9 < url.len() || s.metrics.width(.Ui, shown) > w - 20.0 { url } else { "" }, .None)
+    listen(s, mut v, key, if host != l.host || s.metrics.width(.Ui, rest) > room { l.url.clone() } else { "" }, .None)
 }
 
 fn links(s: State, mut v: ui.View<Msg>, prefix: str, urls: Vec<str>, w: f32) {
@@ -406,6 +418,9 @@ fn State.check_pill(s: State, c: vigia.CheckResult) -> Pill {
 
 fn Origin.icon(o: Origin) -> str { if o is .Static { "shield" } else { "sparkles" } }
 fn State.explained(s: State, o: Origin) -> str { s.t(if o is .Static { "Found without AI: a vulnerability scanner or a built-in check" } else { "Found by the AI analysis" }) }
+
+/// That a text, a command or a link is in the words of the AI, as a tag.
+fn State.ai_pill(s: State) -> Pill { Pill { words: s.t("Written by the AI"), tint: s.theme.neutral, icon: Origin.Ai.icon(), help: s.t("The AI wrote this after reading pages anyone can write. vigia did not check it.") } }
 
 /// What found something, as a tag.
 fn State.origin_pill(s: State, o: Origin) -> Pill { Pill { words: s.t(if o is .Static { "Static" } else { "AI" }), tint: s.theme.neutral, icon: o.icon(), help: s.explained(o) } }

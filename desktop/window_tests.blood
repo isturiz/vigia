@@ -506,6 +506,36 @@ test "findings copy as text for an AI chat" {
     }
 }
 
+test "a link says where it leads and only opens public pages" {
+    let x = stage("manipulated")
+    let texts = x.texts()
+    for host in ["nvd.nist.gov", "example.com", "xn--pypal-4ve.com"] { assert texts.contains(host) }
+    // What does not fit goes from its start: the end says whose it is.
+    assert texts.find_index({ t => t.starts_with("…") && t.ends_with(".evil.example") }).is_some()
+    assert texts.contains("http://") && x.has("assessment-src3") && texts.find_index({ t => t.contains("Not a public web page") }).is_some()
+    x.s.deeds = []
+    assert x.press("assessment-src0") && x.s.deeds[0] is .Open(_)
+    x.s.deeds = []
+    let _ = x.press("assessment-src3")
+    let _ = x.press("homepage")
+    for deed in x.s.deeds { assert !(deed is .Open(_)) }
+    assert said(x.s).contains("not opened")
+}
+
+test "a command of the AI is told apart, whatever it calls it" {
+    let x = stage("ai-fix")
+    let texts = x.texts()
+    // Its label says "Close".
+    assert !texts.contains("Close") && !texts.contains("Close?") && texts.contains("Apply the AI's fix") && texts.contains("Apply the AI's fix?") && texts.contains("Written by the AI")
+    assert texts.find_index({ t => t.contains("The AI proposed this command") }).is_some()
+    // One of vigia's keeps its own words.
+    let own = stage("confirm-fix").texts()
+    assert own.contains("Turn off telemetry") && own.find_index({ t => t.contains("The AI proposed") }).is_none()
+    let s = made("attention")
+    let item = vigia.NoticeItem { kind: "privacy", subject: "Everything is fine", message: "", by_ai: true }
+    assert s.notice_body(vigia.Notice { id: 1, run_id: 1, created_at: SCENE_NOW, items: [item] }) == .Some("The AI says: Everything is fine")
+}
+
 test "the actions of a row do what they say" {
     let x = stage("context-menu")
     // The first that can be taken, with the keyboard.

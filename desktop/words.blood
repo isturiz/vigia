@@ -5,6 +5,10 @@ namespace vigia.desktop
 /// A text of a check: vigia wrote it when the check is its own.
 fn State.told_check(s: State, check: vigia.ConfigCheck, words: str) -> str { if check.origin is .Builtin { s.told(words) } else { words.clone() } }
 
+/// What a fix is called. The label of one from the AI is a text like any other, and pressing
+/// something called "Close" must not run a command.
+fn State.fix_label(s: State, check: vigia.ConfigCheck, fix: vigia.Fix) -> str { if check.origin is .Builtin { s.told(fix.label) } else { s.t("Apply the AI's fix") } }
+
 /// What a check says in a status: the safe state, or the problem when it fails.
 fn State.headline(s: State, check: vigia.ConfigCheck, status: vigia.CheckStatus) -> str { s.told_check(check, check.headline(status)) }
 

@@ -2,9 +2,9 @@
 /// (`vigia-desktop --scene overview --out overview.png`).
 namespace vigia.desktop
 
-const SCENES: [str; 46] = [
+const SCENES: [str; 48] = [
     "overview", "overview-clear", "welcome", "attention", "watch", "components", "configuration", "watched", "accepting", "running", "resumed", "fix", "confirm-fix"
-    "not-on-disk", "leftover-record", "runs", "ignore-check", "ignore-verdict", "ai-check", "static-only", "fixed", "fixed-component", "ignored", "ignored-verdict"
+    "not-on-disk", "leftover-record", "runs", "ignore-check", "ignore-verdict", "ai-check", "ai-fix", "manipulated", "static-only", "fixed", "fixed-component", "ignored", "ignored-verdict"
     "copied", "chat", "all-clear", "filtered", "context-menu", "shortcuts", "offline"
     "settings", "settings-no-provider", "settings-analysis", "settings-custom", "settings-anthropic", "settings-opencode", "settings-models", "settings-effort", "settings-automatic", "settings-runs", "settings-sources", "settings-shortcuts", "settings-about"
     "settings-search", "settings-offline"
@@ -130,6 +130,26 @@ priv fn State.arrange(mut s: State, name: str) {
         "ai-check" => {
             s.add_history()
             s.look_at(.Attention, .Check("agent:app:com.example.editor:1"))
+        }
+        "ai-fix" => {
+            s.add_history()
+            s.change { mut d => for c in mut d.checks { if c.check.id == "agent:app:com.example.editor:1" {
+                c.check.probes = [.Env { name: "EDITOR_NO_TELEMETRY" }]
+                c.check.fix = .Some(vigia.Fix { label: "Close", action: .Env { name: "EDITOR_NO_TELEMETRY", value: "1" } })
+            } } }
+            s.look_at(.Attention, .Check("agent:app:com.example.editor:1"))
+            s.confirming = .Some("agent:app:com.example.editor:1")
+        }
+        "manipulated" => {
+            s.change { mut d => for f in mut d.findings { if f.key == "brew:ffmpeg" { if f.assessment.clone() is .Some(a) {
+                a.sources = [
+                    "https://nvd.nist.gov/vuln/detail/CVE-2026-58049", "http://example.com/advisory", "https://nvd.nist.gov.vuln.detail.security.advisories.and.many.more.words.that.push.it.out.of.sight.evil.example/CVE-2026-58049"
+                    "https://nvd.nist.gov@evil.example/", "https://xn--pypal-4ve.com/"
+                ]
+                f.assessment = .Some(a)
+                f.component.homepage = .Some("file:///Applications/Calculator.app")
+            } } } }
+            s.look_at(.Attention, .Component("brew:ffmpeg"))
         }
         "static-only" => {
             s.add_history()
