@@ -1,5 +1,7 @@
 # vigia
 
+[![CI](https://github.com/isturiz/vigia/actions/workflows/ci.yml/badge.svg)](https://github.com/isturiz/vigia/actions/workflows/ci.yml)
+
 Tells you what on your Mac needs attention, and why: a local security analyzer for the
 software you have installed and how it is configured.
 
@@ -24,9 +26,8 @@ confirmed. In Spanish it is also a lookout.
 
 ## Install
 
-You need macOS 15 or later on Apple Silicon, the Xcode Command Line Tools,
-[Blood](https://blood-lang.org) and one AI provider (see [below](#ai-providers)). There are
-no binaries to download: it is built on your Mac.
+You need macOS 15 or later on Apple Silicon, the Xcode Command Line Tools and
+[Blood](https://blood-lang.org). There are no binaries to download: it is built on your Mac.
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh
@@ -38,6 +39,7 @@ scripts/install-desktop.sh    # ~/Applications/vigia.app
 
 vigia doctor                  # what it found: AI providers, package managers, service
 vigia service install         # answers in the background, with launchd
+vigia settings use claude     # or anthropic, or opencode: who analyzes, if you want it
 vigia run                     # the first run
 ```
 
@@ -113,9 +115,12 @@ runs until you ask.
 
 ## AI providers
 
+vigia does not choose one for you. Until you do, a run takes stock, scans and checks your
+settings, and leaves out the analysis.
+
 | Provider | What it uses | What it needs |
 |---|---|---|
-| `claude` (default) | Your [Claude Code](https://code.claude.com) plan | `claude`, signed in |
+| `claude` | Your [Claude Code](https://code.claude.com) plan | `claude`, signed in |
 | `anthropic` | Anthropic's API, paid per token | `vigia api-key set`; the key stays in the keychain |
 | `opencode` | Any account [OpenCode](https://opencode.ai) 2 has | `opencode auth login` |
 
@@ -126,8 +131,12 @@ vigia settings set agent.max_per_run 5
 ```
 
 Every analysis uses your plan or your money. `vigia runs` shows the tokens of each run,
-and the cost when the provider reports it. Without AI (`agent.enabled false`) the inventory,
-the scan and the built-in checks still work.
+and the cost when the provider reports it. `vigia settings set agent.enabled false` turns the
+analysis off and keeps your choice.
+
+With `claude`, vigia runs the Claude Code you installed, as it is, signed in by you: it never
+sees your credentials. [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance)
+say what your plan may be used for.
 
 ## What leaves your Mac
 
