@@ -91,7 +91,10 @@ pub struct ComponentDetail {
     pub checks: Vec<CheckResult>
 }
 
+/// What a run is asked to do. A field it does not know is refused: `dryRun` for `dry_run`
+/// would start a real one.
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
 pub struct RunRequest {
     /// Restrict the run to these component keys (cap ignored).
     pub only: Vec<str> = []
@@ -147,6 +150,7 @@ pub struct SettingsResponse {
 pub struct ModelsResponse { pub models: Vec<ModelInfo> }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields: true)
 pub struct ApiKeyRequest {
     pub provider: Provider
     /// Checked with the provider before it is saved in the keychain. No request ever
@@ -158,6 +162,7 @@ pub struct ApiKeyRequest {
 pub struct ChecksResponse { pub checks: Vec<CheckResult> }
 
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
 pub struct FixRequest { pub id: str }
 
 @derive(Eq, Show, std.Json)
