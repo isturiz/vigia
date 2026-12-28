@@ -233,7 +233,7 @@ pub fn work_apart(paths: Paths, tooling: Tooling, program: str) -> u8 needs { Sy
     let id = if order is .Run { order: run } { run.summary.id } else { 0 }
     provide { Runs.Told(id), Events.Told, Cleanup.Told, http.Client.Live, LocalHttp.Live } {
         provide { Halt.WithRun, Keychain.Login } {
-            provide { Analyst.Live(tooling, tooling.work_dir(), paths.opencode_config_dir()) } {
+            provide { Analyst.Live(tooling, tooling.work_dir(), paths.opencode_config_dir(), program) } {
                 scope {
                     let token = std.tasks.scope_token()
                     let waiting: Option<std.tasks.CancelToken> = if order is .Analyze { .. } { .Some(token) } else { .None }

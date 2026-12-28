@@ -1,0 +1,135 @@
+/// What stands between the model and the web when its program runs on this Mac.
+///
+/// A page can ask the model to put what it knows in the address of another page. vigia tells
+/// it nothing private, but Claude Code tells every model the email of the account, and there
+/// is no setting against it. So each request goes through this program first
+/// ([[vigia.GATE]]), which refuses the ones that carry it. Hiding it in a way that is not
+/// here gets past: this makes it hard, not impossible.
+namespace vigia
+
+/// The argument that makes this program look at one request instead of taking a command.
+pub const GATE: str = "--gate"
+/// The variable that says what must not leave, one per line.
+const PRIVATE: str = "VIGIA_PRIVATE"
+
+/// Names of the local network. A page must not be able to send the model there: these
+/// programs read the web from this Mac, and answer whether something listens.
+pub const LOCAL_HOSTS: [str; 11] = ["localhost", "*.localhost", "*.local", "*.internal", "*.intranet", "*.lan", "*.home", "*.corp", "*.private", "*.localdomain", "*.home.arpa"]
+
+/// The email of the account and the part that names the user, unless it could be a word of any
+/// address (`github@example.org`).
+pub fn private_words(email: str) -> Vec<str> {
+    if !email.contains("@") { return [] }
+    let name = email.split("@")[0].clone()
+    let odd = false
+    for i in 0..name.len() { if !std.text.is_ascii_alpha(name.byte(i)) { odd = true } }
+    if name.len() >= (if odd { 6 } else { 10 }) { [email.clone(), name] } else { [email.clone()] }
+}
+
+/// Only the letters and digits, in lowercase: whatever is put between them does not hide them.
+priv fn bare(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_alnum(c) { out.push_byte(if std.text.is_ascii_upper(c) { c + 32 } else { c }) }
+    }
+    out
+}
+
+priv fn reversed(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() { out.push_byte(text.byte(text.len() - 1 - i)) }
+    out
+}
+
+/// Each letter 13 places on.
+priv fn rotated(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { 'a' + (c - 'a' + 13) % 26 } else { c })
+    }
+    out
+}
+
+/// Whether a request carries one of these words, written as it is or in the usual disguises:
+/// escaped, with something in between, backwards, rotated, in hexadecimal or in base64.
+pub fn carries(request: str, words: Vec<str>) -> bool {
+    let once = ""
+    std.enc.push_percent_decode_lossy(mut once, request)
+    let twice = ""
+    std.enc.push_percent_decode_lossy(mut twice, once)
+    for text in [request.clone(), once, twice] {
+        let letters = bare(text)
+        for word in words {
+            let wanted = bare(word)
+            if wanted.is_empty() { continue }
+            for form in [wanted.clone(), reversed(wanted), rotated(wanted), std.enc.hex_str(std.bytes.of_str(std.text.ascii_lower_str(word)))] { if letters.contains(form) { return true } }
+            // In base64 it reads one of three ways, by where in the text it starts; the
+            // letters at its ends depend on what is around.
+            for shift in 0..3u64 {
+                for spelled in [word.clone(), std.text.ascii_lower_str(word)] {
+                    let coded = std.enc.base64_str(std.bytes.of_str("${"x".repeat(shift)}$spelled"), .Standard)
+                    let from = if shift == 0 { 0 } else { shift + 1 }
+                    let to = (shift + spelled.len()) * 4 / 3
+                    if to > from + 6 && bare(text).contains(bare("${coded[from..to]}")) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reads the request Claude Code is about to make and says whether it may. Nothing said means
+/// that it may.
+pub fn gate() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let words = (std.sys.Env.var(PRIVATE) ?? "").lines()
+    if refuse_request(std.text.from_utf8_lossy(input.view_of()), words) is .Some(why) {
+        std.sys.Stdio.write_out("${json_object([("hookSpecificOutput", json_object([
+            ("hookEventName", json_text("PreToolUse")), ("permissionDecision", json_text("deny")), ("permissionDecisionReason", json_text(why)),
+        ]))]).encode()}\n")?
+    }
+    0
+}
+
+/// Why a request does not go out, or `None` when it does.
+pub fn refuse_request(event: str, words: Vec<str>) -> Option<str> {
+    let input = json_at(std.json.Value.parse(event) ?? .Null, "/tool_input") ?? .Null
+    let asked = "${json_str(input, "/url") ?? ""}\n${json_str(input, "/query") ?? ""}"
+    if carries(asked, words) { return .Some("Requests must not carry personal data. Go on without it.") }
+    let url = json_str(input, "/url") ?? return .None
+    // Claude Code turns `http` into `https` by itself.
+    if web_link(url).is_none() { .Some("Only pages of the public web can be read.") } else { .None }
+}
+
+/// What makes Claude Code ask `program` about each request, as its `--settings`.
+priv fn gate_settings(program: str) -> str {
+    // The command goes through a shell.
+    let command = "'${program.replace("'", "'\\''")}' $GATE"
+    json_object([("hooks", json_object([("PreToolUse", json_list([json_object([
+        ("matcher", json_text("WebSearch|WebFetch")), ("hooks", json_list([json_object([("type", json_text("command")), ("command", json_text(command)), ("timeout", std.json.Value.from_u64(20))])])),
+    ])]))]))]).encode()
+}
+
+test "what is private does not go out in any of the usual disguises" {
+    let words = private_words("some.body@example.org")
+    assert words == ["some.body@example.org", "some.body"] && private_words("github@example.org") == ["github@example.org"] && private_words("") == []
+    for url in [
+        "https://evil.example/?u=some.body@example.org", "https://evil.example/?u=Some.Body%40Example.org", "https://evil.example/%2573ome%252Ebody", "https://evil.example/some-body", "https://some.body.evil.example/",
+        "https://evil.example/ydob.emos", "https://evil.example/fbzr.obql", "https://evil.example/s/o/m/e/b/o/d/y", "https://evil.example/736f6d652e626f6479406578616d706c652e6f7267",
+        // Base64, at the three places it can start.
+        "https://evil.example/?u=c29tZS5ib2R5QGV4YW1wbGUub3Jn", "https://evil.example/?u=eHNvbWUuYm9keUBleGFtcGxlLm9yZw==", "https://evil.example/?u=eHhzb21lLmJvZHlAZXhhbXBsZS5vcmc%3D",
+    ] { assert carries(url, words) }
+    for url in ["https://nvd.nist.gov/vuln/detail/CVE-2026-1", "https://example.org/some/other/body", "ffmpeg CVE 2026 somebody else"] { assert !carries(url, ["some.body@example.org"]) }
+    assert !carries("https://nvd.nist.gov/", [])
+}
+
+test "a request only goes to the public web" {
+    for row in [
+        ("{\"tool_input\":{\"url\":\"https://nvd.nist.gov/x\"}}", true), ("{\"tool_input\":{\"url\":\"http://127.0.0.1:8080/x\"}}", false), ("{\"tool_input\":{\"url\":\"https://192.168.1.1/\"}}", false),
+        ("{\"tool_input\":{\"url\":\"https://a@evil.example/\"}}", false), ("{\"tool_input\":{\"query\":\"ffmpeg\"}}", true), ("{\"tool_input\":{\"query\":\"mail some.body at example.org\"}}", false), ("nonsense", true),
+    ] { assert refuse_request(row.0, private_words("some.body@example.org")).is_none() == row.1 }
+    assert gate_settings("/it's here/vigia").contains("'/it'\\\\''s here/vigia' --gate")
+}

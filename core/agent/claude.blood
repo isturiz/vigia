@@ -1,17 +1,40 @@
 /// Claude Code in print mode (`claude -p`), signed in with the user's own plan.
 ///
 /// The process only gets WebSearch and WebFetch: no shell, no file access, no MCP servers,
-/// no user hooks or plugins, and an empty working directory. The prompt goes through stdin,
-/// and the answer must match [[vigia.OUTPUT_SCHEMA]].
+/// no user hooks or plugins, and an empty working directory. It is told as little of this
+/// Mac as Claude Code lets, and it cannot reach the local network: see `gate`. The prompt
+/// goes through stdin, and the answer must match [[vigia.OUTPUT_SCHEMA]].
 namespace vigia
 
 /// How long Claude Code may take to list its models.
 const LIST_SECONDS: u64 = 30
 
-pub fn claude_args(config: AgentConfig) -> Vec<str> {
+const WEB_TOOLS: str = "WebSearch,WebFetch"
+/// It takes the place of Claude Code's own, which is about working on a project and says
+/// where the user's home is.
+const CLAUDE_SYSTEM: str = "You are a security analyst. Follow the instructions in the user's message."
+
+/// What keeps Claude Code from telling the model about this Mac and its user: their notes and
+/// instructions, where it runs and on which system.
+const CLAUDE_QUIET: [(str, str); 3] = [("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"), ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"), ("CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO", "1")]
+
+/// Rules against reading pages of the local network. Claude Code reads an address in numbers,
+/// however it is written, before it compares it.
+priv fn local_rules() -> str {
+    let hosts: Vec<str> = ["0.*.*.*", "10.*.*.*", "127.*.*.*", "169.254.*.*", "192.168.*.*"]
+    for name in LOCAL_HOSTS { hosts.push(name.clone()) }
+    for i in 16..32u64 { hosts.push("172.$i.*.*") }
+    // Carrier-grade NAT, which VPNs use.
+    for i in 64..128u64 { hosts.push("100.$i.*.*") }
+    std.text.join(hosts.map { h => "WebFetch(domain:$h)" }, ",")
+}
+
+/// `program` is this one, which looks at each request.
+pub fn claude_args(config: AgentConfig, program: str) -> Vec<str> {
     let args: Vec<str> = [
-        "--print", "--model", config.model.clone(), "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch", "--permission-mode", "dontAsk",
-        "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "project", "--output-format", "json", "--json-schema", OUTPUT_SCHEMA.clone(),
+        "--print", "--model", config.model.clone(), "--tools", WEB_TOOLS.clone(), "--allowedTools", WEB_TOOLS.clone(), "--disallowedTools", local_rules(), "--permission-mode", "dontAsk",
+        "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "project", "--settings", gate_settings(program), "--system-prompt", CLAUDE_SYSTEM.clone(),
+        "--output-format", "json", "--json-schema", OUTPUT_SCHEMA.clone(),
     ]
     if config.effort is .Some(effort) {
         args.push("--effort")
@@ -24,16 +47,26 @@ priv fn claude_exec(config: AgentConfig, tooling: Tooling, args: Vec<str>, secon
     try { tooling.exec(config.claude, args, seconds)? } catch { _ => fail AnalyzeError.Process("${config.claude} not found; install Claude Code") }
 }
 
-priv fn claude_run(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str) -> Ended needs { System, Halt } fails { AnalyzeError } {
-    let command = claude_exec(config, tooling, claude_args(config), config.timeout_minutes * 60)?
+/// What `claude auth status` answers, or nothing at all.
+priv fn claude_account(config: AgentConfig, tooling: Tooling) -> std.json.Value needs { System, Halt } fails { AnalyzeError } {
+    let ended = try claude_exec(config, tooling, ["auth", "status"], 20)?.run()
+    if ended is .Ok(said) { std.json.Value.parse(said.stdout) ?? .Null } else { .Null }
+}
+
+priv fn claude_run(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str, program: str) -> Ended needs { System, Halt } fails { AnalyzeError } {
+    let account = claude_account(config, tooling)?
+    let command = claude_exec(config, tooling, claude_args(config, program), config.timeout_minutes * 60)?
+    let changes: Vec<(str, str)> = [(PRIVATE.clone(), std.text.join(private_words(json_str(account, "/email") ?? ""), "\n"))]
+    for quiet in CLAUDE_QUIET { changes.push((quiet.0.clone(), quiet.1.clone())) }
+    command.env = .Some(tooling.environment(tooling.env, changes))
     make_work_dir(work_dir)?
     command.cwd = work_dir.clone()
     command.stdin = .Some("$PROMPT\n${agent_input(job, config.language)}")
     try { command.run()? } catch { e => fail AnalyzeError.Process(e.message()) }
 }
 
-pub fn claude_analyze(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str) -> Analysis needs { System, Halt } fails { Failure } {
-    let ended = try { claude_run(job, config, tooling, work_dir)? } catch { e => fail Failure { error: e } }
+pub fn claude_analyze(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str, program: str) -> Analysis needs { System, Halt } fails { Failure } {
+    let ended = try { claude_run(job, config, tooling, work_dir, program)? } catch { e => fail Failure { error: e } }
     if ended.stdout.trim().is_empty() { fail Failure { error: .Process(ended.failure()) } }
     parse_envelope(ended.stdout)?
 }

@@ -170,6 +170,9 @@ pub fn main() -> u8 {
         if args.len() == 1 && args[0] == vigia.APART {
             return try { apart()? } catch { _ => 1 }
         }
+        if args.len() == 1 && args[0] == vigia.GATE {
+            return try { vigia.gate()? } catch { _ => 1 }
+        }
         let command = try { cli.parse_versioned<Command>("vigia", vigia.VERSION, std.os.args())? } catch { usage => return cli.report(usage) }
         try {
             dispatch(command)?

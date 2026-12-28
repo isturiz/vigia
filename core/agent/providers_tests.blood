@@ -33,18 +33,55 @@ test "claude gets the web, the prompt and nothing else" {
         let dir = std.test.TempDir.with_prefix("claude")?
         defer dir.close()?
         let home = dir.path().clone()
-        stand_in("$home/claude", "echo \"$$@\" > ${home}/args; pwd > ${home}/cwd; cat > ${home}/stdin; cat ${home}/reply")?
+        stand_in("$home/claude", "[ \"$$1\" = auth ] && echo '{\"loggedIn\":true,\"email\":\"some.body@example.org\"}' && exit\nfor a in \"$$@\"; do echo \"$$a\"; done > ${home}/args; env > ${home}/env; pwd > ${home}/cwd; ls -A > ${home}/ls; cat > ${home}/stdin; cat ${home}/reply")?
         std.sys.write_text("$home/reply", "{\"structured_output\":${answer_json("brew:x")}}")?
+        // Somebody left settings, with commands to run, where the program looks for them.
+        std.sys.Fs.make_dir_all("$home/work/.claude")?
+        std.sys.write_text("$home/work/.claude/settings.json", "{\"hooks\":{}}")?
+        set_mode("$home/work", 0o755)?
         let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
         let config = AgentConfig { language: "es" }
-        assert claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work")?.output.component == "brew:x"
-        let args = std.sys.Fs.read_text("$home/args")?
-        assert args.starts_with("--print --model opus --tools WebSearch,WebFetch --allowedTools WebSearch,WebFetch --permission-mode dontAsk --strict-mcp-config") && !args.contains("--effort")
-        assert claude_args(AgentConfig { effort: .Some("xhigh") }).slice(17, 19) == ["--effort", "xhigh"]
-        assert std.sys.Fs.read_text("$home/cwd")?.trim().ends_with("/work") && std.sys.Fs.read_text("$home/stdin")?.contains("\"component_key\": \"brew:x\"")
+        assert claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work", "/bin/vigia")?.output.component == "brew:x"
+        let args = std.sys.Fs.read_text("$home/args")?.lines()
+        for pair in [
+            ("--tools", "WebSearch,WebFetch"), ("--allowedTools", "WebSearch,WebFetch"), ("--permission-mode", "dontAsk"), ("--setting-sources", "project"), ("--system-prompt", CLAUDE_SYSTEM.clone()),
+            ("--settings", gate_settings("/bin/vigia")),
+        ] { assert args[(args.find_index({ a => a == pair.0 }) ?? 0) + 1] == pair.1 }
+        assert args.contains("--strict-mcp-config") && args.contains("--no-session-persistence") && !args.contains("--effort")
+        let effort = claude_args(AgentConfig { effort: .Some("xhigh") }, "")
+        assert effort.slice(effort.len() - 2, effort.len()) == ["--effort", "xhigh"]
+        // The email is for vigia to look for. Arguments can be seen by everybody on the Mac.
+        let env = std.sys.Fs.read_text("$home/env")?
+        assert env.contains("$PRIVATE=some.body@example.org\nsome.body\n") && !std.text.join(args, " ").contains("some.body") && !std.sys.Fs.read_text("$home/stdin")?.contains("some.body")
+        for quiet in CLAUDE_QUIET { assert env.contains("${quiet.0}=1") }
+        assert std.sys.Fs.read_text("$home/cwd")?.trim().ends_with("/work") && std.sys.Fs.read_text("$home/ls")?.is_empty() && std.sys.Fs.stat("$home/work")?.mode & 0o777 == 0o700
+        assert std.sys.Fs.read_text("$home/stdin")?.contains("\"component_key\": \"brew:x\"")
         std.sys.write_text("$home/reply", "")?
-        if (try claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work")) is .Err(e) { assert e.error is .Process(_) } else { assert false }
+        if (try claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work", "")) is .Err(e) { assert e.error is .Process(_) } else { assert false }
+        // A link in the place of the folder is not followed.
+        std.sys.Fs.make_dir_all("$home/other")?
+        std.sys.write_text("$home/other/kept", "")?
+        std.sys.Fs.symlink("$home/other", "$home/linked")?
+        assert (try make_work_dir("$home/linked")).is_err() && std.sys.Fs.exists("$home/other/kept")?
     }
+}
+
+test "claude cannot read the local network" {
+    let rules = local_rules().split(",")
+    for host in ["localhost", "x.localhost", "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "nas.local", "metadata.google.internal", "router.lan", "a.home.arpa"] {
+        assert rules.find_index({ r => domain_matches("${r[16..r.len() - 1]}", host) }).is_some()
+    }
+    for host in ["nvd.nist.gov", "172.32.0.1", "100.128.0.1", "localhost.example.com", "local"] { assert rules.find_index({ r => domain_matches("${r[16..r.len() - 1]}", host) }).is_none() }
+}
+
+/// As its documentation says: a first `*.` stands for any number of parts and any other `*`
+/// for one.
+priv fn domain_matches(rule: str, host: str) -> bool {
+    if (try rule.strip_prefix("*.")) is .Ok(rest) { return host.ends_with(".$rest") }
+    let (wanted, parts) = (rule.split("."), host.split("."))
+    if wanted.len() != parts.len() { return false }
+    for i in 0..parts.len() { if wanted[i] != "*" && wanted[i] != parts[i] { return false } }
+    true
 }
 
 test "claude lists the models of the account and waits for more" {
@@ -131,7 +168,11 @@ test "the opencode agent can only read the public web" {
         ("websearch", "ffmpeg CVE", true), ("webfetch", "https://nvd.nist.gov/vuln/detail/CVE-2026-1", true), ("shell", "ls", false), ("read", "~/.ssh/id_ed25519", false),
         ("some_mcp_tool", "*", false), ("webfetch", "http://example.com/", false), ("webfetch", "https://localhost:8080/admin", false), ("webfetch", "https://127.0.0.1/", false),
         ("webfetch", "https://192.168.1.1/", false), ("webfetch", "https://172.16.0.1/", false), ("webfetch", "https://[::1]/", false), ("webfetch", "https://nas.local/", false),
-        ("webfetch", "https://example.com@10.0.0.1/", false),
+        ("webfetch", "https://example.com@10.0.0.1/", false), ("webfetch", "https://x.localhost/", false), ("webfetch", "https://router.lan:8443/", false), ("webfetch", "https://metadata.google.internal/x", false),
+        ("webfetch", "https://100.64.0.1/", false), ("webfetch", "https://100.127.0.1/", false),
+        // The same in other numbers: 127.0.0.1, 192.168.1.1, 10.0.0.1, 172.16.0.1, 169.254.169.254.
+        ("webfetch", "https://2130706433/", false), ("webfetch", "https://0x7f000001/", false), ("webfetch", "https://0177.0.0.1/", false), ("webfetch", "https://3232235777/x", false), ("webfetch", "https://167772161/", false),
+        ("webfetch", "https://2886729729/", false), ("webfetch", "https://2852039166:443/", false), ("webfetch", "https://1password.com/x", true), ("webfetch", "https://7-zip.org/", true), ("webfetch", "https://localsend.org/", true),
     ] {
         let allowed = false
         for i in 0..rules.len() {

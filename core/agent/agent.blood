@@ -127,7 +127,18 @@ pub fn agent_input(job: Job, language: str) -> str needs { std.sys.Clock } {
     "<input>\n${plain_json(std.json.encode_pretty(input)).replace("<", "\\u003c")}\n</input>\n"
 }
 
-/// Creates the empty directory a provider's program runs in.
+/// Leaves ready the directory a provider's program runs in: ours, closed to everybody else and
+/// empty. These programs take settings, and commands to run, from the files they find there,
+/// and without `TMPDIR` it is in a folder where anyone can write.
 pub fn make_work_dir(dir: str) needs { std.sys.Fs } fails { AnalyzeError } {
-    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail AnalyzeError.Process("cannot create $dir: ${describe(kind)}") }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail AnalyzeError.Process("$dir is not a folder") }
+        // Only its owner can.
+        set_mode(dir, PRIVATE_DIR)?
+        for entry in std.sys.Fs.list(dir)? { std.sys.Fs.remove_tree(std.path.join(dir, entry.name))? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail AnalyzeError.Process("cannot prepare $dir: ${describe(kind)}")
+        _ => ?
+    }
 }

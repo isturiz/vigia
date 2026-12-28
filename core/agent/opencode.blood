@@ -33,9 +33,12 @@ pub fn opencode_config() -> str {
     let rules: Vec<std.json.Value> = [opencode_rule("*", "*", "deny"), opencode_rule("websearch", "*", "allow"), opencode_rule("webfetch", "https://*", "allow")]
     // OpenCode fetches pages from this machine: a hostile page must not be able to send it
     // to the local network.
-    for host in ["localhost*", "*.local", "*.local/*", "*.local:*", "127.*", "0.*", "10.*", "169.254.*", "172.1?.*", "172.2?.*", "172.3?.*", "192.168.*", "[*", "*@*"] {
-        rules.push(opencode_rule("webfetch", "https://$host", "deny"))
-    }
+    let hosts: Vec<str> = ["0*", "10.*", "127.*", "169.254.*", "172.1?.*", "172.2?.*", "172.3?.*", "192.168.*", "100.6?.*", "100.7?.*", "100.8?.*", "100.9?.*", "100.1??.*", "[*", "*@*"]
+    // In a single number: 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12 and
+    // 192.168.0.0/16 (and a bit around them) start with these digits.
+    for digits in ["16???????", "17???????", "18???????", "213???????", "214???????", "285???????", "288???????", "3232??????"] { for end in ["", "/*", ":*"] { hosts.push("$digits$end") } }
+    for name in LOCAL_HOSTS { for end in ["", "/*", ":*"] { hosts.push("$name$end") } }
+    for host in hosts { rules.push(opencode_rule("webfetch", "https://$host", "deny")) }
     let agent = json_object([
         ("mode", json_text("primary")), ("description", json_text("Security analysis for vigia")),
         ("system", json_text("You are a security analyst. Follow the instructions in the user's message.")), ("permissions", json_list(move rules)),
