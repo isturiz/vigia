@@ -29,7 +29,7 @@ pub struct OpencodeDirs {
 }
 
 /// vigia's whole OpenCode configuration. The last rule that matches wins.
-pub fn opencode_config() -> str {
+pub fn opencode_config(limits: Option<Limits>) -> str {
     let rules: Vec<std.json.Value> = [opencode_rule("*", "*", "deny"), opencode_rule("websearch", "*", "allow"), opencode_rule("webfetch", "https://*", "allow")]
     // OpenCode fetches pages from this machine: a hostile page must not be able to send it
     // to the local network.
@@ -39,13 +39,14 @@ pub fn opencode_config() -> str {
     for digits in ["16???????", "17???????", "18???????", "213???????", "214???????", "285???????", "288???????", "3232??????"] { for end in ["", "/*", ":*"] { hosts.push("$digits$end") } }
     for name in LOCAL_HOSTS { for end in ["", "/*", ":*"] { hosts.push("$name$end") } }
     for host in hosts { rules.push(opencode_rule("webfetch", "https://$host", "deny")) }
-    let agent = json_object([
+    let agent: Vec<(str, std.json.Value)> = [
         ("mode", json_text("primary")), ("description", json_text("Security analysis for vigia")),
         ("system", json_text("You are a security analyst. Follow the instructions in the user's message.")), ("permissions", json_list(move rules)),
-    ])
+    ]
+    if limits is .Some(l) { agent.push(("steps", std.json.Value.from_u64(l.steps))) }
     json_object([
         ("update", json_text("disable")), ("share", json_text("disabled")), ("snapshots", .Bool(false)), ("default_agent", json_text("vigia")),
-        ("agents", json_object([("vigia", agent)])),
+        ("agents", json_object([("vigia", json_object(agent))])),
     ]).encode()
 }
 
@@ -54,10 +55,10 @@ priv fn opencode_rule(action: str, resource: str, effect: str) -> std.json.Value
 }
 
 /// A process that sees vigia's configuration instead of the user's.
-priv fn opencode_exec(config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs, args: Vec<str>, seconds: u64) -> Exec needs { std.sys.Fs } fails { AnalyzeError } {
+priv fn opencode_exec(config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs, limits: Option<Limits>, args: Vec<str>, seconds: u64) -> Exec needs { std.sys.Fs } fails { AnalyzeError } {
     let command = try { tooling.exec(config.opencode, args, seconds)? } catch { _ => fail AnalyzeError.of(.NotInstalled, "${config.opencode} not found; install OpenCode") }
     command.env = .Some(tooling.environment(tooling.env, [
-        ("OPENCODE_CONFIG_DIR", dirs.config.clone()), ("OPENCODE_CONFIG_CONTENT", opencode_config()), ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
+        ("OPENCODE_CONFIG_DIR", dirs.config.clone()), ("OPENCODE_CONFIG_CONTENT", opencode_config(limits)), ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
         ("OPENCODE_DISABLE_CLAUDE_CODE", "1"), ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
     ]))
     command.cwd = dirs.work.clone()
@@ -72,7 +73,7 @@ priv fn random_token() -> str needs { std.sys.Random } fails { AnalyzeError } {
     "${std.enc.hex_32(hash.finish())[..40]}"
 }
 
-pub fn opencode_analyze(job: Job, config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs) -> Analysis needs { System, Halt, std.Log, Cleanup } fails { Failure } {
+pub fn opencode_ask<T: std.Json>(question: Question, config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs) -> Reply<T> needs { System, Halt, std.Log, Cleanup } fails { Failure } {
     // An id of vigia's choosing, so that the session can be deleted however the analysis
     // ends: done, out of time or cancelled.
     let session = try {
@@ -83,24 +84,24 @@ pub fn opencode_analyze(job: Job, config: AgentConfig, tooling: Tooling, dirs: O
     let model = config.model.trim()
     if config.effort is .Some(effort) { model.push("#$effort") }
     // Naming the session spares the model call that would do it.
-    let args: Vec<str> = ["run", "--standalone", "--format", "json", "--archived", "--agent", "vigia", "--model", model, "--title", "vigia: ${job.item.key}", "--session", session.clone()]
+    let args: Vec<str> = ["run", "--standalone", "--format", "json", "--archived", "--agent", "vigia", "--model", model, "--title", "vigia: ${question.subject}", "--session", session.clone()]
     let deadline = std.sys.Clock.now() + config.timeout_minutes * 60 * SECOND
     let used = Usage {}
-    let prompt = "$PROMPT\n$HOW_TO_ANSWER\n<schema>\n$OUTPUT_SCHEMA\n</schema>\n\n${agent_input(job, config.language)}"
+    let prompt = "${question.instructions}\n$HOW_TO_ANSWER\n<schema>\n${question.schema}\n</schema>\n\n${question.input}"
     let corrected = false
     let result = loop {
         let left = if deadline > std.sys.Clock.now() { (deadline - std.sys.Clock.now()) / SECOND + 1 } else { 1 }
         let said = Transcript {}
         let answer = try {
-            let command = opencode_exec(config, tooling, dirs, args, left)?
-            said.follow(command, prompt)?
+            let command = opencode_exec(config, tooling, dirs, question.limits, args, left)?
+            said.follow<T>(command, prompt)?
         }
         used.add(said.usage)
         if answer is .Err(e) {
             if e.kind is .BadAnswer {
                 if !corrected {
                     let why = e.detail.clone()
-                    std.Log.debug("${job.item.key}: answer sent back: $why")
+                    std.Log.debug("${question.subject}: answer sent back: $why")
                     corrected = true
                     prompt = "That is not a valid answer: $why\n\n$HOW_TO_ANSWER Send the whole object again, corrected."
                     continue
@@ -110,10 +111,10 @@ pub fn opencode_analyze(job: Job, config: AgentConfig, tooling: Tooling, dirs: O
         break answer
     }
     // Killed halfway, its private server takes a moment to notice.
-    if (try opencode_exec(config, tooling, dirs, ["session", "delete", "--standalone", session], 30)) is .Ok(delete) { Cleanup.later(delete, if result.is_ok() { 0 } else { 4 }) }
+    if (try opencode_exec(config, tooling, dirs, .None, ["session", "delete", "--standalone", session], 30)) is .Ok(delete) { Cleanup.later(delete, if result.is_ok() { 0 } else { 4 }) }
     let usage: Option<Usage> = if used.is_empty() { .None } else { .Some(used) }
-    match result {
-        .Ok(output) => Analysis { output: output.clone(), model: .None, usage }
+    match move result {
+        .Ok(answer) => Reply { answer: move answer, model: .None, usage }
         .Err(e) => fail Failure { error: e.clone(), usage }
     }
 }
@@ -150,7 +151,7 @@ priv fn opencode_problem(error: std.json.Value) -> AnalyzeError {
 
 /// Runs the command to its end, reading every line as it comes: what it used before running
 /// out of time is not lost.
-priv fn Transcript.follow(mut t: Transcript, command: Exec, prompt: str) -> AgentOutput needs { System, Halt } fails { AnalyzeError } {
+priv fn Transcript.follow<T: std.Json>(mut t: Transcript, command: Exec, prompt: str) -> T needs { System, Halt } fails { AnalyzeError } {
     let ended = try {
         let session = Session.open(command)?
         let read = try t.listen(mut session, prompt)
@@ -173,7 +174,7 @@ priv fn Transcript.follow(mut t: Transcript, command: Exec, prompt: str) -> Agen
     }
     if t.error is .Some(why) { fail why.clone() }
     if !ended.success() { fail AnalyzeError.of(.Other, ended.failure()) }
-    parse_answer(t.text)?
+    parse_answer<T>(t.text)?
 }
 
 priv fn Transcript.listen(mut t: Transcript, mut session: Session, prompt: str) needs { System, Halt } fails { ExecError } {
@@ -269,7 +270,7 @@ pub fn opencode_models(config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs
     make_work_dir(dirs.work)?
     make_work_dir(dirs.config)?
     let password = random_token()?
-    let command = opencode_exec(config, tooling, dirs, ["serve", "--stdio", "--port", "0"], CATALOG_SECONDS)?
+    let command = opencode_exec(config, tooling, dirs, .None, ["serve", "--stdio", "--port", "0"], CATALOG_SECONDS)?
     if command.env is .Some(env) {
         let with_password = env.clone()
         with_password.push("OPENCODE_PASSWORD=$password")

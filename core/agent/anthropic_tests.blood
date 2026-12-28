@@ -63,8 +63,8 @@ test "a pause is resumed and a bad report goes back" {
     provide { System, Halt.Never, std.Log.Null, Keychain.Memory, http.Client.Stub(.empty()) } {
         serve_models()
         Keychain.set(.Anthropic, Secret.new(KEY))?
-        let a = provide { Scripted(replies.to_vec()) } { anthropic_analyze(sample_job("brew:ffmpeg", "9.1"), api_config("claude-opus-5-5", .Some("high")))? }
-        assert a.output.component == "brew:ffmpeg" && a.model == .Some("claude-opus-5-5")
+        let a = provide { Scripted(replies.to_vec()) } { anthropic_ask<AgentOutput>(analysis_question(sample_job("brew:ffmpeg", "9.1"), "en"), api_config("claude-opus-5-5", .Some("high")))? }
+        assert a.answer.component == "brew:ffmpeg" && a.model == .Some("claude-opus-5-5")
         assert a.usage == .Some(Usage { input: 400, output: 40, web_searches: 4 })
         let bodies = sent_bodies()?
         let first = bodies[0]
@@ -85,7 +85,7 @@ test "a pause is resumed and a bad report goes back" {
         assert (json_at(bodies[1], "/messages") ?? .Null).len() == 2 && (json_at(bodies[1], "/messages/1/content/0") ?? .Null).encode() == search
         assert json_str(bodies[2], "/messages/3/content/0/type") == .Some("tool_result") && json_str(bodies[2], "/messages/3/content/0/tool_use_id") == .Some("toolu_1")
         assert (json_str(bodies[2], "/messages/3/content/0/content") ?? "").contains("does not match the schema")
-        assert json_str(bodies[3], "/messages/5/content/0/text") == .Some(REMINDER)
+        assert json_str(bodies[3], "/messages/5/content/0/text") == .Some("Call `report_assessment` now with your result.")
         for r in http.ClientStubCtrl.requests() { assert r.headers.get("x-api-key") == .Some(KEY) && r.headers.get("anthropic-beta") == .Some(FALLBACK_BETA) }
     }
 }
@@ -96,13 +96,13 @@ test "older models get a request they accept" {
         Keychain.set(.Anthropic, Secret.new(KEY))?
         let job = sample_job("brew:ffmpeg", "9.1")
         provide { Scripted([streamed("tool_use", [reported(std.json.encode(sample_output("brew:ffmpeg", .Clean)))])]) } {
-            let _ = anthropic_analyze(job, api_config("claude-haiku-4-5", .None))?
+            let _ = anthropic_ask<AgentOutput>(analysis_question(job, "en"), api_config("claude-haiku-4-5", .None))?
             let body = sent_bodies()?[0].clone()
             for absent in ["/thinking", "/output_config", "/fallbacks", "/tools/1/response_inclusion"] { assert json_at(body, absent) == .None }
             assert json_count(body, "/max_tokens") == 32_000 && json_str(body, "/tools/0/type") == .Some("web_search_20250305") && json_str(body, "/tools/1/type") == .Some("web_fetch_20250910")
             // What the model does not support is said before spending anything.
             for row in [("claude-haiku-4-5", "high", "cannot be chosen"), ("claude-opus-5-5", "xhigh", "only low, medium, high, max")] {
-                if (try anthropic_analyze(job, api_config(row.0, .Some(row.1.clone())))) is .Err(e) { assert e.error.message().contains(row.2) && e.usage == .None } else { assert false }
+                if (try anthropic_ask<AgentOutput>(analysis_question(job, "en"), api_config(row.0, .Some(row.1.clone())))) is .Err(e) { assert e.error.message().contains(row.2) && e.usage == .None } else { assert false }
             }
             assert sent_bodies()?.len() == 1
         }
@@ -126,7 +126,7 @@ test "failures say why and what they used" {
             serve_models()
             Keychain.set(.Anthropic, Secret.new(KEY))?
             provide { Scripted(c.0) } {
-                if (try anthropic_analyze(sample_job("brew:ffmpeg", "9.1"), api_config("claude-opus-5-5", .None))) is .Err(e) {
+                if (try anthropic_ask<AgentOutput>(analysis_question(sample_job("brew:ffmpeg", "9.1"), "en"), api_config("claude-opus-5-5", .None))) is .Err(e) {
                     assert e.error.message().contains(c.1) && (e.usage ?? Usage {}).total() == c.2 && e.error.kind == c.3
                 } else { assert false }
             }
@@ -139,7 +139,7 @@ test "a busy API is tried again" {
         serve_models()
         Keychain.set(.Anthropic, Secret.new(KEY))?
         provide { Scripted([(429, "{}"), streamed("tool_use", [reported(std.json.encode(sample_output("brew:ffmpeg", .Clean)))])]) } {
-            assert (try anthropic_analyze(sample_job("brew:ffmpeg", "9.1"), api_config("claude-opus-5-5", .None))).is_ok() && sent_bodies()?.len() == 2
+            assert (try anthropic_ask<AgentOutput>(analysis_question(sample_job("brew:ffmpeg", "9.1"), "en"), api_config("claude-opus-5-5", .None))).is_ok() && sent_bodies()?.len() == 2
         }
     }
 }

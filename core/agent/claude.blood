@@ -3,7 +3,7 @@
 /// The process only gets WebSearch and WebFetch: no shell, no file access, no MCP servers,
 /// no user hooks or plugins, and an empty working directory. It is told as little of this
 /// Mac as Claude Code lets, and it cannot reach the local network: see `gate`. The prompt
-/// goes through stdin, and the answer must match [[vigia.OUTPUT_SCHEMA]].
+/// goes through stdin, and the answer must match the schema of the question.
 namespace vigia
 
 /// How long Claude Code may take to list its models.
@@ -34,12 +34,16 @@ priv fn local_rules() -> str {
 }
 
 /// `program` is this one, which looks at each request.
-pub fn claude_args(config: AgentConfig, program: str) -> Vec<str> {
+pub fn claude_args(question: Question, config: AgentConfig, program: str) -> Vec<str> {
     let args: Vec<str> = [
         "--print", "--model", config.model.clone(), "--tools", WEB_TOOLS.clone(), "--allowedTools", WEB_TOOLS.clone(), "--disallowedTools", local_rules(), "--permission-mode", "dontAsk",
         "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "project", "--settings", gate_settings(program), "--system-prompt", CLAUDE_SYSTEM.clone(),
-        "--output-format", "json", "--json-schema", OUTPUT_SCHEMA.clone(),
+        "--output-format", "json", "--json-schema", question.schema.clone(),
     ]
+    if question.limits is .Some(limits) {
+        args.push("--max-turns")
+        args.push("${limits.steps}")
+    }
     if config.effort is .Some(effort) {
         args.push("--effort")
         args.push(effort.clone())
@@ -57,25 +61,26 @@ priv fn claude_account(config: AgentConfig, tooling: Tooling) -> std.json.Value 
     if ended is .Ok(said) { std.json.Value.parse(said.stdout) ?? .Null } else { .Null }
 }
 
-priv fn claude_run(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str, program: str) -> Ended needs { System, Halt } fails { AnalyzeError } {
+priv fn claude_run(question: Question, config: AgentConfig, tooling: Tooling, work_dir: str, program: str) -> Ended needs { System, Halt } fails { AnalyzeError } {
     let account = claude_account(config, tooling)?
     // Asking anyway would only try again for a while and fail.
     if json_at(account, "/loggedIn") == .Some(.Bool(false)) { fail AnalyzeError.of(.NoAccess, "Claude Code is not signed in") }
-    let command = claude_exec(config, tooling, claude_args(config, program), config.timeout_minutes * 60)?
+    let command = claude_exec(config, tooling, claude_args(question, config, program), config.timeout_minutes * 60)?
     let changes: Vec<(str, str)> = [(PRIVATE.clone(), std.text.join(private_words(json_str(account, "/email") ?? ""), "\n"))]
     for quiet in CLAUDE_QUIET { changes.push((quiet.0.clone(), quiet.1.clone())) }
     changes.push(("CLAUDE_CODE_MAX_RETRIES", CLAUDE_RETRIES.clone()))
+    if question.limits is .Some(limits) { changes.push(("CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION", "${limits.searches}")) }
     command.env = .Some(tooling.environment(tooling.env, changes))
     make_work_dir(work_dir)?
     command.cwd = work_dir.clone()
-    command.stdin = .Some("$PROMPT\n${agent_input(job, config.language)}")
+    command.stdin = .Some("${question.instructions}\n${question.input}")
     try { command.run()? } catch { e => fail AnalyzeError.of_exec(e) }
 }
 
-pub fn claude_analyze(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str, program: str) -> Analysis needs { System, Halt } fails { Failure } {
-    let ended = try { claude_run(job, config, tooling, work_dir, program)? } catch { e => fail Failure { error: e } }
+pub fn claude_ask<T: std.Json>(question: Question, config: AgentConfig, tooling: Tooling, work_dir: str, program: str) -> Reply<T> needs { System, Halt } fails { Failure } {
+    let ended = try { claude_run(question, config, tooling, work_dir, program)? } catch { e => fail Failure { error: e } }
     if ended.stdout.trim().is_empty() { fail Failure { error: AnalyzeError.of(.Other, ended.failure()) } }
-    parse_envelope(ended.stdout)?
+    parse_envelope<T>(ended.stdout)?
 }
 
 pub fn claude_status(config: AgentConfig, tooling: Tooling) -> ProviderStatus needs { System, Halt } {
@@ -201,7 +206,7 @@ priv fn ClaudeEnvelope.problem(e: ClaudeEnvelope) -> ProblemKind {
 }
 
 /// Extracts the structured output from the `--output-format json` envelope.
-pub fn parse_envelope(stdout: str) -> Analysis fails { Failure } {
+pub fn parse_envelope<T: std.Json>(stdout: str) -> Reply<T> fails { Failure } {
     let envelope = try { std.json.decode<ClaudeEnvelope>(stdout.trim())? } catch {
         e => fail Failure { error: AnalyzeError.of(.BadAnswer, "not a result envelope ($e): ${head(stdout)}") }
     }
@@ -223,6 +228,6 @@ pub fn parse_envelope(stdout: str) -> Analysis fails { Failure } {
         // Some builds put the JSON in `result`.
         envelope.result ?? fail Failure { error: AnalyzeError.of(.BadAnswer, "no structured output"), usage }
     }
-    let output = try { parse_answer(answer)? } catch { e => fail Failure { error: e, usage } }
-    Analysis { output, model, usage }
+    let parsed = try { parse_answer<T>(answer)? } catch { e => fail Failure { error: e, usage } }
+    Reply { answer: move parsed, model, usage }
 }

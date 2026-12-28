@@ -17,8 +17,8 @@ priv fn why(output: AgentOutput, job: Job) -> str { if (try into_assessment(outp
 test "an answer is found in the text around it" {
     let json = std.json.encode(sample_output("brew:x", .Clean))
     let odd = std.json.encode(AgentOutput { summary: "a } \" { \\ b", ..sample_output("brew:x", .Clean) })
-    for text in [json.clone(), "```json\n$json\n```", "Here is the result:\n$json\nLet me know {if you} need more.", odd] { assert parse_answer(text)?.component == "brew:x" }
-    for text in ["", "I could not do it.", "} {", "{\"component\": 1}", "{\"component\": \"x\"}", json.replace("\"sources\"", "\"extra\":1,\"sources\"")] { assert (try parse_answer(text)).is_err() }
+    for text in [json.clone(), "```json\n$json\n```", "Here is the result:\n$json\nLet me know {if you} need more.", odd] { assert parse_answer<AgentOutput>(text)?.component == "brew:x" }
+    for text in ["", "I could not do it.", "} {", "{\"component\": 1}", "{\"component\": \"x\"}", json.replace("\"sources\"", "\"extra\":1,\"sources\"")] { assert (try parse_answer<AgentOutput>(text)).is_err() }
 }
 
 test "the prompt keeps local facts on the machine" {

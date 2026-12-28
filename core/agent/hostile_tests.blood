@@ -40,7 +40,7 @@ test "whatever the agent answers, what is kept shows and has limits" (seed: u64,
             }],
         }
         // An answer that goes through JSON arrives as it was.
-        let answer = parse_answer("Here it is: ${std.json.encode(out)} \u{202e}done")?
+        let answer = parse_answer<AgentOutput>("Here it is: ${std.json.encode(out)} \u{202e}done")?
         let (a, warnings) = into_assessment(answer, sample_job("brew:x", "1"), "opus", NOW)?
         assert shows(std.json.Value.parse(std.json.encode(a))?)
         for w in warnings { assert one_line(w) == w && w.len() < 1500 }
@@ -58,14 +58,14 @@ test "whatever the text, reading an answer ends well" (seed: u64, mut t: std.Tap
         for _ in 0..t.pick(5) {
             if t.bool() { text.push(trick(mut t)) } else { text.push(whole[0..whole.floor_char_boundary(t.pick(whole.len() + 1))]) }
         }
-        if (try parse_answer(text)) is .Err(e) { assert one_line(e.message()) == e.message().trim() && e.message().len() < 2500 }
+        if (try parse_answer<AgentOutput>(text)) is .Err(e) { assert one_line(e.message()) == e.message().trim() && e.message().len() < 2500 }
     }
     let _ = seed
 }
 
 test "a huge or endless answer is refused or cut" {
     for text in ["{".repeat(200_000), "{\"component\":${"[".repeat(200_000)}", "{\"component\":\"${"x".repeat(500_000)}", "{\"${"\\u202e".repeat(50_000)}\":1}"] {
-        if (try parse_answer(text)) is .Err(e) { assert e.message().len() < 2500 } else { assert false }
+        if (try parse_answer<AgentOutput>(text)) is .Err(e) { assert e.message().len() < 2500 } else { assert false }
     }
     let long = "ñ".repeat(300_000)
     let source = "https://example.com/advisory"

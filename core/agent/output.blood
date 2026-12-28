@@ -72,10 +72,10 @@ pub struct AgentCheck {
 
 /// The answer of a model that writes it as text: the first JSON object in it, with or
 /// without a code fence and words around. Fails with what is wrong with it.
-pub fn parse_answer(text: str) -> AgentOutput fails { AnalyzeError } {
+pub fn parse_answer<T: std.Json>(text: str) -> T fails { AnalyzeError } {
     let start = text.find("{") ?? fail AnalyzeError.of(.BadAnswer, "no JSON object: ${head(text)}")
     let object = "${text[start..object_end(text, start)]}"
-    try { std.json.decode<AgentOutput>(object)? } catch {
+    try { std.json.decode<T>(object)? } catch {
         // The name of an unknown field comes from the answer too.
         e => fail AnalyzeError.of(.BadAnswer, "${clip_line(json_problem(e), MAX_TITLE)}: ${head(object)}")
     }

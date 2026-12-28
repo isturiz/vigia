@@ -11,18 +11,23 @@ struct FreshList {
     models: Vec<ModelInfo>
 }
 
+/// Asks the provider of the settings.
+fn ask_model<T: std.Json>(question: Question, config: AgentConfig, tooling: Tooling, work_dir: str, opencode_dir: str, program: str) -> Reply<T> needs { System, Halt, std.Log, Cleanup, http.Client, Keychain } fails { Failure } {
+    let .Some(provider) = config.provider else { fail Failure { error: AnalyzeError.of(.Other, "no AI provider was chosen") } }
+    match provider {
+        .Claude => claude_ask<T>(question, config, tooling, work_dir, program)?
+        .Anthropic => anthropic_ask<T>(question, config)?
+        .Opencode => opencode_ask<T>(question, config, tooling, OpencodeDirs { work: work_dir.clone(), config: opencode_dir.clone() })?
+    }
+}
+
 /// The providers of this machine, with API keys in the keychain. `program` is this one.
 pub layer Analyst.Live(tooling: Tooling, work_dir: str, opencode_dir: str, program: str): Analyst
     needs { System, Halt, std.Log, Cleanup, LocalHttp, http.Client, Keychain } {
     let lists: Shared<Mutex<Map<str, FreshList>>> = Shared.new_mutex<Map<str, FreshList>>(Map.new())
 
     fn analyze(job: Job, config: AgentConfig) -> Analysis fails { Failure } {
-        let .Some(provider) = config.provider else { fail Failure { error: AnalyzeError.of(.Other, "no AI provider was chosen") } }
-        match provider {
-            .Claude => claude_analyze(job, config, tooling, work_dir, program)?
-            .Anthropic => anthropic_analyze(job, config)?
-            .Opencode => opencode_analyze(job, config, tooling, OpencodeDirs { work: work_dir.clone(), config: opencode_dir.clone() })?
-        }
+        ask_model<AgentOutput>(analysis_question(job, config.language), config, tooling, work_dir, opencode_dir, program)?.analysis()
     }
 
     fn providers(config: AgentConfig) -> Vec<ProviderStatus> {

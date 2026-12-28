@@ -17,18 +17,18 @@ priv fn answer_json(key: str) -> str { std.json.encode(sample_output(key, .Clean
 
 test "claude envelopes" {
     let ok = "{\"type\":\"result\",\"is_error\":false,\"total_cost_usd\":0.42,\"result\":\"done\",\"structured_output\":${answer_json("brew:x")},\"modelUsage\":{\"claude-haiku-5-5\":{\"inputTokens\":40000,\"outputTokens\":3000,\"costUSD\":0.02},\"claude-opus-5-5\":{\"inputTokens\":10,\"outputTokens\":2000,\"cacheReadInputTokens\":90000,\"cacheCreationInputTokens\":8000,\"webSearchRequests\":3,\"costUSD\":0.4}}}"
-    let a = parse_envelope(ok)?
-    assert a.output.component == "brew:x" && a.model == .Some("claude-opus-5-5")
+    let a = parse_envelope<AgentOutput>(ok)?
+    assert a.answer.component == "brew:x" && a.model == .Some("claude-opus-5-5")
     assert a.usage == .Some(Usage { input: 40_010, cache_read: 90_000, cache_write: 8_000, output: 5_000, web_searches: 3, cost_usd: .Some(0.42) })
     // Older versions report nothing and put the answer in a text.
     let fenced = json_object([("result", .Str("```json\n${answer_json("brew:x")}\n```"))]).encode()
-    assert parse_envelope(fenced)?.usage == .None
-    let failed = (try parse_envelope(r#"{"is_error":true,"subtype":"error_during_execution","result":"Overloaded","modelUsage":{"claude-opus-5-5":{"inputTokens":1200,"outputTokens":30}}}"#)).err()
+    assert parse_envelope<AgentOutput>(fenced)?.usage == .None
+    let failed = (try parse_envelope<AgentOutput>(r#"{"is_error":true,"subtype":"error_during_execution","result":"Overloaded","modelUsage":{"claude-opus-5-5":{"inputTokens":1200,"outputTokens":30}}}"#)).err()
     assert failed == .Some(Failure { error: AnalyzeError.of(.Other, "Overloaded"), usage: .Some(Usage { input: 1200, output: 30 }) })
-    if (try parse_envelope("Error: not logged in")) is .Err(e) { assert e.error.kind is .BadAnswer && e.usage == .None } else { assert false }
+    if (try parse_envelope<AgentOutput>("Error: not logged in")) is .Err(e) { assert e.error.kind is .BadAnswer && e.usage == .None } else { assert false }
 }
 
-priv fn failed_with(answer: Result<Analysis, Failure>) -> ProblemKind { if answer is .Err(e) { e.error.kind } else { .Other } }
+priv fn failed_with(answer: Result<Reply<AgentOutput>, Failure>) -> ProblemKind { if answer is .Err(e) { e.error.kind } else { .Other } }
 
 test "claude says what kind of failure it was" {
     // As version 2.1.358 answers.
@@ -42,7 +42,7 @@ test "claude says what kind of failure it was" {
         (r#""terminal_reason":"structured_output_retry_exhausted","result":"x""#, .BadAnswer),
         // Older versions only have words, with the system's code at the end.
         (r#""result":"API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)""#, .NoNetwork), (r#""result":"It says (ENOENT) and (something)""#, .Other),
-    ] { assert failed_with(try parse_envelope("{\"is_error\":true,\"subtype\":\"success\",${row.0}}")) == row.1 }
+    ] { assert failed_with(try parse_envelope<AgentOutput>("{\"is_error\":true,\"subtype\":\"success\",${row.0}}")) == row.1 }
     provide { std.sys.SystemEnv, System, Halt.Never } {
         let dir = std.test.TempDir.with_prefix("claude")?
         defer dir.close()?
@@ -50,8 +50,8 @@ test "claude says what kind of failure it was" {
         stand_in("$home/claude", "[ \"$$1\" = auth ] && echo '{\"loggedIn\":false}' && exit 1\ntouch $home/asked")?
         let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
         // Known before asking, which would only try again for a while.
-        assert failed_with(try claude_analyze(sample_job("brew:x", "1"), AgentConfig {}, tooling, "$home/work", "")) is .NoAccess && !std.sys.Fs.exists("$home/asked")?
-        assert failed_with(try claude_analyze(sample_job("brew:x", "1"), AgentConfig { claude: "nothing-here" }, tooling, "$home/work", "")) is .NotInstalled
+        assert failed_with(try claude_ask<AgentOutput>(analysis_question(sample_job("brew:x", "1"), "en"), AgentConfig {}, tooling, "$home/work", "")) is .NoAccess && !std.sys.Fs.exists("$home/asked")?
+        assert failed_with(try claude_ask<AgentOutput>(analysis_question(sample_job("brew:x", "1"), "en"), AgentConfig { claude: "nothing-here" }, tooling, "$home/work", "")) is .NotInstalled
     }
 }
 
@@ -68,14 +68,14 @@ test "claude gets the web, the prompt and nothing else" {
         set_mode("$home/work", 0o755)?
         let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
         let config = AgentConfig { language: "es" }
-        assert claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work", "/bin/vigia")?.output.component == "brew:x"
+        assert claude_ask<AgentOutput>(analysis_question(sample_job("brew:x", "1"), "en"), config, tooling, "$home/work", "/bin/vigia")?.answer.component == "brew:x"
         let args = std.sys.Fs.read_text("$home/args")?.lines()
         for pair in [
             ("--tools", "WebSearch,WebFetch"), ("--allowedTools", "WebSearch,WebFetch"), ("--permission-mode", "dontAsk"), ("--setting-sources", "project"), ("--system-prompt", CLAUDE_SYSTEM.clone()),
             ("--settings", gate_settings("/bin/vigia")),
         ] { assert args[(args.find_index({ a => a == pair.0 }) ?? 0) + 1] == pair.1 }
         assert args.contains("--strict-mcp-config") && args.contains("--no-session-persistence") && !args.contains("--effort")
-        let effort = claude_args(AgentConfig { effort: .Some("xhigh") }, "")
+        let effort = claude_args(analysis_question(sample_job("brew:x", "1"), "en"), AgentConfig { effort: .Some("xhigh") }, "")
         assert effort.slice(effort.len() - 2, effort.len()) == ["--effort", "xhigh"]
         // The email is for vigia to look for. Arguments can be seen by everybody on the Mac.
         let env = std.sys.Fs.read_text("$home/env")?
@@ -85,7 +85,7 @@ test "claude gets the web, the prompt and nothing else" {
         assert std.sys.Fs.read_text("$home/cwd")?.trim().ends_with("/work") && std.sys.Fs.read_text("$home/ls")?.is_empty() && std.sys.Fs.stat("$home/work")?.mode & 0o777 == 0o700
         assert std.sys.Fs.read_text("$home/stdin")?.contains("\"component_key\": \"brew:x\"")
         std.sys.write_text("$home/reply", "")?
-        if (try claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work", "")) is .Err(e) { assert e.error.kind is .Other } else { assert false }
+        if (try claude_ask<AgentOutput>(analysis_question(sample_job("brew:x", "1"), "en"), config, tooling, "$home/work", "")) is .Err(e) { assert e.error.kind is .Other } else { assert false }
         // A link in the place of the folder is not followed.
         std.sys.Fs.make_dir_all("$home/other")?
         std.sys.write_text("$home/other/kept", "")?
@@ -162,8 +162,8 @@ test "opencode corrects an answer once and deletes the session" {
         let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
         let dirs = OpencodeDirs { work: "$home/work", config: "$home/config" }
         let config = AgentConfig { provider: .Some(.Opencode), model: "openai/gpt-6.2-sol", effort: .Some("high") }
-        let a = opencode_analyze(sample_job("brew:ffmpeg", "9.1"), config, tooling, dirs)?
-        assert a.output.component == "brew:ffmpeg"
+        let a = opencode_ask<AgentOutput>(analysis_question(sample_job("brew:ffmpeg", "9.1"), "en"), config, tooling, dirs)?
+        assert a.answer.component == "brew:ffmpeg"
         assert a.usage == .Some(Usage { input: 3100, cache_read: 1500, output: 430, web_searches: 1, cost_usd: .Some(0.05) })
         let calls = std.sys.Fs.read_text("$home/calls")?.lines()
         assert calls.len() == 3 && calls[0] == calls[1] && calls[0].starts_with("run --standalone --format json --archived --agent vigia --model openai/gpt-6.2-sol#high")
@@ -193,7 +193,7 @@ test "opencode says what kind of failure it was, and is not waited for in vain" 
                 stand_in("$home/opencode", "cat > /dev/null; cat $home/said${if said.contains("retry") { "; exec sleep 36" } else { "; exit 1" }}")?
                 let config = AgentConfig { provider: .Some(.Opencode), model: "openai/gpt" }
                 let started = std.sys.Clock.now()
-                let answer = try opencode_analyze(sample_job("brew:x", "1"), config, Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")]), OpencodeDirs { work: "$home/w", config: "$home/c" })
+                let answer = try opencode_ask<AgentOutput>(analysis_question(sample_job("brew:x", "1"), "en"), config, Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")]), OpencodeDirs { work: "$home/w", config: "$home/c" })
                 assert failed_with(answer) == row.2 && std.sys.Clock.now() - started < 5 * SECOND
             }
         }
@@ -217,7 +217,7 @@ test "opencode failures keep their usage and explain themselves" {
             install_opencode(home, "${step(1000, 5, 0, "0.0")}{\"type\":\"error\",\"error\":{\"message\":\"${pair.0}\"}}\n", "", 1)?
             let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
             let config = AgentConfig { provider: .Some(.Opencode), model: "openai/gpt" }
-            if (try opencode_analyze(sample_job("brew:x", "1"), config, tooling, OpencodeDirs { work: "$home/w", config: "$home/c" })) is .Err(e) {
+            if (try opencode_ask<AgentOutput>(analysis_question(sample_job("brew:x", "1"), "en"), config, tooling, OpencodeDirs { work: "$home/w", config: "$home/c" })) is .Err(e) {
                 assert e.error.message().contains(pair.1) && (e.usage ?? Usage {}).total() == 1505
             } else { assert false }
         }
@@ -225,7 +225,7 @@ test "opencode failures keep their usage and explain themselves" {
 }
 
 test "the opencode agent can only read the public web" {
-    let rules = json_at(std.json.Value.parse(opencode_config())?, "/agents/vigia/permissions") ?? .Null
+    let rules = json_at(std.json.Value.parse(opencode_config(.None))?, "/agents/vigia/permissions") ?? .Null
     for row in [
         ("websearch", "ffmpeg CVE", true), ("webfetch", "https://nvd.nist.gov/vuln/detail/CVE-2026-1", true), ("shell", "ls", false), ("read", "~/.ssh/id_ed25519", false),
         ("some_mcp_tool", "*", false), ("webfetch", "http://example.com/", false), ("webfetch", "https://localhost:8080/admin", false), ("webfetch", "https://127.0.0.1/", false),

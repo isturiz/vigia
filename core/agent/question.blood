@@ -1,0 +1,46 @@
+/// What a model is asked, whoever runs it.
+///
+/// Everything an analysis or a recheck needs is decided here: the instructions, the shape of
+/// the answer and how much may be looked up. Each provider only says it its own way.
+namespace vigia
+
+@derive(Eq, Show)
+pub struct Question {
+    /// The component, for the log and the titles.
+    pub subject: str
+    /// What the answer is, in a word: `assessment` or `news`.
+    pub name: str
+    pub instructions: str
+    /// What changes from one component to another.
+    pub input: str
+    /// JSON Schema of the answer.
+    pub schema: str
+    /// How much it may look up; `None` leaves it to the provider.
+    pub limits: Option<Limits> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub searches: u64
+    pub pages: u64
+    /// How much of each page is read, where it can be chosen.
+    pub page_tokens: u64
+    /// Times the model is asked in all: it reads everything again each time.
+    pub steps: u64
+}
+
+/// What a provider got, already in its shape.
+pub struct Reply<T> {
+    pub answer: T
+    /// The model that answered, when the provider says which.
+    pub model: Option<str>
+    pub usage: Option<Usage>
+}
+
+/// The question of a whole analysis.
+pub fn analysis_question(job: Job, language: str) -> Question needs { std.sys.Clock } {
+    Question { subject: job.item.key.clone(), name: "assessment", instructions: PROMPT.clone(), input: agent_input(job, language), schema: OUTPUT_SCHEMA.clone() }
+}
+
+/// What the providers have in common with [[vigia.Reply]] and crosses between processes.
+pub fn Reply.analysis(move r: Reply<AgentOutput>) -> Analysis { Analysis { output: r.answer.clone(), model: r.model.clone(), usage: r.usage.clone() } }
