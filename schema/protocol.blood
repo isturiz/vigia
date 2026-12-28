@@ -189,7 +189,13 @@ pub enum Event {
         summary: str
         @std.Json(omit_empty: true) usage: Option<Usage>
     }
-    ComponentFailed { run_id: i64, key: str, error: str }
+    ComponentFailed {
+        run_id: i64
+        key: str
+        error: str
+        /// The same with its kind.
+        @std.Json(omit_empty: true) problem: Option<Problem> = .None
+    }
     RunFinished { run_id: i64, status: RunStatus, summary: RunSummary }
     NoticeCreated { notice: Notice }
 }

@@ -21,14 +21,21 @@ layer Events.Kept: Events, EventLog {
     fn seen() -> Vec<str> { Shared.with_mutex(kept, { mut k => k.clone() }) }
 }
 
-/// Answers by the name of the component: `watch…` calls for action, `fail…` fails, `slow…`
-/// takes half a minute unless it is stopped, the rest is clean.
+/// Answers by the name of the component: `watch…` calls for action, `fail…` fails, `offline…`
+/// and `limit…` fail for something that is not theirs, `slow…` takes half a minute unless it
+/// is stopped, `late…` a moment, the rest is clean.
 layer Analyst.Scripted: Analyst needs { System, Halt } {
     fn analyze(job: Job, _config: AgentConfig) -> Analysis fails { Failure } {
         let name = job.item.component.name
-        if name.starts_with("fail") { fail Failure { error: .Agent("overloaded"), usage: .Some(Usage { input: 7 }) } }
+        if name.starts_with("fail") { fail Failure { error: AnalyzeError.of(.Other, "overloaded"), usage: .Some(Usage { input: 7 }) } }
+        if name.starts_with("offline") {
+            pause(SECOND / 20)
+            fail Failure { error: AnalyzeError.of(.NoNetwork, "cannot connect (ENOTFOUND)"), usage: .Some(Usage { input: 1 }) }
+        }
+        if name.starts_with("limit") { fail Failure { error: AnalyzeError.of(.LimitReached, "try later") } }
+        if name.starts_with("late") { pause(SECOND) }
         if name.starts_with("slow") {
-            let ended = try { Exec { program: "/bin/sleep", args: ["33"] }.run()? } catch { e => fail Failure { error: .Process(e.message()) } }
+            let ended = try { Exec { program: "/bin/sleep", args: ["33"] }.run()? } catch { e => fail Failure { error: AnalyzeError.of_exec(e) } }
             let _ = ended
         }
         let verdict: Verdict = if name.starts_with("watch") { .Watch } else { .Clean }
@@ -72,10 +79,10 @@ test "a run collects, analyzes, checks and leaves a notice" {
             execute(order, paths, tooling)
             let run = store_run(id)? ?? order.summary
             assert run.status is .Partial && run.components == 6 && run.planned == 5 && run.analyzed == 4 && run.failed == 1 && run.finished_at.is_some()
-            assert run.errors == ["bun:fail-me: agent reported an error: overloaded"] && run.usage.input == 407
+            assert run.errors == ["bun:fail-me: overloaded"] && run.problems == [Problem { subject: "bun:fail-me", kind: .Other, provider: .Some(.Claude), detail: "overloaded" }] && run.postponed == 0 && run.usage.input == 407
             assert Runs.active() == .None
             let events = EventLog.seen()
-            assert events[0] == "collecting inventory" && events.contains("started 5+1") && events.contains("bun:watch-me watch") && events.contains("bun:fail-me failed: agent reported an error: overloaded")
+            assert events[0] == "collecting inventory" && events.contains("started 5+1") && events.contains("bun:watch-me watch") && events.contains("bun:fail-me failed: overloaded")
             assert events[events.len() - 1] == "finished partial" && std.sys.Fs.exists(paths.notice_marker())?
             // The notice comes once and takes its marker with it.
             let notices = claim_notices(paths)?
@@ -97,6 +104,86 @@ test "a run collects, analyzes, checks and leaves a notice" {
             assert nothing == "bun:fine has no verdict to ignore"
             unaccept_risk("bun:watch-me", "verdict:watch@1.0.0", tooling)?
             assert findings_response(ConfigFile.load()?, true)?.findings.len() == 1
+        }
+    }
+}
+
+/// Carries out a run asked for by hand and answers how it ended.
+priv fn whole_run(paths: Paths, tooling: Tooling) -> RunSummary needs { sql.Db, System, std.Log, Events, Runs, http.Client, Analyst, Halt, ConfigFile, std.os.Libc } fails { StoreError, ConfigError, RunError } {
+    let id = start_run(.Manual, RunOptions {})?
+    if Runs.next(SECOND) is .Some(order) { execute(order, paths, tooling) }
+    store_run(id)? ?? store_create_run(.Manual, "")?
+}
+
+test "what would fail for all stops the run and leaves the rest for the next one" {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
+        let dir = std.test.TempDir.with_prefix("offline")?
+        defer dir.close()?
+        // In the order they are started, two at a time. One was on its way and makes it.
+        let (paths, tooling) = machine(dir.path(), ["late-a", "offline-b", "offline-c", "offline-d", "offline-e", "offline-f"])?
+        no_vulnerabilities()
+        store_migrate()?
+        provide { ConfigFile.At(paths.config_file), Halt.WithRun, Analyst.Scripted } {
+            let run = whole_run(paths, tooling)?
+            assert run.status is .Partial && run.planned == 5 && run.analyzed == 1 && run.failed == 0 && run.postponed == 4 && run.usage.input > 100
+            // It is told once.
+            assert run.problems == [Problem { kind: .NoNetwork, provider: .Some(.Claude), detail: "cannot connect (ENOTFOUND)" }] && run.errors == ["cannot connect (ENOTFOUND)"]
+            let events = EventLog.seen()
+            assert events.contains("No network: 4 components left for the next run") && !events.contains("analyzing bun:offline-e")
+            assert events.filter { e => e.contains(" failed: ") }.is_empty() && events.contains("evaluating configuration checks")
+            let notices = claim_notices(paths)?
+            assert notices[0].items.map { i => i.message.clone() } == ["No network: 4 components left for the next run"]
+            assert dry_run(RunOptions {}, tooling)?.plan.len() == 5
+        }
+    }
+}
+
+test "what fails once, or for different reasons, is of each one" {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
+        let dir = std.test.TempDir.with_prefix("hiccup")?
+        defer dir.close()?
+        let (paths, tooling) = machine(dir.path(), ["limit-a", "m", "offline-b", "z"])?
+        no_vulnerabilities()
+        store_migrate()?
+        provide { ConfigFile.At(paths.config_file), Halt.WithRun, Analyst.Scripted } {
+            let run = whole_run(paths, tooling)?
+            assert run.analyzed == 2 && run.failed == 2 && run.postponed == 0 && run.usage.input == 201
+            let told = run.problems.map { p => "${p.subject} ${wire(p.kind)}" }
+            told.sort()
+            assert told == ["bun:limit-a limit_reached", "bun:offline-b no_network"]
+        }
+    }
+}
+
+test "a moment without network does not look like a change" {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
+        let dir = std.test.TempDir.with_prefix("silent")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        let (paths, tooling) = machine(home, ["tool"])?
+        std.sys.write_text(paths.config_file, "${std.sys.Fs.read_text(paths.config_file)?.replace("npm = false\npnpm = false\n", "npm = true\npnpm = false\n")}")?
+        stand_in("$home/bin/npm", "[ \"$$1\" = ls ] && echo '{\"dependencies\":{\"thing\":{\"version\":\"1.0.0\"}}}' && exit\n[ \"$$1\" = outdated ] && cat $home/outdated && exit 1\nexit 0")?
+        std.sys.write_text("$home/outdated", "{\"thing\":{\"latest\":\"2.0.0\"}}")?
+        http.ClientStubCtrl.on_post("/v1/querybatch", 200, "{\"results\":[{},{\"vulns\":[{\"id\":\"GHSA-1\"}]}]}")
+        http.ClientStubCtrl.on_get("/v1/vulns/GHSA-1", 200, "{\"id\":\"GHSA-1\"}")
+        store_migrate()?
+        provide { ConfigFile.At(paths.config_file), Halt.WithRun, Analyst.Scripted } {
+            assert whole_run(paths, tooling)?.analyzed == 2 && dry_run(RunOptions {}, tooling)?.plan.is_empty()
+            let before = store_inventory()?
+            assert before.len() == 2 && before[1].component.latest_version == .Some("2.0.0") && before[1].vulnerabilities.len() == 1
+            // Now nobody answers: neither the registry, nor the scanner, nor Bun.
+            std.sys.write_text("$home/outdated", "{\"error\":{\"code\":\"ENOTFOUND\",\"summary\":\"request failed\"}}")?
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/querybatch", 503, "")
+            stand_in("$home/bin/bun", "echo broken >&2; exit 1")?
+            let run = whole_run(paths, tooling)?
+            assert run.planned == 0 && store_inventory()? == before && dry_run(RunOptions {}, tooling)?.plan.is_empty()
+            let told = run.problems.map { p => "${p.subject}: ${wire(p.kind)}" }
+            assert told == ["npm outdated: no_network", "bun: other", "osv: unavailable"]
+            // Another version is news, even now.
+            stand_in("$home/bin/npm", "[ \"$$1\" = ls ] && echo '{\"dependencies\":{\"thing\":{\"version\":\"3.0.0\"}}}' && exit\ncat $home/outdated; exit 1")?
+            let changed = dry_run(RunOptions {}, tooling)?.plan
+            assert changed.len() == 1 && changed[0].reason == "version changed from 1.0.0"
         }
     }
 }

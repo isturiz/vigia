@@ -16,7 +16,8 @@ priv fn plan_options(config: Config, options: RunOptions) -> PlanOptions {
 /// What a run would analyze, without analyzing or storing anything.
 pub fn dry_run(options: RunOptions, tooling: Tooling) -> RunResponse needs { sql.Db, System, Halt, std.Log, ConfigFile, http.Client } fails { StoreError, ConfigError, RunError } {
     let config = ConfigFile.load()?
-    let (items, _) = provide { Events.Nobody } { try { collect_items(config, tooling, .None)? } catch { _ => fail RunError.Provider("cancelled") } }
+    let known = store_inventory()?
+    let (items, _) = provide { Events.Nobody } { try { collect_items(config, tooling, known, .None)? } catch { _ => fail RunError.Provider("cancelled") } }
     let p = plan(items, store_latest_assessments()?, config.accept, plan_options(config, options), std.sys.Clock.wall())
     let jobs = p.jobs.map { j => PlannedJob { key: j.item.key.clone(), version: j.item.component.version.clone(), tasks: j.tasks.clone(), reason: j.reason.clone() } }
     RunResponse { run_id: .None, plan: jobs, deferred: p.deferred }
@@ -90,16 +91,48 @@ pub fn next_scheduled() -> Option<str> needs { sql.Db, std.sys.Clock, ConfigFile
     .Some(std.time.format_rfc3339(schedule_next(std.sys.Clock.wall(), config.schedule.hour_minute()?, .Some(until))))
 }
 
-/// The inventory with its vulnerabilities, and what could not be read.
-priv fn collect_items(config: Config, tooling: Tooling, run_id: Option<i64>) -> (Vec<InventoryItem>, Vec<str>) needs { System, Halt, std.Log, Events, http.Client } fails { Broken } {
+/// The inventory with its vulnerabilities, and what could not be read. Whoever did not
+/// answer says nothing about what it knows: `known`, from the last time, stands in for it.
+priv fn collect_items(config: Config, tooling: Tooling, known: Vec<InventoryItem>, run_id: Option<i64>) -> (Vec<InventoryItem>, Vec<Problem>) needs { System, Halt, std.Log, Events, http.Client } fails { Broken } {
     if run_id is .Some(id) { Events.emit(.RunProgress { run_id: id, message: "collecting inventory" }) }
     let collected = try { collect(config, tooling)? } catch { _ => fail Broken.Halted }
     if run_id is .Some(id) { Events.emit(.RunProgress { run_id: id, message: "found ${collected.components.len()} components; scanning for known vulnerabilities" }) }
     let found = scan(collected.components, tooling)
     if Halt.requested() { fail Broken.Halted }
-    let errors = collected.errors.clone()
-    for e in found.errors { errors.push(e.clone()) }
-    (join_scan(collected.components, found), errors)
+    let problems = collected.problems.clone()
+    for p in found.problems { problems.push(p.clone()) }
+    (with_known(join_scan(collected.components, found), known, collected, found), problems)
+}
+
+/// Fills in what could not be asked with what was known the last time. Otherwise a moment
+/// without network would look like a change: components that are gone, updates and
+/// vulnerabilities that no longer are, and everything analyzed again.
+priv fn with_known(items: Vec<InventoryItem>, known: Vec<InventoryItem>, collected: Collected, found: Scan) -> Vec<InventoryItem> {
+    let before: Map<str, InventoryItem> = Map.new()
+    for item in known { before.insert(item.key.clone(), item.clone()) }
+    let out: Vec<InventoryItem> = []
+    let here: Set<str> = Set.new()
+    for raw in items {
+        let item = raw.clone()
+        let _ = here.insert(item.key.clone())
+        // What was known of another version says nothing about this one.
+        if before.lookup(item.key) is .Some(last) {
+            if last.component.version == item.component.version {
+                if collected.no_updates.contains(item.component.source) { item.component.latest_version = last.component.latest_version.clone() }
+                if found.missed.contains(item.key) {
+                    item.coverage = last.coverage
+                    item.vulnerabilities = last.vulnerabilities.clone()
+                }
+            }
+        }
+        out.push(item)
+    }
+    for last in known {
+        let silent = collected.silent.contains(last.component.source) || collected.silent.contains(last.key)
+        if silent && !here.contains(last.key) { out.push(last.clone()) }
+    }
+    out.sort_by_key { i => i.key.clone() }
+    out
 }
 
 /// Carries out one run and stores how it ended.
@@ -118,12 +151,12 @@ priv fn close_run(last: RunSummary, outcome: Result<(), Broken>, paths: Paths) n
             // The server going away is not the user's choice.
             let closing = Runs.closing()
             summary.status = if closing { .Failed } else { .Cancelled }
-            summary.errors.push(if closing { "interrupted: the server stopped during the run" } else { "cancelled" })
+            if closing { summary.add_problem(Problem { kind: .Interrupted, detail: INTERRUPTED }) } else { summary.errors.push(CANCELLED.clone()) }
         }
         .Err(.Failed(why)) => {
             std.Log.error("run #${summary.id} failed: $why")
             summary.status = .Failed
-            summary.errors.push(why.clone())
+            summary.add_problem(Problem { kind: .Other, detail: why.clone() })
             raise_notice(summary.id, [NoticeItem { kind: "run", subject: "run #${summary.id}", message: "failed: $why" }], paths)
         }
     }
@@ -148,7 +181,12 @@ priv fn raise_notice(run_id: i64, items: Vec<NoticeItem>, paths: Paths) needs { 
 struct Tally {
     notice: Vec<NoticeItem> = []
     failures: Vec<str> = []
+    /// What stopped the analyses, when it would have stopped every one of them.
+    stopped: Option<AnalyzeError> = .None
 }
+
+/// What is told of the components that wait because of something that affects them all.
+priv fn postponed_words(kind: ProblemKind, count: u64) -> str { "${kind.title()}: ${counted(count, "component")} left for the next run" }
 
 priv fn carry_out(mut summary: RunSummary, order: RunOrder, paths: Paths, tooling: Tooling) needs { sql.Db, System, std.Log, Events, http.Client, Analyst, Halt, std.os.Libc } fails { Broken } {
     let config = order.config
@@ -157,9 +195,10 @@ priv fn carry_out(mut summary: RunSummary, order: RunOrder, paths: Paths, toolin
     let looks = tasks.contains(.Vulnerabilities)
     let items: Vec<InventoryItem> = []
     if looks {
-        let (found, errors) = collect_items(config, tooling, .Some(run_id))?
+        let known = try { store_inventory()? } catch { StoreError { message } => fail Broken.Failed(message) }
+        let (found, problems) = collect_items(config, tooling, known, .Some(run_id))?
         items = found.clone()
-        for e in errors { summary.errors.push(e.clone()) }
+        for p in problems { summary.add_problem(p) }
     }
     try {
         // Without looking, what is installed is what was there the last time.
@@ -182,7 +221,7 @@ priv fn carry_out(mut summary: RunSummary, order: RunOrder, paths: Paths, toolin
             Events.emit(.RunProgress { run_id, message: "evaluating configuration checks" })
             let (results, problem) = evaluate_checks(config, items, tooling)?
             if Halt.requested() { fail Broken.Halted }
-            if problem is .Some(why) { summary.errors.push("checks: $why") }
+            if problem is .Some(why) { summary.add_problem(Problem { subject: "checks", kind: .Other, detail: why.clone() }) }
             for r in store_save_check_results(results)? {
                 tally.notice.push(NoticeItem {
                     kind: std.text.ascii_lower_str(r.check.category.concern().title()), subject: r.check.headline(r.status), message: r.check.remediation.clone(),
@@ -196,6 +235,7 @@ priv fn carry_out(mut summary: RunSummary, order: RunOrder, paths: Paths, toolin
                 message: "${counted(tally.failures.len(), "component")} could not be analyzed; first error: ${tally.failures[0]}",
             })
         }
+        if tally.stopped is .Some(why) { tally.notice.push(NoticeItem { kind: "run", subject: "run #$run_id", message: postponed_words(why.kind, summary.postponed) }) }
         if !tally.notice.is_empty() { raise_notice(run_id, tally.notice, paths) }
     } catch {
         StoreError { message } => fail Broken.Failed(message)
@@ -212,6 +252,11 @@ struct Done {
 /// Analyzes the jobs, at most `concurrency` at a time and started in priority order, and
 /// records each one as it ends. When someone asks to stop, the ones in flight are abandoned
 /// and their processes killed; what was recorded stays.
+///
+/// A failure that would happen to any component (no network, no session, no plan left) waits
+/// for another one like it. Two in a row are not bad luck: nothing else is started, and the
+/// ones that failed for it are left for the next run with the rest, instead of telling the
+/// same of each.
 priv fn analyze_all(jobs: Vec<Job>, config: Config, mut summary: RunSummary, mut tally: Tally) needs { sql.Db, System, std.Log, Events, Analyst, Halt } fails { StoreError } {
     if jobs.is_empty() { return }
     let run_id = summary.id
@@ -221,6 +266,7 @@ priv fn analyze_all(jobs: Vec<Job>, config: Config, mut summary: RunSummary, mut
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let broken: Option<StoreError> = .None
+    let doubts: Vec<Done> = []
     scope {
         let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..workers {
@@ -228,18 +274,53 @@ priv fn analyze_all(jobs: Vec<Job>, config: Config, mut summary: RunSummary, mut
             running.push_linear(move task)
         }
         let left = jobs.len()
-        while left > 0 && broken.is_none() && !Halt.requested() {
+        while left > 0 && broken.is_none() && tally.stopped.is_none() && !Halt.requested() {
             if results.recv_timeout(SECOND / 10) is .Ok(done) {
                 // One that was told to stop did not fail.
                 if done.result.is_err() && Halt.requested() { break }
                 left -= 1
-                broken = (try record(done, config, mut summary, mut tally)).err()
+                broken = (try settle(done, config, mut doubts, mut summary, mut tally)).err()
             }
         }
         if left > 0 { stop.store(true, .Release) }
         for task in move running { std.tasks.Task.join_ok<()>(move task) }
     }
+    // The ones that were in flight when it stopped may have made it.
+    while broken.is_none() && !Halt.requested() {
+        let .Ok(done) = results.try_recv() else { break }
+        broken = (try settle(done, config, mut doubts, mut summary, mut tally)).err()
+    }
     if broken is .Some(e) { fail e.clone() }
+    if tally.stopped is .Some(why) {
+        summary.postponed = jobs.len() - summary.analyzed - summary.failed
+        summary.add_problem(Problem { kind: why.kind, provider: config.agent.provider, detail: clip_line(why.detail, MAX_TEXT) })
+        let words = postponed_words(why.kind, summary.postponed)
+        std.Log.warn("$words (${why.detail})")
+        Events.emit(.RunProgress { run_id, message: words })
+        store_update_run(summary)?
+        return
+    }
+    if !Halt.requested() { for done in doubts { record(done, config, mut summary, mut tally)? } }
+}
+
+/// Records an analysis that ended, or keeps it in doubt when it failed for something that
+/// would fail for all of them.
+priv fn settle(done: Done, config: Config, mut doubts: Vec<Done>, mut summary: RunSummary, mut tally: Tally) needs { sql.Db, std.sys.Clock, std.Log, Events } fails { StoreError } {
+    if done.result is .Err(failure) {
+        if failure.error.kind.is_shared() {
+            for d in doubts { if d.result is .Err(other) { if other.error.kind == failure.error.kind && tally.stopped.is_none() { tally.stopped = .Some(failure.error.clone()) } } }
+            // It is not going to be recorded: what it used counts all the same.
+            if failure.usage is .Some(used) { summary.usage.add(used) }
+            doubts.push(Done { job: done.job.clone(), result: .Err(Failure { error: failure.error.clone() }) })
+            return
+        }
+    }
+    record(done, config, mut summary, mut tally)?
+    // It worked for this one, so it was not for all of them.
+    if done.result.is_ok() && tally.stopped.is_none() {
+        for d in doubts { record(d, config, mut summary, mut tally)? }
+        doubts.clear()
+    }
 }
 
 /// Takes jobs in order until there are none left.
@@ -260,20 +341,20 @@ priv fn record(done: Done, config: Config, mut summary: RunSummary, mut tally: T
     let key = done.job.item.key.clone()
     let settings = config.agent
     let usage: Option<Usage> = .None
-    let outcome: Result<Assessment, str> = match done.result {
+    let outcome: Result<Assessment, AnalyzeError> = match done.result {
         .Ok(analysis) => {
             usage = analysis.usage.clone()
-            match (try into_assessment(analysis.output, done.job, analysis.model ?? settings.model, now_text())) {
+            match (try into_assessment(analysis.output, done.job, quoted(analysis.model ?? settings.model), now_text())) {
                 .Ok(pair) => {
                     for w in pair.1 { std.Log.warn("$key: agent output adjusted: $w") }
                     .Ok(Assessment { provider: settings.provider, effort: settings.effort.clone(), usage: usage.clone(), ..pair.0.clone() })
                 }
-                .Err(e) => .Err(e.why.clone())
+                .Err(e) => .Err(AnalyzeError.of(.BadAnswer, e.why))
             }
         }
         .Err(failure) => {
             usage = failure.usage.clone()
-            .Err(failure.error.describe())
+            .Err(failure.error.clone())
         }
     }
     // What an analysis used counts even when it leads nowhere.
@@ -286,11 +367,12 @@ priv fn record(done: Done, config: Config, mut summary: RunSummary, mut tally: T
             Events.emit(.ComponentAnalyzed { run_id, key, verdict: a.verdict, summary: a.summary.clone(), usage })
         }
         .Err(error) => {
-            std.Log.warn("$key: analysis failed: $error")
+            let problem = Problem { subject: key.clone(), kind: error.kind, provider: settings.provider, detail: clip_line(error.detail, MAX_TEXT) }
+            std.Log.warn("$key: analysis failed: ${problem.detail}")
             summary.failed += 1
-            summary.errors.push("$key: $error")
-            tally.failures.push(error.clone())
-            Events.emit(.ComponentFailed { run_id, key, error: error.clone() })
+            summary.add_problem(problem)
+            tally.failures.push("${error.kind.title()}: ${problem.detail}")
+            Events.emit(.ComponentFailed { run_id, key, error: problem.detail.clone(), problem: .Some(problem.clone()) })
         }
     }
     store_update_run(summary)?

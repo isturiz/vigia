@@ -98,8 +98,8 @@ pub fn ApiModel.request(m: ApiModel, config: AgentConfig) -> Vec<(str, std.json.
     if m.supports("thinking/types/adaptive") { body.push(("thinking", json_object([("type", json_text("adaptive"))]))) }
     if config.effort is .Some(effort) {
         let efforts = m.efforts()
-        if efforts.is_empty() { fail .Process("the effort of ${m.id} cannot be chosen") }
-        if !efforts.contains(effort) { fail .Process("${m.id} has no \"$effort\" effort, only ${std.text.join(efforts, ", ")}") }
+        if efforts.is_empty() { fail AnalyzeError.of(.Other, "the effort of ${m.id} cannot be chosen") }
+        if !efforts.contains(effort) { fail AnalyzeError.of(.Other, "${m.id} has no \"$effort\" effort, only ${std.text.join(efforts, ", ")}") }
         body.push(("output_config", json_object([("effort", json_text(effort))])))
     }
     if m.falls_back() { body.push(("fallbacks", json_text("default"))) }
@@ -116,18 +116,28 @@ priv fn anthropic_request(method: http.Method, path: str, key: Secret, beta: boo
         let request = http.ClientRequest.new(method, "$ANTHROPIC/$path").with_timeout(timeout)
             .with_header("x-api-key", key.expose())?.with_header("anthropic-version", ANTHROPIC_VERSION)?.with_header("User-Agent", user_agent())?
         if beta { request.with_header("anthropic-beta", FALLBACK_BETA)? } else { request }
-    } catch { _ => fail AnalyzeError.Process("the API key cannot be sent") }
+    } catch { _ => fail AnalyzeError.of(.NoAccess, "the API key cannot be sent") }
 }
 
 /// What went wrong with a request, without its URL.
 priv fn unreachable(e: http.ClientError) -> AnalyzeError {
-    .Process(if e is .Request { kind, .. } { "cannot reach the Anthropic API: $kind" } else { "cannot reach the Anthropic API: the answer was cut short" })
+    AnalyzeError.of(http_problem(e), if e is .Request { kind, .. } { "cannot reach the Anthropic API: $kind" } else { "cannot reach the Anthropic API: the answer was cut short" })
 }
 
 priv fn api_error(status: u16, body: str) -> AnalyzeError {
-    if status == 401 { return .Agent("Anthropic rejected the API key") }
-    let message = json_str(std.json.Value.parse(body) ?? .Null, "/error/message") ?? head(body)
-    .Agent("Anthropic API, $status ${http.reason(status)}: $message")
+    if status == 401 { return AnalyzeError.of(.NoAccess, "Anthropic rejected the API key") }
+    let message = json_str(std.json.Value.parse(body) ?? .Null, "/error/message") ?? body
+    AnalyzeError.of(status_problem(status.to_u64(), message), "Anthropic API, $status ${http.reason(status)}: ${head(message)}")
+}
+
+/// The same for an error that comes halfway through an answer, which has a type and no status.
+priv fn stream_problem(kind: str) -> ProblemKind {
+    match kind {
+        "authentication_error" | "permission_error" => .NoAccess
+        "rate_limit_error" | "billing_error" => .LimitReached
+        "overloaded_error" | "api_error" | "timeout_error" => .Unavailable
+        _ => .Other
+    }
 }
 
 /// Sends a request and hands over the body of its answer as it comes. It tries again when
@@ -178,12 +188,12 @@ priv fn anthropic_read<T: std.Json>(path: str, key: Secret) -> T needs { System,
         body.push_bytes(chunk)
         true
     })?
-    try { std.json.decode<T>(std.text.from_utf8_lossy(body.view_of()))? } catch { e => fail AnalyzeError.Output(json_problem(e)) }
+    try { std.json.decode<T>(std.text.from_utf8_lossy(body.view_of()))? } catch { e => fail AnalyzeError.of(.BadAnswer, json_problem(e)) }
 }
 
 priv fn anthropic_key() -> Secret needs { Keychain } fails { AnalyzeError } {
-    let saved = try { Keychain.get(.Anthropic)? } catch { SecretError { message } => fail AnalyzeError.Process(message) }
-    saved ?? fail AnalyzeError.Process("no Anthropic API key; save one in Settings or with `vigia api-key set`")
+    let saved = try { Keychain.get(.Anthropic)? } catch { SecretError { message } => fail AnalyzeError.of(.NoAccess, message) }
+    saved ?? fail AnalyzeError.of(.NoAccess, "no Anthropic API key; save one in Settings or with `vigia api-key set`")
 }
 
 pub fn anthropic_status() -> ProviderStatus needs { Keychain } {
@@ -222,7 +232,7 @@ pub fn anthropic_set_key(key: Option<Secret>) needs { System, Halt, std.Log, htt
         let _ = anthropic_read<ApiModelPage>("models?limit=1", new)?
         Keychain.set(.Anthropic, new)?
     } catch {
-        SecretError { message } => fail AnalyzeError.Process(message)
+        SecretError { message } => fail AnalyzeError.of(.NoAccess, message)
         _ => ?
     }
 }
@@ -254,7 +264,7 @@ priv fn converse(job: Job, config: AgentConfig, mut used: Usage) -> (AgentOutput
     let corrections: u64 = 0
     for _ in 0..MAX_REQUESTS {
         let now = std.sys.Clock.now()
-        if now >= deadline { fail .Process("the Anthropic API took longer than ${config.timeout_minutes} minutes") }
+        if now >= deadline { fail AnalyzeError.of(.TimedOut, "the Anthropic API took longer than ${config.timeout_minutes} minutes") }
         let body = fixed.clone()
         body.push(("messages", json_list(messages.clone())))
         // Pages the model filters with code live there between requests.
@@ -286,16 +296,16 @@ priv fn converse(job: Job, config: AgentConfig, mut used: Usage) -> (AgentOutput
                 if (try parse_answer(reply.text())) is .Ok(output) { return (output.clone(), reply.model.clone()) }
                 answers.push(json_object([("type", json_text("text")), ("text", json_text(REMINDER))]))
             }
-            "refusal" => fail .Agent("${reply.model} declined the request (${reply.refusal ?? "no category given"})")
-            "max_tokens" | "model_context_window_exceeded" => fail .Output("the answer was cut short ($stopped)")
-            _ => fail .Output("the model stopped for an unknown reason: $stopped")
+            "refusal" => fail AnalyzeError.of(.Other, "${reply.model} declined the request (${reply.refusal ?? "no category given"})")
+            "max_tokens" | "model_context_window_exceeded" => fail AnalyzeError.of(.BadAnswer, "the answer was cut short ($stopped)")
+            _ => fail AnalyzeError.of(.BadAnswer, "the model stopped for an unknown reason: $stopped")
         }
-        if corrections == MAX_CORRECTIONS || answers.is_empty() { fail .Output("the model gave no valid result: ${head(reply.text())}") }
+        if corrections == MAX_CORRECTIONS || answers.is_empty() { fail AnalyzeError.of(.BadAnswer, "the model gave no valid result: ${head(reply.text())}") }
         corrections += 1
         messages.push(turn("assistant", json_list(reply.replay())))
         messages.push(turn("user", json_list(answers)))
     }
-    fail .Output("no result after $MAX_REQUESTS requests")
+    fail AnalyzeError.of(.BadAnswer, "no result after $MAX_REQUESTS requests")
 }
 
 /// One request, read to its end.
@@ -309,11 +319,11 @@ priv fn anthropic_ask(request: http.ClientRequest, mut used: Usage) -> Message n
     let message = reader.message()
     used.add(message.usage)
     match broken {
-        .Some(.Api { kind, message: words }) => fail .Agent("$kind: $words")
-        .Some(.Malformed(why)) => fail .Output(why.clone())
+        .Some(.Api { kind, message: words }) => fail AnalyzeError.of(stream_problem(kind), "$kind: $words")
+        .Some(.Malformed(why)) => fail AnalyzeError.of(.BadAnswer, why)
         .None => {}
     }
     sent?
-    if !message.finished { fail .Process("the Anthropic API closed the connection before finishing") }
+    if !message.finished { fail AnalyzeError.of(.NoNetwork, "the Anthropic API closed the connection before finishing") }
     message
 }

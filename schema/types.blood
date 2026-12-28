@@ -362,7 +362,11 @@ pub struct RunSummary {
     pub planned: u64
     pub analyzed: u64
     pub failed: u64
+    /// Left for the next run, because what stopped this one would have stopped them all.
+    pub postponed: u64 = 0
     pub errors: Vec<str> = []
+    /// The same with their kind. Older runs do not have it.
+    @std.Json(omit_empty: true) pub problems: Vec<Problem> = []
     pub usage: Usage = Usage { cost_usd: .None }
     /// What it was for. Older runs do not say.
     @std.Json(omit_empty: true) pub tasks: Vec<RunTask> = []

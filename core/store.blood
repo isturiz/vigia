@@ -417,13 +417,16 @@ pub fn store_prune(assessments: i64, runs: i64) needs { sql.Db } fails { StoreEr
     run("DELETE FROM notices WHERE claimed_at IS NOT NULL AND id NOT IN (SELECT id FROM notices ORDER BY id DESC LIMIT ?1)", [sql.int(runs)])?
 }
 
+/// What is said of a run the service did not finish.
+const INTERRUPTED: str = "interrupted: the server stopped during the run"
+
 /// Runs left `running` by a previous process that died are marked failed.
 pub fn store_fail_interrupted_runs(now: str) needs { sql.Db } fails { StoreError } {
     for summary in payloads<RunSummary>("SELECT data FROM runs WHERE status = 'running'", [])? {
         let closed = summary.clone()
         closed.status = .Failed
         closed.finished_at = .Some(now.clone())
-        closed.errors.push("interrupted: the server stopped during the run")
+        closed.add_problem(Problem { kind: .Interrupted, detail: INTERRUPTED })
         store_update_run(closed)?
     }
 }

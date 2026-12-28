@@ -18,8 +18,11 @@ pub struct Listed {
 @derive(Eq, Show)
 pub struct Collected {
     pub components: Vec<Component>
-    /// `source: message` for every source that failed.
-    pub errors: Vec<str>
+    /// What could not be read, by the name of who should have told.
+    pub problems: Vec<Problem>
+    /// Sources that told nothing this time, and the ones that did not tell about updates.
+    pub silent: Vec<str>
+    pub no_updates: Vec<str>
 }
 
 /// Why a source gave nothing.
@@ -28,6 +31,8 @@ pub enum SourceError {
     Exec(ExecError)
     Command(str)
     Parse(str)
+    /// It says itself what went wrong.
+    Told { kind: ProblemKind, message: str }
 }
 
 pub fn SourceError.message(e: SourceError) -> str {
@@ -35,6 +40,15 @@ pub fn SourceError.message(e: SourceError) -> str {
         .Exec(inner) => inner.message()
         .Command(message) => message.clone()
         .Parse(message) => "cannot parse output: $message"
+        .Told { message, .. } => message.clone()
+    }
+}
+
+pub fn SourceError.kind(e: SourceError) -> ProblemKind {
+    match e {
+        .Exec(.TimedOut { .. }) => .TimedOut
+        .Exec(_) | .Command(_) | .Parse(_) => .Other
+        .Told { kind, .. } => kind
     }
 }
 
@@ -112,6 +126,15 @@ pub fn Answers.success(a: Answers, question: str) -> Option<str> fails { SourceE
     }
 }
 
+/// The newer versions a package manager told of. It may say that there are some with its exit
+/// code, and print nothing when there are none.
+priv fn read_updates(source: str, answers: Answers) -> Map<str, str> fails { SourceError } {
+    let said = answers.said.lookup("$source outdated") ?? return Map.new()
+    if said is .Ok(ended) { if ended.success() && ended.stdout.trim().is_empty() { return Map.new() } }
+    let text = answers.output("$source outdated")? ?? ""
+    if source == "uv" { parse_uv_outdated(text) } else { parse_outdated(text)? }
+}
+
 /// How long a package manager may take to answer.
 const ASK_SECONDS: u64 = 60
 const BREW_SECONDS: u64 = 120
@@ -156,20 +179,25 @@ pub fn collect(config: Config, tooling: Tooling) -> Collected needs { System, Ha
     let answers = Answers { said: Map.new() }
     for i in 0..asked.len() { answers.said.insert(asked[i].0.clone(), replies[i].clone()) }
 
-    let out = Collected { components: [], errors: [] }
+    let out = Collected { components: [], problems: [], silent: [], no_updates: [] }
     let cask_apps: Vec<str> = []
     let read = try read_homebrew(answers)
     match read {
         .Ok(found) => {
             for l in found.components { out.components.push(l.verified(tooling.home)) }
             cask_apps = found.app_paths.clone()
+            if found.no_updates is .Some(e) { out.without_updates("brew outdated", ["brew", "cask"], e) }
         }
         .Err(e) => out.failed("brew", e)
     }
     for source in ["npm", "pnpm", "bun", "uv", "pipx", "cargo"] {
         let read = try read_source(source, answers, tooling)
         match read {
-            .Ok(found) => for c in found { out.components.push(c.clone()) }
+            .Ok(found) => {
+                for c in found.components { out.components.push(c.clone()) }
+                if found.no_updates is .Some(e) { out.without_updates("$source outdated", [source.clone()], e) }
+                if found.problem is .Some(e) { out.tell(source, e) }
+            }
             .Err(e) => out.failed(source, e)
         }
     }
@@ -193,30 +221,59 @@ pub fn collect(config: Config, tooling: Tooling) -> Collected needs { System, Ha
     out
 }
 
+priv fn Collected.tell(mut c: Collected, subject: str, e: SourceError) needs { std.Log } {
+    std.Log.warn("$subject: ${e.message()}")
+    c.problems.push(Problem { subject: subject.clone(), kind: e.kind(), detail: e.message() })
+}
+
 priv fn Collected.failed(mut c: Collected, source: str, e: SourceError) needs { std.Log } {
-    std.Log.warn("$source failed: ${e.message()}")
-    c.errors.push("$source: ${e.message()}")
+    c.tell(source, e)
+    c.silent.push(source.clone())
+    // One command lists both.
+    if source == "brew" { c.silent.push("cask") }
+}
+
+/// Without knowing what is newer, the inventory still stands.
+priv fn Collected.without_updates(mut c: Collected, question: str, sources: Vec<str>, e: SourceError) needs { std.Log } {
+    c.tell(question, e)
+    for source in sources { c.no_updates.push(source.clone()) }
+}
+
+/// What one package manager told.
+pub struct SourceReading {
+    pub components: Vec<Component>
+    /// Why it did not say which ones have a newer version.
+    pub no_updates: Option<SourceError> = .None
+    /// Something wrong with it that leaves some out.
+    pub problem: Option<SourceError> = .None
 }
 
 /// The components of one package manager, or none when it was not asked.
-pub fn read_source(source: str, answers: Answers, tooling: Tooling) -> Vec<Component> needs { std.sys.Fs, std.Log } fails { SourceError } {
+pub fn read_source(source: str, answers: Answers, tooling: Tooling) -> SourceReading needs { std.sys.Fs, std.Log } fails { SourceError } {
+    let nothing = SourceReading { components: [] }
+    let problem: Option<SourceError> = .None
     let listed: Vec<Listed> = match source {
-        "npm" => parse_npm(answers.output("npm")? ?? return [])?
-        "pnpm" => parse_pnpm(answers.output("pnpm")? ?? return [])?
+        "npm" => parse_npm(answers.output("npm")? ?? return nothing)?
+        "pnpm" => parse_pnpm(answers.output("pnpm")? ?? return nothing)?
         "bun" => read_bun(answers)?
-        "uv" => parse_uv(answers.success("uv")? ?? return [])
-        "pipx" => parse_pipx(answers.output("pipx")? ?? return [])?
+        "uv" => parse_uv(answers.success("uv")? ?? return nothing)
+        "pipx" => {
+            let said = parse_pipx(answers.output("pipx")? ?? return nothing)?
+            // It lists the ones that work and ends badly when there are others, without
+            // saying which. Without any it ends well.
+            if (try answers.success("pipx")).is_err() { problem = .Some(.Told { kind: .BrokenPackages, message: "`pipx list` says that some of its environments have problems" }) }
+            said
+        }
         _ => {
-            let said = answers.success("cargo")? ?? return []
+            let said = answers.success("cargo")? ?? return nothing
             let root = cargo_root(tooling)
             parse_cargo(said, root, std.sys.Fs.read_text(std.path.join(root, ".crates.toml")) ?? "")
         }
     }
-    let out = listed.map { l => l.verified(tooling.home) }
-    // Newer versions are a bonus: without them (offline, registry down) the inventory
-    // still stands. Nothing outdated prints nothing.
-    if (try answers.output("$source outdated")) is .Ok(newer) {
-        if newer is .Some(said) { set_latest(mut out, if source == "uv" { parse_uv_outdated(said) } else { parse_outdated(said) }) }
+    let out = SourceReading { components: listed.map { l => l.verified(tooling.home) }, problem }
+    match (try read_updates(source, answers)) {
+        .Ok(newer) => set_latest(mut out.components, newer)
+        .Err(e) => out.no_updates = .Some(e.clone())
     }
     out
 }

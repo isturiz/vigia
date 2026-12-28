@@ -122,10 +122,10 @@ pub layer Analyst.Apart(program: str): Analyst needs { Analyst, System, Halt, st
             }
         })
         if answer is .Some(result) { return result.clone()? }
-        fail Failure { error: .Process(match ended {
-            .Ok(e) => cut_short(e)
-            .Err(e) => e.message()
-        }) }
+        fail Failure { error: match ended {
+            .Ok(e) => AnalyzeError.of(.Other, cut_short(e))
+            .Err(e) => AnalyzeError.of_exec(e)
+        } }
     }
     fn providers(config: AgentConfig) -> Vec<ProviderStatus> { Analyst.providers(config) }
     fn models(provider: Provider, config: AgentConfig, refresh: bool) -> Vec<ModelInfo> fails { AnalyzeError } { Analyst.models(provider, config, refresh)? }

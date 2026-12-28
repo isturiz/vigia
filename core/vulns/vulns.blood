@@ -11,14 +11,18 @@ pub struct Scan {
     pub scanned: Set<str>
     /// Repository URLs learned from providers, by component key.
     pub repositories: Map<str, str>
-    pub errors: Vec<str>
+    pub problems: Vec<Problem>
+    /// Component keys that should have been checked and could not.
+    pub missed: Set<str>
 }
 
-pub fn Scan.new() -> Scan { Scan { vulns: Map.new(), scanned: Set.new(), repositories: Map.new(), errors: [] } }
+pub fn Scan.new() -> Scan { Scan { vulns: Map.new(), scanned: Set.new(), repositories: Map.new(), problems: [], missed: Set.new() } }
 
-pub fn Scan.failed(message: str) -> Scan {
+/// None of these components could be checked.
+pub fn Scan.failed(scanner: str, kind: ProblemKind, detail: str, components: [Component]) -> Scan {
     let scan = Scan.new()
-    scan.errors.push(message.clone())
+    scan.problems.push(Problem { subject: scanner.clone(), kind, detail: detail.clone() })
+    for c in components { let _ = scan.missed.insert(c.key()) }
     scan
 }
 
@@ -26,7 +30,8 @@ priv fn Scan.merge(mut s: Scan, other: Scan) {
     other.vulns.for_each { key, found => s.add(key, found) }
     for key in other.scanned.items_view() { let _ = s.scanned.insert(key.clone()) }
     other.repositories.for_each { key, url => s.repositories.insert(key.clone(), url.clone()) }
-    for e in other.errors { s.errors.push(e.clone()) }
+    for p in other.problems { s.problems.push(p.clone()) }
+    for key in other.missed.items_view() { let _ = s.missed.insert(key.clone()) }
 }
 
 pub fn Scan.add(mut s: Scan, key: str, found: Vec<Vulnerability>) {

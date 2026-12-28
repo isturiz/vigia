@@ -36,6 +36,6 @@ test "without OSV the packages count as not scanned" {
         http.ClientStubCtrl.on_post("/v1/querybatch", 503, "busy")
         let c = sample_component("npm:x", "1")
         let scan = scan_osv([c.clone()])
-        assert scan.errors.len() == 1 && scan.errors[0].starts_with("osv: ") && join_scan([c], scan)[0].coverage is .None
+        assert scan.problems.len() == 1 && scan.problems[0].subject == "osv" && scan.problems[0].kind is .Unavailable && scan.missed.contains("npm:x") && join_scan([c], scan)[0].coverage is .None
     }
 }

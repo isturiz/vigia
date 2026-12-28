@@ -18,6 +18,10 @@ const CLAUDE_SYSTEM: str = "You are a security analyst. Follow the instructions 
 /// instructions, where it runs and on which system.
 const CLAUDE_QUIET: [(str, str); 3] = [("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"), ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"), ("CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO", "1")]
 
+/// How many times it asks again when it gets no answer: about a minute. By itself it goes on
+/// for three, and without a network there is nothing to wait for.
+const CLAUDE_RETRIES: str = "7"
+
 /// Rules against reading pages of the local network. Claude Code reads an address in numbers,
 /// however it is written, before it compares it.
 priv fn local_rules() -> str {
@@ -44,7 +48,7 @@ pub fn claude_args(config: AgentConfig, program: str) -> Vec<str> {
 }
 
 priv fn claude_exec(config: AgentConfig, tooling: Tooling, args: Vec<str>, seconds: u64) -> Exec needs { std.sys.Fs } fails { AnalyzeError } {
-    try { tooling.exec(config.claude, args, seconds)? } catch { _ => fail AnalyzeError.Process("${config.claude} not found; install Claude Code") }
+    try { tooling.exec(config.claude, args, seconds)? } catch { _ => fail AnalyzeError.of(.NotInstalled, "${config.claude} not found; install Claude Code") }
 }
 
 /// What `claude auth status` answers, or nothing at all.
@@ -55,19 +59,22 @@ priv fn claude_account(config: AgentConfig, tooling: Tooling) -> std.json.Value 
 
 priv fn claude_run(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str, program: str) -> Ended needs { System, Halt } fails { AnalyzeError } {
     let account = claude_account(config, tooling)?
+    // Asking anyway would only try again for a while and fail.
+    if json_at(account, "/loggedIn") == .Some(.Bool(false)) { fail AnalyzeError.of(.NoAccess, "Claude Code is not signed in") }
     let command = claude_exec(config, tooling, claude_args(config, program), config.timeout_minutes * 60)?
     let changes: Vec<(str, str)> = [(PRIVATE.clone(), std.text.join(private_words(json_str(account, "/email") ?? ""), "\n"))]
     for quiet in CLAUDE_QUIET { changes.push((quiet.0.clone(), quiet.1.clone())) }
+    changes.push(("CLAUDE_CODE_MAX_RETRIES", CLAUDE_RETRIES.clone()))
     command.env = .Some(tooling.environment(tooling.env, changes))
     make_work_dir(work_dir)?
     command.cwd = work_dir.clone()
     command.stdin = .Some("$PROMPT\n${agent_input(job, config.language)}")
-    try { command.run()? } catch { e => fail AnalyzeError.Process(e.message()) }
+    try { command.run()? } catch { e => fail AnalyzeError.of_exec(e) }
 }
 
 pub fn claude_analyze(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str, program: str) -> Analysis needs { System, Halt } fails { Failure } {
     let ended = try { claude_run(job, config, tooling, work_dir, program)? } catch { e => fail Failure { error: e } }
-    if ended.stdout.trim().is_empty() { fail Failure { error: .Process(ended.failure()) } }
+    if ended.stdout.trim().is_empty() { fail Failure { error: AnalyzeError.of(.Other, ended.failure()) } }
     parse_envelope(ended.stdout)?
 }
 
@@ -107,10 +114,10 @@ pub fn claude_models(config: AgentConfig, tooling: Tooling, work_dir: str) -> Ve
         session.kill()
         listed?
     } catch {
-        ExecError.TimedOut { .. } => fail AnalyzeError.Process("Claude Code did not list its models")
-        e => fail AnalyzeError.Process(e.message())
+        ExecError.TimedOut { .. } => fail AnalyzeError.of(.TimedOut, "Claude Code did not list its models")
+        e => fail AnalyzeError.of_exec(e)
     }
-    if greeting.is_empty() { fail AnalyzeError.Output("Claude Code listed no models; update it with `claude update`") }
+    if greeting.is_empty() { fail AnalyzeError.of(.Other, "Claude Code listed no models; update it with `claude update`") }
     greeting
 }
 
@@ -152,6 +159,11 @@ struct ClaudeEnvelope {
     is_error: bool = false
     subtype: Option<str> = .None
     result: Option<str> = .None
+    /// What went wrong on the way to the API, and what it answered, if it did.
+    api_error: Option<str> = .None
+    api_error_status: Option<u64> = .None
+    /// Why it stopped.
+    terminal_reason: Option<str> = .None
     structured_output: Option<std.json.Value> = .None
     total_cost_usd: Option<f64> = .None
     /// By model: reading a page goes through a smaller one.
@@ -169,10 +181,29 @@ struct ClaudeModelUsage {
     @std.Json(rename: "costUSD") cost_usd: f64 = 0.0
 }
 
+/// What kind of problem an envelope tells of.
+priv fn ClaudeEnvelope.problem(e: ClaudeEnvelope) -> ProblemKind {
+    let words = e.result ?? ""
+    match e.api_error ?? "" {
+        "connection_failed" => return .NoNetwork
+        "no_credential" => return .NoAccess
+        _ => {}
+    }
+    if e.api_error_status is .Some(status) { return status_problem(status, words) }
+    match e.terminal_reason ?? "" {
+        "blocking_limit" => return .LimitReached
+        "structured_output_retry_exhausted" => return .BadAnswer
+        _ => {}
+    }
+    // Versions without those fields put the system's code at the end of the message.
+    let last = words.split("(")
+    if is_network_code(last[last.len() - 1].split(")")[0]) { .NoNetwork } else { .Other }
+}
+
 /// Extracts the structured output from the `--output-format json` envelope.
 pub fn parse_envelope(stdout: str) -> Analysis fails { Failure } {
     let envelope = try { std.json.decode<ClaudeEnvelope>(stdout.trim())? } catch {
-        e => fail Failure { error: .Output("not a result envelope ($e): ${head(stdout)}") }
+        e => fail Failure { error: AnalyzeError.of(.BadAnswer, "not a result envelope ($e): ${head(stdout)}") }
     }
     let used = Usage {}
     // The model that did the analysis: the one most of the cost went to.
@@ -187,10 +218,10 @@ pub fn parse_envelope(stdout: str) -> Analysis fails { Failure } {
     }
     if envelope.total_cost_usd is .Some(cost) { if cost > 0.0 { used.cost_usd = .Some(cost) } }
     let usage: Option<Usage> = if used.is_empty() { .None } else { .Some(used) }
-    if envelope.is_error { fail Failure { error: .Agent(head(envelope.result ?? envelope.subtype ?? "unknown error")), usage } }
+    if envelope.is_error { fail Failure { error: AnalyzeError.of(envelope.problem(), head(envelope.result ?? envelope.subtype ?? "unknown error")), usage } }
     let answer = if envelope.structured_output is .Some(value) { value.encode() } else {
         // Some builds put the JSON in `result`.
-        envelope.result ?? fail Failure { error: .Output("no structured output"), usage }
+        envelope.result ?? fail Failure { error: AnalyzeError.of(.BadAnswer, "no structured output"), usage }
     }
     let output = try { parse_answer(answer)? } catch { e => fail Failure { error: e, usage } }
     Analysis { output, model, usage }

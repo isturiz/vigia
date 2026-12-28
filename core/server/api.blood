@@ -195,9 +195,7 @@ priv fn answer_slow(route: Route, req: http.Request, m: Machine) -> http.Respons
         .Models => {
             let config = ConfigFile.load() ?? Config {}
             json(ModelsResponse { models: try { Analyst.models(provider_param(req)?, config.agent, is_true(req, "refresh")?)? } catch {
-                AnalyzeError.Process(why) => fail RunError.Provider(why)
-                AnalyzeError.Agent(why) => fail RunError.Provider(why)
-                AnalyzeError.Output(why) => fail RunError.Provider(why)
+                AnalyzeError { detail, .. } => fail RunError.Provider(detail)
                 _ => ?
             } })
         }

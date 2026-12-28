@@ -59,7 +59,15 @@ pub fn Ended.failure(e: Ended) -> str {
     let lines = e.stderr.trim().lines()
     let from = if lines.len() > 3 { lines.len() - 3 } else { 0 }
     let tail = std.text.join(lines.slice(from, lines.len()), " | ")
-    if e.code is .Some(code) { "exit $code: $tail" } else { "killed by signal: $tail" }
+    let how = if e.code is .Some(code) { "exit $code" } else { "killed by signal" }
+    if tail.is_empty() { "$how, without a word" } else { "$how: $tail" }
+}
+
+/// Whether a name of the system's errors, as Node and others tell them, means that there is
+/// no way to the other side.
+fn is_network_code(code: str) -> bool {
+    for known in ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ENETUNREACH", "ENETDOWN", "EHOSTUNREACH", "ETIMEDOUT", "ERR_SOCKET_TIMEOUT"] { if code == known { return true } }
+    false
 }
 
 /// How long a running command goes without looking at the clock and at [[vigia.Halt]].

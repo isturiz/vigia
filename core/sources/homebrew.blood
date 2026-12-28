@@ -5,6 +5,8 @@ pub struct Found {
     pub components: Vec<Listed>
     /// App bundles installed by casks, so the app source does not list them twice.
     pub app_paths: Vec<str>
+    /// Why it did not say what has a newer version.
+    pub no_updates: Option<SourceError> = .None
 }
 
 /// A Homebrew command that leaves its catalogue as it is.
@@ -21,11 +23,11 @@ priv fn read_homebrew(answers: Answers) -> Found fails { SourceError } {
     }
     let .Some(said) = info else { return Found { components: [], app_paths: [] } }
     // `brew outdated` exits non-zero when something is outdated; only the JSON matters.
-    let newer = try { answers.output("brew outdated")? } catch {
-        SourceError.Command(_) => .None
-        _ => ?
+    // Without it what is installed is still known.
+    match (try answers.output("brew outdated")) {
+        .Ok(newer) => parse_homebrew(said, newer)?
+        .Err(e) => Found { no_updates: .Some(e.clone()), ..parse_homebrew(said, .None)? }
     }
-    parse_homebrew(said, newer)?
 }
 
 /// Whether Homebrew still has a cask on record. It exits 1 without a word when not.

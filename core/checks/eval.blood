@@ -120,7 +120,7 @@ priv fn still_lists(source: str, name: str, tooling: Tooling) -> bool needs { Sy
     let answers = Answers { said: Map.new() }
     answers.said.insert(source.clone(), reply)
     let found = provide { std.Log.Null } { read_source(source, answers, tooling)? }
-    for c in found { if c.name == name { return true } }
+    for c in found.components { if c.name == name { return true } }
     false
 }
 

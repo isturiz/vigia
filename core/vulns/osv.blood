@@ -62,7 +62,7 @@ priv fn osv_request(move request: http.ClientRequest) -> http.ClientRequest {
 }
 
 priv fn scan_osv(packages: [Component]) -> Scan needs { http.Client, std.Log } {
-    let ids = try { ask_osv(packages)? } catch { e => return Scan.failed("osv: $e") }
+    let ids = try { ask_osv(packages)? } catch { e => return Scan.failed("osv", http_problem(e), "$e", packages) }
     let unique: Set<str> = Set.new()
     for list in ids { for id in list { let _ = unique.insert(id.clone()) } }
     let wanted = unique.items()

@@ -112,11 +112,14 @@ test "older models get a request they accept" {
 test "failures say why and what they used" {
     let junk = streamed("end_turn", ["{\"type\":\"text\",\"text\":\"I would rather not.\"}"])
     let overloaded: (u16, str) = (200, "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")
-    let cases: Vec<(Vec<(u16, str)>, str, u64)> = [
-        ([streamed("refusal", [])], "declined the request (cyber)", 110), ([streamed("max_tokens", [])], "cut short (max_tokens)", 110),
-        ([junk.clone(), junk.clone(), junk.clone()], "I would rather not.", 330), ([overloaded], "overloaded_error: Overloaded", 0),
-        ([(400, "{\"error\":{\"message\":\"web search is not enabled\"}}")], "web search is not enabled", 0), ([(200, "data: {\"type\":\"ping\"}\n\n")], "closed the connection", 0),
-        ([(503, "a"), (503, "b"), (503, "last")], "503", 0),
+    let late: (u16, str) = (200, "data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"later\"}}\n\n")
+    let credit: (u16, str) = (400, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API.\"}}")
+    let cases: Vec<(Vec<(u16, str)>, str, u64, ProblemKind)> = [
+        ([streamed("refusal", [])], "declined the request (cyber)", 110, .Other), ([streamed("max_tokens", [])], "cut short (max_tokens)", 110, .BadAnswer),
+        ([junk.clone(), junk.clone(), junk.clone()], "I would rather not.", 330, .BadAnswer), ([overloaded], "overloaded_error: Overloaded", 0, .Unavailable),
+        ([(400, "{\"error\":{\"message\":\"web search is not enabled\"}}")], "web search is not enabled", 0, .Other), ([(200, "data: {\"type\":\"ping\"}\n\n")], "closed the connection", 0, .NoNetwork),
+        ([(503, "a"), (503, "b"), (503, "last")], "503", 0, .Unavailable), ([(429, "{}"), (429, "{}"), (429, "{}")], "429", 0, .LimitReached), ([(401, "{}")], "rejected the API key", 0, .NoAccess),
+        ([(403, "{}")], "403", 0, .NoAccess), ([late], "later", 0, .LimitReached), ([credit], "credit balance", 0, .LimitReached),
     ]
     for c in cases {
         provide { System, Halt.Never, std.Log.Null, Keychain.Memory, http.Client.Stub(.empty()) } {
@@ -124,7 +127,7 @@ test "failures say why and what they used" {
             Keychain.set(.Anthropic, Secret.new(KEY))?
             provide { Scripted(c.0) } {
                 if (try anthropic_analyze(sample_job("brew:ffmpeg", "9.1"), api_config("claude-opus-5-5", .None))) is .Err(e) {
-                    assert e.error.message().contains(c.1) && (e.usage ?? Usage {}).total() == c.2
+                    assert e.error.message().contains(c.1) && (e.usage ?? Usage {}).total() == c.2 && e.error.kind == c.3
                 } else { assert false }
             }
         }
@@ -144,7 +147,7 @@ test "a busy API is tried again" {
 test "every page of models that can search is listed" {
     provide { System, Halt.Never, std.Log.Null, Keychain.Memory, http.Client.Stub(.empty()) } {
         serve_models()
-        if (try anthropic_models()) is .Err(e) { assert e.message().contains("vigia api-key set") } else { assert false }
+        if (try anthropic_models()) is .Err(e) { assert e.kind is .NoAccess && e.message().contains("vigia api-key set") } else { assert false }
         Keychain.set(.Anthropic, Secret.new(KEY))?
         let models = anthropic_models()?
         assert models.len() == 2 && models[0].name == "Claude Opus 5.5" && models[0].efforts == ["low", "medium", "high", "max"]

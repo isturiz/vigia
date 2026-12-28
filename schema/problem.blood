@@ -1,0 +1,144 @@
+/// What went wrong in a run, by its kind: what to do about it depends on that, and not on the
+/// words of whoever failed, which are kept as a detail.
+namespace vigia
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ProblemKind {
+    NoNetwork
+    /// Nobody is signed in, there is no key, or the account may not be used.
+    NoAccess
+    /// The limit of the plan, of the API or of its credit.
+    LimitReached
+    /// The program that does it is not there.
+    NotInstalled
+    /// Who had to answer is down or busy.
+    Unavailable
+    TimedOut
+    /// It answered something else than asked.
+    BadAnswer
+    /// pipx keeps environments that no longer work.
+    BrokenPackages
+    /// The service stopped halfway.
+    Interrupted
+    Other
+}
+
+/// Whether it would happen to every component: going on with the rest only repeats it.
+pub fn ProblemKind.is_shared(k: ProblemKind) -> bool { k is .NoNetwork | .NoAccess | .LimitReached | .NotInstalled | .Unavailable }
+
+/// Something that went wrong in a run.
+@derive(Eq, Show, std.Json)
+pub struct Problem {
+    /// What it happened to: a component, a package manager or a scanner, by their names.
+    /// Empty when it was to the whole run.
+    pub subject: str = ""
+    pub kind: ProblemKind
+    /// Who was asked, when it was an analysis.
+    @std.Json(omit_empty: true) pub provider: Option<Provider> = .None
+    /// The error as it came.
+    pub detail: str = ""
+}
+
+/// What happened, in words.
+pub fn ProblemKind.title(k: ProblemKind) -> str {
+    match k {
+        .NoNetwork => "No network"
+        .NoAccess => "No session or key that works"
+        .LimitReached => "Limit reached"
+        .NotInstalled => "Not installed"
+        .Unavailable => "It is down or busy"
+        .TimedOut => "It took too long"
+        .BadAnswer => "The answer was of no use"
+        .BrokenPackages => "Some environments are broken"
+        .Interrupted => "Interrupted"
+        .Other => "It failed"
+    }
+}
+
+/// What to do about it, or `None` when only the detail can tell.
+pub fn Problem.advice(p: Problem) -> Option<str> {
+    .Some(match p.kind {
+        .NoNetwork => "Look at the connection and start another run."
+        .NoAccess => match p.provider {
+            .Some(.Anthropic) => "Save a key that works in Settings, or with `vigia api-key set`."
+            .Some(.Opencode) => "Connect the account of the model with `opencode auth login`."
+            _ => "Run `claude` and log in. If you already are, look at whether your plan is active."
+        }
+        .LimitReached => match p.provider {
+            .Some(.Anthropic) => "Look at the limits and the credit of your account in the Claude Console, or choose another model."
+            .Some(.Opencode) => "Look at the limits of the account the model uses, or choose another model."
+            _ => "Wait until your plan's limit resets, or choose another model or provider."
+        }
+        .NotInstalled => match p.provider {
+            .Some(.Opencode) => "Install OpenCode, or choose another provider."
+            .Some(.Claude) => "Install Claude Code, or choose another provider."
+            _ => return .None
+        }
+        .Unavailable => "Start another run later."
+        .TimedOut => if p.provider.is_some() { "Raise the time limit in Settings, or lower the effort." } else { "Start another run. If it happens again, run it by hand to see why." }
+        .BadAnswer => "Analyze it again. If it happens again, choose another model."
+        .BrokenPackages => "vigia cannot see what is in them. `pipx list` says which ones, and `pipx reinstall-all` repairs them."
+        .Interrupted => "Start another run: what was analyzed stays."
+        .Other => return .None
+    })
+}
+
+/// The problems of a run. Runs from before there were kinds only have their words.
+pub fn RunSummary.all_problems(r: RunSummary) -> Vec<Problem> {
+    if !r.problems.is_empty() { return r.problems.clone() }
+    r.errors.filter { e => e != CANCELLED }.map { e => Problem { kind: .Other, detail: e.clone() } }
+}
+
+/// Adds a problem, also in the words that older clients read.
+pub fn RunSummary.add_problem(mut r: RunSummary, p: Problem) {
+    r.errors.push(if p.subject.is_empty() { p.detail.clone() } else { "${p.subject}: ${p.detail}" })
+    r.problems.push(p.clone())
+}
+
+/// What a run that was cancelled says of itself, which its status already does.
+pub const CANCELLED: str = "cancelled"
+
+/// Problems of the same kind, which are told together.
+@derive(Eq, Show)
+pub struct ProblemGroup {
+    pub kind: ProblemKind
+    pub advice: Option<str>
+    pub problems: Vec<Problem>
+}
+
+/// The names of what it happened to.
+pub fn ProblemGroup.subjects(g: ProblemGroup) -> Vec<str> { g.problems.filter { p => !p.subject.is_empty() }.map { p => p.subject.clone() } }
+
+/// Whether it is what stopped the analyses, which is of no component in particular.
+pub fn ProblemGroup.stopped_all(g: ProblemGroup) -> bool { g.kind.is_shared() && g.problems.find_index({ p => p.subject.is_empty() }).is_some() }
+
+/// The problems of a run by kind and by what to do, in the order they came.
+pub fn RunSummary.problem_groups(r: RunSummary) -> Vec<ProblemGroup> {
+    let groups: Vec<ProblemGroup> = []
+    for p in r.all_problems() {
+        let advice = p.advice()
+        let at = groups.find_index({ g => g.kind == p.kind && g.advice == advice })
+        if at is .Some(i) { groups[i].problems.push(p.clone()) } else { groups.push(ProblemGroup { kind: p.kind, advice, problems: [p.clone()] }) }
+    }
+    groups
+}
+
+priv fn run_with(problems: Vec<Problem>, errors: Vec<str>) -> RunSummary {
+    RunSummary { id: 1, trigger: .Manual, status: .Partial, started_at: "", finished_at: .None, components: 0, planned: 0, analyzed: 0, failed: 0, errors: errors.clone(), problems: problems.clone() }
+}
+
+test "problems are told by kind and by what to do" {
+    let mine = Problem { subject: "brew:a", kind: .TimedOut, provider: .Some(.Claude), detail: "x" }
+    let other = Problem { subject: "npm updates", kind: .TimedOut, detail: "y" }
+    let groups = run_with([mine.clone(), other, Problem { subject: "brew:b", ..mine }], ["brew:a: x"]).problem_groups()
+    assert groups.len() == 2 && groups[0].subjects() == ["brew:a", "brew:b"] && (groups[0].advice ?? "").contains("time limit") && groups[1].subjects() == ["npm updates"]
+    for kind in [ProblemKind.NoNetwork, .NoAccess, .LimitReached, .Unavailable, .TimedOut, .BadAnswer, .BrokenPackages, .Interrupted] {
+        for provider in PROVIDERS { assert Problem { kind, provider: .Some(provider) }.advice().is_some() && !kind.title().is_empty() }
+    }
+}
+
+test "a run from before there were kinds keeps its words" {
+    let old = std.json.decode<RunSummary>("{\"id\":26,\"trigger\":\"manual\",\"status\":\"partial\",\"started_at\":\"\",\"finished_at\":null,\"components\":9,\"planned\":2,\"analyzed\":0,\"failed\":2,\"errors\":[\"brew:x: agent reported an error: y\",\"cancelled\"]}")?
+    assert old.postponed == 0 && old.all_problems() == [Problem { kind: .Other, detail: "brew:x: agent reported an error: y" }] && old.problem_groups()[0].advice == .None
+}

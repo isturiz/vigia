@@ -63,6 +63,24 @@ test "uv tools and their newer versions" {
     assert newer.lookup("ruff") == .Some("0.14.2") && newer.len() == 1
 }
 
+test "pipx says when some of its environments are broken" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let one = r#"{"venvs":{"httpie":{"metadata":{"main_package":{"package":"httpie","package_version":"3.2.4"}}}}}"#
+        // What it printed, how it ended, how many there are and what is wrong. With `--json` it
+        // does not say which ones.
+        for row in [(one.clone(), 0u8, 1u64, ""), (one, 1, 1, "broken_packages"), ("{\"venvs\": {}}", 1, 0, "broken_packages"), ("{\"venvs\": {}}", 0, 0, "")] {
+            let answers = Answers { said: Map.new() }
+            answers.said.insert("pipx", .Ok(Ended { code: .Some(row.1), stdout: row.0.clone(), stderr: "\n" }))
+            let read = read_source("pipx", answers, Tooling.of("/u", []))?
+            assert read.components.len() == row.2 && (if read.problem is .Some(e) { wire(e.kind()) } else { "" }) == row.3
+        }
+        // Nothing at all is another thing, and it does not end in the middle of a sentence.
+        let silent = Answers { said: Map.new() }
+        silent.said.insert("pipx", .Ok(Ended { code: .Some(1), stdout: "", stderr: "" }))
+        assert if (try read_source("pipx", silent, Tooling.of("/u", []))) is .Err(e) { e.message() == "exit 1, without a word" } else { false }
+    }
+}
+
 test "pipx environments" {
     let listed = parse_pipx(r#"{"venvs":{"httpie":{"metadata":{"main_package":{"package":"httpie","package_version":"3.2.4"}}}}}"#)?
     assert listed[0].component.key() == "pipx:httpie" && listed[0].component.homepage == .Some("https://pypi.org/project/httpie/")

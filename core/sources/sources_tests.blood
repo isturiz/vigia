@@ -43,6 +43,17 @@ test "formulae and casks, with their newer versions" {
     assert hex.location == .Some("/Applications/Hex.app") && hex.description == .Some("Hex")
 }
 
+test "Homebrew without its updates still says what is installed" {
+    let info = "{\"formulae\":[{\"name\":\"zstd\",\"full_name\":\"zstd\",\"installed\":[{\"version\":\"1.6.0\"}]}]}"
+    for reply in [Result<Ended, ExecError>.Err(.TimedOut { program: "brew", seconds: 120 }), .Ok(Ended { code: .Some(1), stdout: "", stderr: "curl: (6) Could not resolve host" })] {
+        let answers = Answers { said: Map.new() }
+        answers.said.insert("brew", .Ok(Ended { code: .Some(0), stdout: info.clone(), stderr: "" }))
+        answers.said.insert("brew outdated", reply.clone())
+        let found = read_homebrew(answers)?
+        assert found.components.len() == 1 && found.no_updates.is_some()
+    }
+}
+
 test "casks say what they installed" {
     let info = r#"{"casks": [
         {"token": "vm", "full_token": "vm", "version": "2.2.5,21124", "installed": "2.2.3,20963", "artifacts": [

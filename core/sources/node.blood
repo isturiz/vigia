@@ -79,9 +79,16 @@ pub fn parse_bun(output: str) -> Vec<Listed> {
 @derive(std.Json)
 struct Newer { latest: Option<str> = .None }
 
-/// `npm outdated --json` and `pnpm outdated --format json`: `{name: {latest}}`.
-pub fn parse_outdated(output: str) -> Map<str, str> {
+/// `npm outdated --json` and `pnpm outdated --format json`: `{name: {latest}}`. When they
+/// cannot reach the registry they print `{"error": {code, …}}` in the same place.
+pub fn parse_outdated(output: str) -> Map<str, str> fails { SourceError } {
     let out: Map<str, str> = Map.new()
+    let document = std.json.Value.parse(output) ?? fail SourceError.Parse(head(output))
+    if json_str(document, "/error/code") is .Some(code) {
+        let message = json_str(document, "/error/summary") ?? json_str(document, "/error/message") ?? code.clone()
+        let lost = is_network_code(code) || code == "ERR_PNPM_OUTDATED_REGISTRY_ERROR" || code == "ERR_PNPM_META_FETCH_FAIL"
+        fail SourceError.Told { kind: if lost { .NoNetwork } else { .Other }, message: head(message) }
+    }
     let entries = std.json.decode<Map<str, Newer>>(output) ?? Map.new<str, Newer>()
     entries.for_each { name, entry => if entry.latest is .Some(latest) { out.insert(name.clone(), latest.clone()) } }
     out
@@ -93,9 +100,28 @@ test "bun lists scoped packages and where they are" {
     assert listed[0].files == ["/u/.bun/install/global/node_modules/@scope/tool"] && listed[1].component.name == "plain"
 }
 
+test "bun without global packages is not a failure" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        for row in [("error: No package.json was found for directory \"/u/.bun/install/global\"\nnote: Run \"bun init\"", true), ("error: something else", false)] {
+            let answers = Answers { said: Map.new() }
+            answers.said.insert("bun", .Ok(Ended { code: .Some(1), stdout: "", stderr: row.0.clone() }))
+            assert (try read_source("bun", answers, Tooling.of("/u", []))).is_ok() == row.1
+        }
+    }
+}
+
 test "npm and pnpm trees become components" {
     let npm = parse_npm(r#"{"name":"lib","dependencies":{"a":{"version":"1.0.0","path":"/x"},"gone":{"missing":true}}}"#)?
     assert npm.len() == 1 && npm[0].component.name == "a" && npm[0].files.is_empty() && parse_npm("{}")?.is_empty()
     assert parse_pnpm(r#"[{"path":"/g","dependencies":{"b":{"version":"2.0.0","path":"/g/b"}}}]"#)?[0].files == ["/g/b"]
-    assert parse_outdated(r#"{"a":{"current":"1","latest":"2"},"b":{}}"#).len() == 1 && parse_outdated("oops").is_empty()
+    assert parse_outdated(r#"{"a":{"current":"1","latest":"2"},"b":{}}"#)?.len() == 1 && (try parse_outdated("oops")).is_err() && parse_outdated("{}")?.is_empty()
+}
+
+test "a registry out of reach is not the same as nothing newer" {
+    for row in [
+        (r#"{"error":{"code":"ENOTFOUND","summary":"request to https://registry.npmjs.org/x failed","detail":""}}"#, ProblemKind.NoNetwork),
+        (r#"{"error":{"code":"ERR_PNPM_OUTDATED_REGISTRY_ERROR","message":"Failed to fetch metadata"}}"#, .NoNetwork), (r#"{"error":{"code":"EJSONPARSE","summary":"bad"}}"#, .Other),
+    ] { assert if (try parse_outdated(row.0)) is .Err(e) { e.kind() == row.1 && !e.message().is_empty() } else { false } }
+    // A package can be called like that.
+    assert parse_outdated(r#"{"error":{"current":"1.0.0","latest":"1.1.0"}}"#)?.lookup("error") == .Some("1.1.0")
 }

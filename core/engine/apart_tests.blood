@@ -84,7 +84,7 @@ test "what crosses between processes arrives as it was" {
     let order = std.json.decode<Order>(std.json.encode(Order.Analyze { job: job.clone(), config: AgentConfig { effort: .Some("low") } }))?
     let same = if order is .Analyze { job: back, config } { back == job && config == AgentConfig { effort: .Some("low") } } else { false }
     assert same
-    for error in [AnalyzeError.Process("a"), .Agent("b"), .Output("c \"d\"\n")] {
+    for error in [AnalyzeError.of(.Other, "a"), AnalyzeError.of(.NoNetwork, "b"), AnalyzeError.of(.BadAnswer, "c \"d\"\n")] {
         let failure = Failure { error: error.clone(), usage: .Some(Usage { output: 3 }) }
         assert std.json.decode<Failure>(std.json.encode(failure))? == failure && !std.json.encode(failure).contains("\n")
     }

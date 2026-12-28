@@ -17,7 +17,7 @@ pub layer Analyst.Live(tooling: Tooling, work_dir: str, opencode_dir: str, progr
     let lists: Shared<Mutex<Map<str, FreshList>>> = Shared.new_mutex<Map<str, FreshList>>(Map.new())
 
     fn analyze(job: Job, config: AgentConfig) -> Analysis fails { Failure } {
-        let .Some(provider) = config.provider else { fail Failure { error: .Process("no AI provider was chosen") } }
+        let .Some(provider) = config.provider else { fail Failure { error: AnalyzeError.of(.Other, "no AI provider was chosen") } }
         match provider {
             .Claude => claude_analyze(job, config, tooling, work_dir, program)?
             .Anthropic => anthropic_analyze(job, config)?
@@ -44,7 +44,7 @@ pub layer Analyst.Live(tooling: Tooling, work_dir: str, opencode_dir: str, progr
     }
 
     fn set_api_key(provider: Provider, key: Option<Secret>) fails { AnalyzeError } {
-        if !(provider is .Anthropic) { fail AnalyzeError.Process("${provider.name()} takes no API key") }
+        if !(provider is .Anthropic) { fail AnalyzeError.of(.Other, "${provider.name()} takes no API key") }
         anthropic_set_key(key)?
         // Another key may reach other models.
         Shared.with_mutex(lists, { mut m => { let _ = m.remove(wire(provider)) } })

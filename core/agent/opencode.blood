@@ -55,7 +55,7 @@ priv fn opencode_rule(action: str, resource: str, effect: str) -> std.json.Value
 
 /// A process that sees vigia's configuration instead of the user's.
 priv fn opencode_exec(config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs, args: Vec<str>, seconds: u64) -> Exec needs { std.sys.Fs } fails { AnalyzeError } {
-    let command = try { tooling.exec(config.opencode, args, seconds)? } catch { _ => fail AnalyzeError.Process("${config.opencode} not found; install OpenCode") }
+    let command = try { tooling.exec(config.opencode, args, seconds)? } catch { _ => fail AnalyzeError.of(.NotInstalled, "${config.opencode} not found; install OpenCode") }
     command.env = .Some(tooling.environment(tooling.env, [
         ("OPENCODE_CONFIG_DIR", dirs.config.clone()), ("OPENCODE_CONFIG_CONTENT", opencode_config()), ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
         ("OPENCODE_DISABLE_CLAUDE_CODE", "1"), ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
@@ -66,7 +66,7 @@ priv fn opencode_exec(config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs,
 
 /// Hex digits nobody can guess.
 priv fn random_token() -> str needs { std.sys.Random } fails { AnalyzeError } {
-    let bytes = try { std.sys.Random.bytes(32)? } catch { _ => fail AnalyzeError.Process("no randomness") }
+    let bytes = try { std.sys.Random.bytes(32)? } catch { _ => fail AnalyzeError.of(.Other, "no randomness") }
     let hash = std.crypto.Sha256.new()
     hash.update(bytes)
     "${std.enc.hex_32(hash.finish())[..40]}"
@@ -97,8 +97,9 @@ pub fn opencode_analyze(job: Job, config: AgentConfig, tooling: Tooling, dirs: O
         }
         used.add(said.usage)
         if answer is .Err(e) {
-            if e is .Output(why) {
+            if e.kind is .BadAnswer {
                 if !corrected {
+                    let why = e.detail.clone()
                     std.Log.debug("${job.item.key}: answer sent back: $why")
                     corrected = true
                     prompt = "That is not a valid answer: $why\n\n$HOW_TO_ANSWER Send the whole object again, corrected."
@@ -123,7 +124,28 @@ struct Transcript {
     message: str = ""
     text: str = ""
     usage: Usage = Usage {}
-    error: Option<str> = .None
+    error: Option<AnalyzeError> = .None
+    /// Why it is trying again, and how many times it has.
+    retrying: Option<AnalyzeError> = .None
+    attempts: u64 = 0
+}
+
+/// OpenCode tries again until its time is up. After this many times, what fails is not going
+/// to stop failing in the time an analysis has.
+const OPENCODE_ATTEMPTS: u64 = 5
+
+/// What kind of problem an `error` of OpenCode is, by its type and the status the vendor gave.
+priv fn opencode_problem(error: std.json.Value) -> AnalyzeError {
+    let message = json_str(error, "/message") ?? "unknown error"
+    if message.contains("Web Search") { return AnalyzeError.of(.Other, "OpenCode has no web search provider: ask it to search the web once and choose one") }
+    AnalyzeError.of(match json_str(error, "/type") ?? "" {
+        "provider.transport" => .NoNetwork
+        // It has no account for the vendor of the model.
+        "provider.auth" | "provider.no-route" => .NoAccess
+        "provider.rate-limit" | "provider.quota" => .LimitReached
+        "provider.internal" => .Unavailable
+        _ => status_problem(json_count(error, "/status"), message)
+    }, head(message))
 }
 
 /// Runs the command to its end, reading every line as it comes: what it used before running
@@ -136,18 +158,32 @@ priv fn Transcript.follow(mut t: Transcript, command: Exec, prompt: str) -> Agen
             session.kill()
             fail e.clone()
         }
+        if t.gives_up() is .Some(why) {
+            session.kill()
+            fail why.clone()
+        }
         session.end()?
-    } catch { e => fail AnalyzeError.Process(e.message()) }
-    if t.error is .Some(message) { fail AnalyzeError.Agent(message.clone()) }
-    if !ended.success() { fail AnalyzeError.Process(ended.failure()) }
+    } catch {
+        // The time ran out trying again: why it had to is what happened.
+        ExecError.TimedOut { program, seconds } => fail t.retrying.clone() ?? AnalyzeError.of_exec(.TimedOut { program, seconds })
+        ExecError.NotFound(program) => fail AnalyzeError.of_exec(.NotFound(program))
+        ExecError.Halted => fail AnalyzeError.of_exec(.Halted)
+        ExecError.Io(why) => fail AnalyzeError.of_exec(.Io(why))
+        _ => ?
+    }
+    if t.error is .Some(why) { fail why.clone() }
+    if !ended.success() { fail AnalyzeError.of(.Other, ended.failure()) }
     parse_answer(t.text)?
 }
 
 priv fn Transcript.listen(mut t: Transcript, mut session: Session, prompt: str) needs { System, Halt } fails { ExecError } {
     session.send(prompt)?
     session.finish_input()
-    while session.line()? is .Some(line) { t.read(line) }
+    while t.gives_up().is_none() && session.line()? is .Some(line) { t.read(line) }
 }
+
+/// Why it is not worth to go on listening.
+fn Transcript.gives_up(t: Transcript) -> Option<AnalyzeError> { if t.attempts >= OPENCODE_ATTEMPTS { t.retrying.clone() } else { .None } }
 
 pub fn Transcript.read(mut t: Transcript, line: str) {
     let event = std.json.Value.parse(line) ?? .Null
@@ -163,6 +199,9 @@ pub fn Transcript.read(mut t: Transcript, line: str) {
         }
         "step_finish" => {
             let cost: Option<f64> = if part.get_view("cost") is .Some(v) { v.as_f64() } else { .None }
+            // It went on.
+            t.retrying = .None
+            t.attempts = 0
             t.usage.add(Usage {
                 input: json_count(part, "/tokens/input"), cache_read: json_count(part, "/tokens/cache/read"), cache_write: json_count(part, "/tokens/cache/write"),
                 output: json_count(part, "/tokens/output") + json_count(part, "/tokens/reasoning"),
@@ -171,9 +210,10 @@ pub fn Transcript.read(mut t: Transcript, line: str) {
             })
         }
         "tool_use" => if json_str(part, "/tool") == .Some("websearch") { t.usage.web_searches += 1 }
-        "error" => {
-            let message = json_str(event, "/error/message") ?? "unknown error"
-            t.error = .Some(if message.contains("Web Search") { "OpenCode has no web search provider: ask it to search the web once and choose one" } else { head(message) })
+        "error" => t.error = .Some(opencode_problem(event.get("error") ?? .Null))
+        "retry" => {
+            t.retrying = .Some(opencode_problem(event.get("error") ?? .Null))
+            t.attempts = json_count(event, "/attempt")
         }
         _ => {}
     }
@@ -242,10 +282,10 @@ pub fn opencode_models(config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs
         server.kill()
         listed?
     } catch {
-        ExecError.TimedOut { .. } => fail AnalyzeError.Process("OpenCode did not list its models")
-        e => fail AnalyzeError.Process(e.message())
+        ExecError.TimedOut { .. } => fail AnalyzeError.of(.TimedOut, "OpenCode did not list its models")
+        e => fail AnalyzeError.of_exec(e)
     }
-    if models.is_empty() { fail AnalyzeError.Process("OpenCode has no models: connect an account with `opencode auth login`") }
+    if models.is_empty() { fail AnalyzeError.of(.NoAccess, "OpenCode has no models: connect an account with `opencode auth login`") }
     models
 }
 

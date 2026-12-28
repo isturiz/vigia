@@ -11,29 +11,48 @@ pub struct Analysis {
     pub usage: Option<Usage>
 }
 
-/// Why a provider gave no result.
+/// Why a provider gave no result. The kind is told apart here, next to who failed: from here
+/// on nobody reads the words to know what happened.
 @derive(Eq, Show, std.Json)
-pub enum AnalyzeError {
-    /// It could not run, or stopped halfway.
-    Process(str)
-    /// It ran and reported an error.
-    Agent(str)
-    /// It answered something else than asked.
-    Output(str)
+pub struct AnalyzeError {
+    pub kind: ProblemKind
+    /// As it came, for who wants to know more.
+    pub detail: str
 }
 
-/// What went wrong, without saying that an analysis was under way.
-pub fn AnalyzeError.message(e: AnalyzeError) -> str {
+pub fn AnalyzeError.of(kind: ProblemKind, detail: str) -> AnalyzeError { AnalyzeError { kind, detail: detail.clone() } }
+pub fn AnalyzeError.message(e: AnalyzeError) -> str { e.detail.clone() }
+
+/// What it means that the program of a provider gave no result.
+pub fn AnalyzeError.of_exec(e: ExecError) -> AnalyzeError {
+    AnalyzeError.of(match e {
+        .NotFound(_) => .NotInstalled
+        .TimedOut { .. } => .TimedOut
+        .Halted | .Io(_) => .Other
+    }, e.message())
+}
+
+/// What a request that got no answer, or not a good one, tells of.
+fn http_problem(e: http.ClientError) -> ProblemKind {
     match e {
-        .Process(message) | .Agent(message) | .Output(message) => message.clone()
+        .Request { kind, .. } => match kind {
+            .Dns { .. } | .Connect { .. } | .Tls { .. } | .Transport { .. } | .BodyRead { .. } => .NoNetwork
+            // Without a network the first steps are the ones that never end.
+            .Timeout { .. } => .TimedOut
+            _ => .Other
+        }
+        .Response { status, kind, .. } => if status >= 500 || status == 429 { .Unavailable } else if kind is .Decode { .. } | .Malformed { .. } { .BadAnswer } else { .Other }
     }
 }
 
-pub fn AnalyzeError.describe(e: AnalyzeError) -> str {
-    match e {
-        .Process(message) => message.clone()
-        .Agent(message) => "agent reported an error: $message"
-        .Output(message) => "invalid agent output: $message"
+/// What an HTTP status means to who asks a model.
+fn status_problem(status: u64, message: str) -> ProblemKind {
+    match status {
+        401 | 403 => .NoAccess
+        402 | 429 => .LimitReached
+        // Anthropic answers this to an account without credit, as if the request was wrong.
+        400 => if message.contains("credit balance is too low") || message.contains("Credit balance is too low") { .LimitReached } else { .Other }
+        _ => if status >= 500 { .Unavailable } else { .Other }
     }
 }
 
@@ -133,12 +152,12 @@ pub fn agent_input(job: Job, language: str) -> str needs { std.sys.Clock } {
 pub fn make_work_dir(dir: str) needs { std.sys.Fs } fails { AnalyzeError } {
     try {
         std.sys.Fs.make_dir_all(dir)?
-        if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail AnalyzeError.Process("$dir is not a folder") }
+        if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail AnalyzeError.of(.Other, "$dir is not a folder") }
         // Only its owner can.
         set_mode(dir, PRIVATE_DIR)?
         for entry in std.sys.Fs.list(dir)? { std.sys.Fs.remove_tree(std.path.join(dir, entry.name))? }
     } catch {
-        std.sys.IoError { kind, .. } => fail AnalyzeError.Process("cannot prepare $dir: ${describe(kind)}")
+        std.sys.IoError { kind, .. } => fail AnalyzeError.of(.Other, "cannot prepare $dir: ${describe(kind)}")
         _ => ?
     }
 }

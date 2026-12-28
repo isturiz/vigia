@@ -24,8 +24,35 @@ test "claude envelopes" {
     let fenced = json_object([("result", .Str("```json\n${answer_json("brew:x")}\n```"))]).encode()
     assert parse_envelope(fenced)?.usage == .None
     let failed = (try parse_envelope(r#"{"is_error":true,"subtype":"error_during_execution","result":"Overloaded","modelUsage":{"claude-opus-5-5":{"inputTokens":1200,"outputTokens":30}}}"#)).err()
-    assert failed == .Some(Failure { error: .Agent("Overloaded"), usage: .Some(Usage { input: 1200, output: 30 }) })
-    if (try parse_envelope("Error: not logged in")) is .Err(e) { assert e.error is .Output(_) && e.usage == .None } else { assert false }
+    assert failed == .Some(Failure { error: AnalyzeError.of(.Other, "Overloaded"), usage: .Some(Usage { input: 1200, output: 30 }) })
+    if (try parse_envelope("Error: not logged in")) is .Err(e) { assert e.error.kind is .BadAnswer && e.usage == .None } else { assert false }
+}
+
+priv fn failed_with(answer: Result<Analysis, Failure>) -> ProblemKind { if answer is .Err(e) { e.error.kind } else { .Other } }
+
+test "claude says what kind of failure it was" {
+    // As version 2.1.358 answers.
+    for row in [
+        (r#""api_error":"connection_failed","api_error_status":null,"result":"API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)""#, ProblemKind.NoNetwork),
+        (r#""api_error":"no_credential","api_error_status":null,"result":"Not logged in · Please run /login""#, .NoAccess),
+        (r#""api_error_status":401,"result":"Failed to authenticate. API Error: 401 Invalid bearer token""#, .NoAccess), (r#""api_error_status":403,"result":"Claude Code can't use your Claude subscription""#, .NoAccess),
+        (r#""api_error_status":429,"result":"API Error: Server is temporarily limiting requests""#, .LimitReached), (r#""api_error_status":402,"result":"API Error: 402 Payment required""#, .LimitReached),
+        (r#""api_error_status":400,"result":"Credit balance is too low""#, .LimitReached), (r#""api_error_status":529,"result":"API Error: 529 Overloaded.""#, .Unavailable),
+        (r#""api_error_status":404,"result":"There's an issue with the selected model""#, .Other), (r#""terminal_reason":"blocking_limit","result":"x""#, .LimitReached),
+        (r#""terminal_reason":"structured_output_retry_exhausted","result":"x""#, .BadAnswer),
+        // Older versions only have words, with the system's code at the end.
+        (r#""result":"API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)""#, .NoNetwork), (r#""result":"It says (ENOENT) and (something)""#, .Other),
+    ] { assert failed_with(try parse_envelope("{\"is_error\":true,\"subtype\":\"success\",${row.0}}")) == row.1 }
+    provide { std.sys.SystemEnv, System, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("claude")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        stand_in("$home/claude", "[ \"$$1\" = auth ] && echo '{\"loggedIn\":false}' && exit 1\ntouch $home/asked")?
+        let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
+        // Known before asking, which would only try again for a while.
+        assert failed_with(try claude_analyze(sample_job("brew:x", "1"), AgentConfig {}, tooling, "$home/work", "")) is .NoAccess && !std.sys.Fs.exists("$home/asked")?
+        assert failed_with(try claude_analyze(sample_job("brew:x", "1"), AgentConfig { claude: "nothing-here" }, tooling, "$home/work", "")) is .NotInstalled
+    }
 }
 
 test "claude gets the web, the prompt and nothing else" {
@@ -54,10 +81,11 @@ test "claude gets the web, the prompt and nothing else" {
         let env = std.sys.Fs.read_text("$home/env")?
         assert env.contains("$PRIVATE=some.body@example.org\nsome.body\n") && !std.text.join(args, " ").contains("some.body") && !std.sys.Fs.read_text("$home/stdin")?.contains("some.body")
         for quiet in CLAUDE_QUIET { assert env.contains("${quiet.0}=1") }
+        assert env.contains("CLAUDE_CODE_MAX_RETRIES=7")
         assert std.sys.Fs.read_text("$home/cwd")?.trim().ends_with("/work") && std.sys.Fs.read_text("$home/ls")?.is_empty() && std.sys.Fs.stat("$home/work")?.mode & 0o777 == 0o700
         assert std.sys.Fs.read_text("$home/stdin")?.contains("\"component_key\": \"brew:x\"")
         std.sys.write_text("$home/reply", "")?
-        if (try claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work", "")) is .Err(e) { assert e.error is .Process(_) } else { assert false }
+        if (try claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work", "")) is .Err(e) { assert e.error.kind is .Other } else { assert false }
         // A link in the place of the folder is not followed.
         std.sys.Fs.make_dir_all("$home/other")?
         std.sys.write_text("$home/other/kept", "")?
@@ -143,6 +171,40 @@ test "opencode corrects an answer once and deletes the session" {
         assert calls[2] == "session delete --standalone ${words[words.len() - 1]}"
         assert std.sys.Fs.read_text("$home/env")?.lines()[0] == "$home/config 1"
         assert std.sys.Fs.read_text("$home/input.1")?.contains("<schema>") && std.sys.Fs.read_text("$home/input.2")?.contains("not a valid answer")
+    }
+}
+
+test "opencode says what kind of failure it was, and is not waited for in vain" {
+    provide { std.sys.SystemEnv, System, Halt.Never, std.Log.Null, Cleanup.Never } {
+        // As version 2.6.7 answers.
+        for row in [
+            ("provider.transport", "ECONNREFUSED: Unable to connect", ProblemKind.NoNetwork), ("provider.auth", "bad key", .NoAccess), ("provider.no-route", "Model unavailable", .NoAccess),
+            ("provider.rate-limit", "slow down", .LimitReached), ("provider.quota", "pay", .LimitReached), ("provider.internal", "oops", .Unavailable), ("something.new", "hm", .Other),
+        ] {
+            let error = "\"error\":{\"type\":\"${row.0}\",\"message\":\"${row.1}\"}"
+            let retries = ""
+            for i in 2..9u64 { retries.push("{\"type\":\"retry\",\"attempt\":$i,$error}\n") }
+            // It gives up by itself, or it goes on trying for as long as it is let.
+            for said in ["{\"type\":\"error\",$error}\n", retries] {
+                let dir = std.test.TempDir.with_prefix("opencode")?
+                defer dir.close()?
+                let home = dir.path().clone()
+                std.sys.write_text("$home/said", said)?
+                stand_in("$home/opencode", "cat > /dev/null; cat $home/said${if said.contains("retry") { "; exec sleep 36" } else { "; exit 1" }}")?
+                let config = AgentConfig { provider: .Some(.Opencode), model: "openai/gpt" }
+                let started = std.sys.Clock.now()
+                let answer = try opencode_analyze(sample_job("brew:x", "1"), config, Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")]), OpencodeDirs { work: "$home/w", config: "$home/c" })
+                assert failed_with(answer) == row.2 && std.sys.Clock.now() - started < 5 * SECOND
+            }
+        }
+        // One that recovers is not a failure.
+        let t = Transcript {}
+        t.read("{\"type\":\"retry\",\"attempt\":4,\"error\":{\"type\":\"provider.transport\",\"message\":\"x\"}}")
+        assert t.gives_up() == .None
+        t.read("{\"type\":\"retry\",\"attempt\":5,\"error\":{\"type\":\"provider.transport\",\"message\":\"x\"}}")
+        assert t.gives_up().is_some()
+        t.read(step(1, 1, 0, "0.0"))
+        assert t.gives_up() == .None
     }
 }
 
