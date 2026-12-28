@@ -1,0 +1,248 @@
+/// The whole service on a socket of its own, against clients that do not behave: requests
+/// that say anything, that never end, that come all at once and that nobody waits for.
+namespace vigia
+
+/// Signals that arrive when somebody leaves a file, so that a test can stop the server from
+/// another thread.
+layer Signals.WhenThere(path: str): std.sys.Signals needs { std.sys.Signals, std.sys.Fs } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let _ = std.sys.Signals.try_recv(w)?
+        // It arrives once.
+        if (try std.sys.Fs.remove(path)).is_ok() { .Some(.Term) } else { .None }
+    }
+    ..
+}
+
+/// How long a client waits for an answer.
+const PATIENCE: u64 = 20 * SECOND
+
+/// Sends `bytes` as they are, and what comes back until the server hangs up or an answer is
+/// whole. An empty answer means that it hung up without one.
+priv fn send_raw(socket: str, bytes: [u8]) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let fd = std.sys.Unix.connect(socket) ?? return "cannot connect"
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let heard = std.bytes.Bytes.new()
+    let saying = std.bytes.Bytes.new()
+    saying.push_bytes(bytes)
+    let until = std.sys.Clock.now() + PATIENCE
+    let sent: u64 = 0
+    while std.sys.Clock.now() < until {
+        // It may answer, and hang up, before it has read everything.
+        if sent < saying.len() { sent += std.sys.Net.send_from(fd, saying, sent) ?? 0 }
+        let got = try { std.sys.Net.recv_upto(fd, mut heard, 65_536)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            _ => 0
+        }
+        if got == 0 || is_whole(std.text.from_utf8_lossy(heard.view_of())) { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(heard.view_of())
+}
+
+priv fn is_whole(answer: str) -> bool {
+    let end = answer.find("\r\n\r\n") ?? return false
+    for line in "${answer[..end]}".lines() {
+        if (try std.text.ascii_lower_str(line).strip_prefix("content-length:")) is .Ok(length) { return answer.len() >= end + 4 + (std.num.parse_u64(length.trim()) ?? 0) }
+    }
+    answer.starts_with("HTTP/1.1 204")
+}
+
+priv fn request(method: str, path: str, body: str) -> str { "$method $path HTTP/1.1\r\nHost: vigia\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+/// The status of the answer, or zero.
+priv fn status_of(answer: str) -> u64 { if answer.starts_with("HTTP/1.1 ") && answer.len() >= 12 { std.num.parse_u64("${answer[9..12]}") ?? 0 } else { 0 } }
+
+priv fn ask(socket: str, method: str, path: str, body: str) -> u64 needs { std.sys.Net, std.sys.Unix, std.sys.Clock } { status_of(send_raw(socket, std.bytes.of_str(request(method, path, body)))) }
+
+/// Sends the same request from many clients, all of them before anyone hears back.
+priv fn ask_at_once(socket: str, clients: u64, said: str) -> Vec<u64> needs { std.sys.Net, std.sys.Unix } {
+    let open = Vec.new_linear<std.os.Fd>()
+    for _ in 0..clients {
+        let fd = std.sys.Unix.connect(socket) catch { _ => break }
+        std.sys.Net.send(fd, std.bytes.of_str(said)) ?? ()
+        open.push_linear(move fd)
+    }
+    let answers: Vec<u64> = []
+    for fd in move open {
+        let heard = std.bytes.Bytes.new()
+        while !is_whole(std.text.from_utf8_lossy(heard.view_of())) { if (std.sys.Net.recv_upto(fd, mut heard, 65_536) ?? 0) == 0 { break } }
+        std.sys.Net.close_quiet(move fd)
+        answers.push(status_of(std.text.from_utf8_lossy(heard.view_of())))
+    }
+    answers
+}
+
+/// Whether an answer is an error told the way every client expects.
+priv fn tells_why(answer: str) -> bool {
+    let at = answer.find("\r\n\r\n") ?? return false
+    if (try std.json.decode<ErrorBody>("${answer[at + 4..]}")) is .Ok(e) { !e.error.is_empty() && e.error.len() < 2000 } else { false }
+}
+
+/// Starts the service on a made-up machine, lets `clients` at it and stops it.
+@inline
+priv fn with_service(prefix: str, clients: (str, str) -> ()) needs { System, Network, std.sys.Unix, std.sys.Env, std.sys.Signals, std.os.Libc } fails { std.sys.IoError, ServeError } {
+    // The usual folder is too long for the path of a socket.
+    let dir = std.test.TempDir.new_in("/tmp", prefix)?
+    defer dir.close() ?? ()
+    let home = std.path.resolve(dir.path())?
+    let (paths, tooling) = machine(home, [])?
+    set_mode(paths.state_dir, 0o700)?
+    let served = Paths { socket: "${paths.state_dir}/s", ..paths }
+    // Stands in for the program that runs are handed to: it takes the order and does nothing
+    // until it is told to stop.
+    stand_in("$home/vigia", "read -r order\nread -r wish")?
+    provide { Signals.WhenThere("$home/stop"), std.Log.Null, Zone.Local } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer { signals.close() ?? () }
+        let ended = scope {
+            let asking = fork {
+                for _ in 0..500 {
+                    if std.sys.Fs.exists(served.socket) ?? false { break }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                clients(served.socket, home)
+                std.sys.write_text("$home/stop", "") ?? ()
+            }
+            let ended = try serve(served, tooling, "$home/vigia", ServerOptions { scheduler: false }, signals)
+            std.tasks.Task.join_ok<()>(move asking)
+            ended
+        }
+        ended?
+    }
+}
+
+/// Bodies that are not what any route takes.
+priv fn broken_bodies() -> Vec<str> {
+    [
+        "", " ", "{", "}", "[]", "null", "true", "7", "\"x\"", "{\"a\":}", "{\"only\":7}{", "\0\0\0", "{\"dryRun\":true}", "{\"only\":[\"\\ud800\"],\"id\":[],\"name\":1}", "[".repeat(100_000), "{\"a\":".repeat(50_000),
+        "{\"max\":99999999999999999999999,\"provider\":\"x\",\"agent\":{\"concurrency\":-1},\"command\":\"x\",\"reason\":null}", "\"${"a".repeat(200_000)}",
+    ]
+}
+
+test "every route survives any body, and says what is wrong with it" {
+    provide { System, Network, std.sys.Unix.Live, std.sys.SystemEnv, std.sys.Signals.Test, std.os.Libc } {
+        with_service("body", { socket, home =>
+            let before = std.sys.Fs.read_text("$home/config.toml") ?? ""
+            for route in ["POST /runs", "PUT /settings", "POST /watch", "POST /accept", "PUT /api-key", "POST /checks/fix"] {
+                let at = route.split(" ")
+                for body in broken_bodies() {
+                    let answer = send_raw(socket, std.bytes.of_str(request(at[0], at[1], body)))
+                    assert status_of(answer) >= 400 && status_of(answer) < 500 && tells_why(answer)
+                }
+                // Not even text.
+                let head = std.bytes.of_str("${at[0]} ${at[1]} HTTP/1.1\r\nHost: v\r\nContent-Length: 4\r\n\r\n")
+                for b in [0xffu8, 0xfe, 0x00, 0x80] { head.push(b) }
+                assert status_of(send_raw(socket, head)) == 422
+            }
+            // The ones that take none do not mind.
+            for body in ["", "{", "[".repeat(1000)] { assert ask(socket, "POST", "/notice/claim", body) == 200 && ask(socket, "POST", "/runs/1/cancel", body) == 404 }
+            assert ask(socket, "GET", "/health", "") == 200 && (std.sys.Fs.read_text("$home/config.toml") ?? "") == before
+        })?
+    }
+}
+
+test "no route takes more than it should" {
+    provide { System, Network, std.sys.Unix.Live, std.sys.SystemEnv, std.sys.Signals.Test, std.os.Libc } {
+        with_service("large", { socket, _home =>
+            let much = "{\"only\":[\"${"x".repeat(MAX_BODY)}\"]}"
+            for r in routes() {
+                if r.0 is .Get | .Delete { continue }
+                let path = r.1.replace("{id}", "1")
+                let method = if r.0 is .Post { "POST" } else { "PUT" }
+                assert ask(socket, method, path, much) == 413
+                // Said and not sent, and sent without saying how much.
+                assert status_of(send_raw(socket, std.bytes.of_str("$method $path HTTP/1.1\r\nHost: v\r\nContent-Length: 99999999999\r\n\r\n{"))) == 413
+                let chunk = "10000\r\n${"y".repeat(65_536)}\r\n"
+                assert status_of(send_raw(socket, std.bytes.of_str("$method $path HTTP/1.1\r\nHost: v\r\nTransfer-Encoding: chunked\r\n\r\n${chunk.repeat(5)}"))) == 413
+            }
+            // Headers and addresses without an end.
+            for endless in ["GET /${"a".repeat(2_000_000)} HTTP/1.1\r\n\r\n", "GET /health HTTP/1.1\r\nX: ${"b".repeat(2_000_000)}\r\n\r\n", "GET /health HTTP/1.1\r\n${"X: y\r\n".repeat(100_000)}\r\n"] {
+                let status = status_of(send_raw(socket, std.bytes.of_str(endless)))
+                assert status == 0 || (status >= 400 && status < 500)
+            }
+            assert ask(socket, "GET", "/health", "") == 200
+        })?
+    }
+}
+
+test "addresses that are not right get an answer" {
+    provide { System, Network, std.sys.Unix.Live, std.sys.SystemEnv, std.sys.Signals.Test, std.os.Libc } {
+        with_service("path", { socket, _home =>
+            let rows: Vec<(str, u64)> = [
+                ("GET /nope", 404), ("GET /", 404), ("GET /runs/x", 400), ("GET /runs/99999999999999999999", 400), ("GET /runs/-1", 404), ("GET /runs/7", 404), ("POST /runs/x/cancel", 400), ("DELETE /health", 405),
+                ("PUT /runs", 405), ("GET /runs?limit=x", 400), ("GET /runs?limit=-5", 200), ("GET /runs?limit=9223372036854775807", 200), ("GET /runs?limit=9223372036854775808", 400), ("GET /report", 400),
+                ("GET /report?format=pdf", 400), ("GET /report?format=json", 200), ("GET /report?format=markdown", 200), ("GET /components/", 404), ("GET /components/%00", 404), ("GET /components/%ff", 400),
+                ("GET /components/npm:x%2F..%2F..", 400), ("GET /components/npm:@a/b", 404), ("GET /components/npm:@a/b%2Fc", 400), ("GET /components/%zz", 400), ("GET /findings?actionable=%ff", 400), ("GET /findings?actionable=maybe", 200), ("GET /models", 400), ("GET /models?provider=nobody", 400), ("DELETE /api-key", 400),
+                ("DELETE /api-key?provider=nobody", 400), ("DELETE /accept", 400), ("DELETE /accept?component=a", 400), ("DELETE /accept?component=a&finding=b", 404), ("DELETE /watch/nothing", 404), ("DELETE /watch/%ff", 400),
+                ("GET /inventory", 200), ("GET /watch", 200), ("GET /accept", 200),
+            ]
+            for row in rows {
+                let at = row.0.split(" ")
+                let got = ask(socket, at[0], at[1], "")
+                assert "${row.0} $got" == "${row.0} ${row.1}"
+            }
+            // What is not HTTP.
+            for nonsense in ["\r\n\r\n", "hello\r\n\r\n", "GET /health\r\n\r\n", "GET /health HTTP/9.9\r\n\r\n", "\x16\x03\x01\x02\0\x01\0\x01", "GET /health HTTP/1.1\r\nContent-Length: x\r\n\r\n", "GET http://[ HTTP/1.1\r\n\r\n"] {
+                let status = status_of(send_raw(socket, std.bytes.of_str("$nonsense\r\n\r\n")))
+                assert status == 0 || (status >= 400 && status < 600)
+            }
+            assert ask(socket, "GET", "/health", "") == 200
+        })?
+    }
+}
+
+test "of many runs asked for at once, one starts" {
+    provide { System, Network, std.sys.Unix.Live, std.sys.SystemEnv, std.sys.Signals.Test, std.os.Libc } {
+        with_service("runs", { socket, _home =>
+            for round in 1..=2u64 {
+                let answers = ask_at_once(socket, 12, request("POST", "/runs", "{}"))
+                assert answers.filter { a => a == 200 }.len() == 1 && answers.filter { a => a == 409 }.len() == 11
+                // Asked to stop from several places, it stops once and the place is free again.
+                let _ = ask_at_once(socket, 4, request("POST", "/runs/$round/cancel", "{}"))
+                for _ in 0..500 {
+                    if send_raw(socket, std.bytes.of_str(request("GET", "/health", ""))).contains("\"active_run\":null") { break }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                assert send_raw(socket, std.bytes.of_str(request("GET", "/runs/$round", ""))).contains("\"status\":\"cancelled\"")
+            }
+        })?
+    }
+}
+
+/// Connects, sends some bytes and is gone.
+priv fn vanish(socket: str, bytes: str) needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let fd = std.sys.Unix.connect(socket) ?? return
+    std.sys.Net.send(fd, std.bytes.of_str(bytes)) ?? ()
+    std.sys.Clock.sleep(std.time.millis(1))
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "clients that go away leave nothing behind" {
+    provide { System, Network, std.sys.Unix.Live, std.sys.SystemEnv, std.sys.Signals.Test, std.os.Libc } {
+        with_service("gone", { socket, _home =>
+            for _ in 0..30 {
+                for said in [
+                    "", "GET /hea", "GET /findings HTTP/1.1\r\nHost: v\r\n\r\n", "POST /runs HTTP/1.1\r\nHost: v\r\nContent-Length: 100\r\n\r\n{\"only\"", "GET /events HTTP/1.1\r\nHost: v\r\n\r\n",
+                    // A slow one is still being worked on when its client leaves.
+                    request("POST", "/checks/refresh", "{}"),
+                ] { vanish(socket, said) }
+            }
+            // Others that stay and say nothing do not take the place of anyone.
+            let quiet = Vec.new_linear<std.os.Fd>()
+            for _ in 0..60 {
+                let fd = std.sys.Unix.connect(socket) catch { _ => break }
+                std.sys.Net.send(fd, std.bytes.of_str("GET /hea")) ?? ()
+                quiet.push_linear(move fd)
+            }
+            let answers = ask_at_once(socket, 20, request("GET", "/health", ""))
+            for fd in move quiet { std.sys.Net.close_quiet(move fd) }
+            assert answers.len() == 20 && answers.filter { a => a != 200 }.is_empty()
+            // The ones who left did not start anything, and a run still tells who listens.
+            assert send_raw(socket, std.bytes.of_str(request("GET", "/runs", ""))).contains("\"runs\":[]")
+            assert ask(socket, "POST", "/runs", "{}") == 200 && ask(socket, "POST", "/runs/1/cancel", "") == 200
+        })?
+    }
+}
