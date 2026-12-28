@@ -101,7 +101,7 @@ test "the draft of the settings tracks changes" {
 }
 
 /// The draft's provider, model and effort.
-fn chosen_agent(s: State) -> (vigia.Provider, str, str) { if s.draft is .Some(d) { (d.agent.provider, d.agent.model.clone(), d.agent.effort.clone() ?? "") } else { (.Claude, "", "") } }
+fn chosen_agent(s: State) -> (vigia.Provider, str, str) { if s.draft is .Some(d) { (d.agent.provider ?? .Claude, d.agent.model.clone(), d.agent.effort.clone() ?? "") } else { (.Claude, "", "") } }
 
 test "each provider keeps its model and effort in the draft" {
     let s = made("settings")

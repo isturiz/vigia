@@ -29,7 +29,8 @@ pub fn language_native(code: str) -> str {
 pub struct AgentConfig {
     /// Run the agent at all. With `false`, vigia only collects, scans and checks.
     pub enabled: bool = true
-    pub provider: Provider = .Claude
+    /// Who analyzes. Nobody until the user chooses, because it spends their plan or money.
+    pub provider: Option<Provider> = .None
     /// Claude Code binary.
     pub claude: str = "claude"
     /// OpenCode binary.
@@ -47,10 +48,13 @@ pub struct AgentConfig {
     pub timeout_minutes: u64 = 15
 }
 
+/// Whether there is an AI to ask: someone was chosen and it is not turned off.
+pub fn AgentConfig.analyzes(c: AgentConfig) -> bool { c.enabled && c.provider.is_some() }
+
 /// Switches to `provider` with `model`, or its default one. The effort belongs to the
 /// model, so it goes back to the model's default.
 pub fn AgentConfig.use_provider(mut c: AgentConfig, provider: Provider, model: Option<str>) {
-    c.provider = provider
+    c.provider = .Some(provider)
     c.model = model.clone() ?? provider.default_model() ?? ""
     c.effort = .None
 }
@@ -149,12 +153,12 @@ pub const RUN_TASKS: [RunTask; 3] = [.Vulnerabilities, .Checks, .Analysis]
 /// What the daily run does with these settings; when it is nothing, there is none.
 pub fn Settings.daily_tasks(s: Settings) -> Vec<RunTask> {
     let tasks: Vec<RunTask> = []
-    for task in RUN_TASKS { if s.schedule.has(task) && (s.agent.enabled || !(task is .Analysis)) { tasks.push(task) } }
+    for task in RUN_TASKS { if s.schedule.has(task) && (s.agent.analyzes() || !(task is .Analysis)) { tasks.push(task) } }
     tasks
 }
 
 /// What a run does when the user asks for it.
-pub fn Settings.run_tasks(s: Settings) -> Vec<RunTask> { if s.agent.enabled { [.Vulnerabilities, .Checks, .Analysis] } else { [.Vulnerabilities, .Checks] } }
+pub fn Settings.run_tasks(s: Settings) -> Vec<RunTask> { if s.agent.analyzes() { [.Vulnerabilities, .Checks, .Analysis] } else { [.Vulnerabilities, .Checks] } }
 
 /// Component the user asked vigia to track by hand.
 @derive(Eq, Show, std.Json)

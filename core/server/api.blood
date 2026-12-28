@@ -125,6 +125,7 @@ priv fn answer_quick(route: Route, req: http.Request, m: Machine) -> http.Respon
         .Health => json(Health {
             version: VERSION, pid: std.sys.Process.pid(), active_run: Runs.active(), last_run: store_last_run(.None)?,
             next_scheduled: next_scheduled(), pending_notice: store_has_unclaimed_notice()?,
+            provider: (ConfigFile.load() ?? Config {}).agent.provider,
         })
         .Inventory => json(InventoryResponse { items: store_inventory()? })
         .Findings => json(findings_response(ConfigFile.load()?, is_true(req, "actionable")?)?)

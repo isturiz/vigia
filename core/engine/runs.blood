@@ -265,7 +265,7 @@ priv fn record(done: Done, config: Config, mut summary: RunSummary, mut tally: T
             match (try into_assessment(analysis.output, done.job, analysis.model ?? settings.model, now_text())) {
                 .Ok(pair) => {
                     for w in pair.1 { std.Log.warn("$key: agent output adjusted: $w") }
-                    .Ok(Assessment { provider: .Some(settings.provider), effort: settings.effort.clone(), usage: usage.clone(), ..pair.0.clone() })
+                    .Ok(Assessment { provider: settings.provider, effort: settings.effort.clone(), usage: usage.clone(), ..pair.0.clone() })
                 }
                 .Err(e) => .Err(e.why.clone())
             }

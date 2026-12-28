@@ -51,7 +51,7 @@ priv fn sent_bodies() -> Vec<std.json.Value> needs { http.ClientStubCtrl } fails
     out
 }
 
-priv fn api_config(model: str, effort: Option<str>) -> AgentConfig { AgentConfig { provider: .Anthropic, model: model.clone(), effort: effort.clone() } }
+priv fn api_config(model: str, effort: Option<str>) -> AgentConfig { AgentConfig { provider: .Some(.Anthropic), model: model.clone(), effort: effort.clone() } }
 
 test "a pause is resumed and a bad report goes back" {
     let good = std.json.encode(sample_output("brew:ffmpeg", .Clean))

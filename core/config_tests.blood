@@ -39,7 +39,7 @@ test "changing settings keeps comments and leaves defaults out" {
         assert config.settings() == settings && config.watch.len() == 1
 
         // The effort belongs to the model, so it goes away with the provider.
-        settings.agent.provider = .Opencode
+        settings.agent.provider = .Some(.Opencode)
         assert refused(.Settings(settings.clone())).contains("provider/model")
         settings.agent.use_provider(.Opencode, .Some("openai/gpt-6.2-sol"))
         assert ConfigFile.apply(.Settings(settings.clone()))?

@@ -15,7 +15,7 @@ pub fn flatten(settings: vigia.Settings) -> Vec<(str, str)> {
 }
 
 /// Settings that may have no value.
-priv fn is_optional(key: str) -> bool { key == "agent.effort" || key == "checks.shell" }
+priv fn is_optional(key: str) -> bool { key == "agent.provider" || key == "agent.effort" || key == "checks.shell" }
 
 /// `settings` with `key` set to `value`, parsed as the type the key holds now: `true`/`false`
 /// (or on/off, yes/no), a whole number, a comma-separated list or text. The server validates
@@ -67,6 +67,7 @@ test "values take the type of what they replace" {
     for bad in [("agent", "x"), ("agent.colour", "x"), ("agent.language.code", "x"), ("agent.max_per_run", "many"), ("schedule.checks", "maybe"), ("agent.provider", "nobody")] {
         assert (try set(base, bad.0, bad.1)).is_err()
     }
+    assert base.agent.provider.is_none() && set(base, "agent.provider", "claude")?.agent.provider == .Some(.Claude) && set(set(base, "agent.provider", "claude")?, "agent.provider", "")? == base
     let keys = flatten(base).map { p => p.0.clone() }
     assert keys.contains("schedule.time") && lookup_pair(flatten(base), "agent.effort") == "(not set)" && lookup_pair(flatten(base), "agent.model") == "\"opus\""
 }

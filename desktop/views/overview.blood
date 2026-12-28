@@ -321,6 +321,9 @@ priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32) {
         if s.first_language().is_some() {
             paragraph(s, mut v, "language", .Caption, s.t("The analyses will be in the language of this window. You can choose another in AI analysis, under Settings."), t.muted, w)
         }
+        if s.health is .Some(h) {
+            if h.provider.is_none() { paragraph(s, mut v, "no-provider", .Caption, s.t("You have not chosen an AI provider. Without one, this run finds what is installed and its known vulnerabilities, and leaves out the analysis."), t.muted, w) }
+        }
         buttons(s, mut v, "acts", [
             Button { key: "first-run", label: s.t("Start the first run"), look: .Contrast, size: .Large, disabled: !s.can_act(), does: .FirstRun }
             Button { key: "first-provider", label: s.t("Choose the AI provider"), look: .Ghost, size: .Large, does: .ChooseProvider }

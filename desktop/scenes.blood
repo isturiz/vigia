@@ -2,11 +2,11 @@
 /// (`vigia-desktop --scene overview --out overview.png`).
 namespace vigia.desktop
 
-const SCENES: [str; 45] = [
+const SCENES: [str; 46] = [
     "overview", "overview-clear", "welcome", "attention", "watch", "components", "configuration", "watched", "accepting", "running", "resumed", "fix", "confirm-fix"
     "not-on-disk", "leftover-record", "runs", "ignore-check", "ignore-verdict", "ai-check", "static-only", "fixed", "fixed-component", "ignored", "ignored-verdict"
     "copied", "chat", "all-clear", "filtered", "context-menu", "shortcuts", "offline"
-    "settings", "settings-analysis", "settings-custom", "settings-anthropic", "settings-opencode", "settings-models", "settings-effort", "settings-automatic", "settings-runs", "settings-sources", "settings-shortcuts", "settings-about"
+    "settings", "settings-no-provider", "settings-analysis", "settings-custom", "settings-anthropic", "settings-opencode", "settings-models", "settings-effort", "settings-automatic", "settings-runs", "settings-sources", "settings-shortcuts", "settings-about"
     "settings-search", "settings-offline"
 ]
 
@@ -182,6 +182,7 @@ priv fn State.arrange(mut s: State, name: str) {
             s.choose_language(.None)
             s.language_edit = "Català"
         }
+        "settings-no-provider" => if s.settings.clone() is .Some(saved) { s.load_settings(vigia.SettingsResponse { settings: vigia.Settings {}, ..saved }) }
         "settings-anthropic" => s.choose_provider(.Anthropic)
         "settings-opencode" => {
             s.choose_provider(.Opencode)
@@ -414,7 +415,7 @@ priv fn State.fill_settings(mut s: State) {
         a_model("openai/gpt-6-luna", "GPT-6 Luna", "OpenAI", ["none", "low", "high"])
     ])
     s.load_settings(vigia.SettingsResponse {
-        settings: vigia.Settings {}
+        settings: vigia.Settings { agent: vigia.AgentConfig { provider: .Some(.Claude) } }
         providers: [
             vigia.ProviderStatus { version: .Some("2.1.341 (Claude Code)"), signed_in: .Some(true), ..vigia.ProviderStatus.new(.Claude) }
             vigia.ProviderStatus { signed_in: .Some(false), ..vigia.ProviderStatus.new(.Anthropic) }

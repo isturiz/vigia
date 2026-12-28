@@ -150,10 +150,11 @@ priv fn doctor(paths: vigia.Paths, client: vigia.Client, s: Style) needs { std.s
     let tooling = vigia.Tooling.detect(paths.home)
     say_line(s.bold("AI analysis"))?
     for p in provider_states(config.agent, tooling) {
-        let mine = p.provider == config.agent.provider
+        let mine = config.agent.provider == .Some(p.provider)
         let state = if p.problem() is .Some(why) { if mine && config.agent.enabled { s.red(why) } else { s.dim(why) } } else { s.green(p.ready()) }
         say_line("  ${pad(p.provider.name(), 14)} $state${if mine { " ${s.bold("(in use, ${config.agent.model})")}" } else { "" }}")?
     }
+    if config.agent.provider.is_none() { say_line("  ${s.yellow("none chosen")}: $CHOOSE_PROVIDER")? }
 
     say_line(s.bold("Tools"))?
     for tool in ["brew", "npm", "pnpm", "bun", "uv", "pipx", "cargo"] { say_line("  ${pad(tool, 7)} ${s.dim(tooling.resolve(tool) ?? "not installed")}")? }

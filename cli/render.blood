@@ -291,13 +291,13 @@ pub fn settings(r: vigia.SettingsResponse, s: Style) -> str {
     let agent = r.settings.agent
     out.line(s.bold("Analysis"))
     for p in r.providers {
-        let mine = p.provider == agent.provider
+        let mine = agent.provider == .Some(p.provider)
         // Only the one in use has to work.
         let state = if p.problem() is .Some(why) { if mine { s.red(why) } else { s.dim(why) } } else { s.dim(p.ready()) }
         let name = pad(p.provider.name(), 14)
         out.line("  ${pad(when(mine, "provider"), 12)} ${if mine { s.bold(name) } else { s.dim(name) }} $state")
     }
-    out.line("  model        ${agent.model}, ${if agent.effort is .Some(effort) { "$effort effort" } else { "its default effort" }}")
+    if agent.provider.is_none() { out.line("  provider     none: $CHOOSE_PROVIDER") } else { out.line("  model        ${agent.model}, ${if agent.effort is .Some(effort) { "$effort effort" } else { "its default effort" }}") }
     out.line("  language     ${vigia.language_native(agent.language)}")
     out.line("  per run      ${agent.max_per_run} components, ${agent.concurrency} at a time, ${agent.timeout_minutes} min timeout${when(!agent.enabled, " (agent disabled)")}")
     let daily = r.settings.daily_tasks()

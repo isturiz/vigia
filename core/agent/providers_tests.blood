@@ -96,7 +96,7 @@ test "opencode corrects an answer once and deletes the session" {
         install_opencode(home, "${said("m1", "Let me search.")}{\"type\":\"tool_use\",\"part\":{\"tool\":\"websearch\"}}\n{\"type\":\"tool_use\",\"part\":{\"tool\":\"webfetch\"}}\nnot json\n${step(1000, 50, 10, "0.02")}${said("m2", "{\"component\": \"brew:ffmpeg\"}")}${step(2000, 70, 0, "0.03")}", "${said("m3", answer_json("brew:ffmpeg"))}${step(100, 300, 0, "0.0")}", 0)?
         let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
         let dirs = OpencodeDirs { work: "$home/work", config: "$home/config" }
-        let config = AgentConfig { provider: .Opencode, model: "openai/gpt-6.2-sol", effort: .Some("high") }
+        let config = AgentConfig { provider: .Some(.Opencode), model: "openai/gpt-6.2-sol", effort: .Some("high") }
         let a = opencode_analyze(sample_job("brew:ffmpeg", "9.1"), config, tooling, dirs)?
         assert a.output.component == "brew:ffmpeg"
         assert a.usage == .Some(Usage { input: 3100, cache_read: 1500, output: 430, web_searches: 1, cost_usd: .Some(0.05) })
@@ -117,7 +117,7 @@ test "opencode failures keep their usage and explain themselves" {
             let home = dir.path().clone()
             install_opencode(home, "${step(1000, 5, 0, "0.0")}{\"type\":\"error\",\"error\":{\"message\":\"${pair.0}\"}}\n", "", 1)?
             let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
-            let config = AgentConfig { provider: .Opencode, model: "openai/gpt" }
+            let config = AgentConfig { provider: .Some(.Opencode), model: "openai/gpt" }
             if (try opencode_analyze(sample_job("brew:x", "1"), config, tooling, OpencodeDirs { work: "$home/w", config: "$home/c" })) is .Err(e) {
                 assert e.error.message().contains(pair.1) && (e.usage ?? Usage {}).total() == 1505
             } else { assert false }

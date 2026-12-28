@@ -117,7 +117,7 @@ fn State.load_settings(mut s: State, move response: vigia.SettingsResponse) {
     s.draft = .Some(move settings)
     s.settings = .Some(move response)
     s.settings_error = .None
-    s.want_models(provider)
+    if provider is .Some(p) { s.want_models(p) }
 }
 
 /// The draft with the text fields folded in.
@@ -132,8 +132,9 @@ fn State.edited_settings(s: State) -> Option<vigia.Settings> {
 /// Why the draft cannot be saved yet.
 fn State.settings_problem(s: State) -> Option<str> {
     let .Some(edited) = s.edited_settings() else { return .None }
+    let .Some(provider) = edited.agent.provider else { return .None }
     if edited.agent.model == "" { return .Some("Choose a model to save") }
-    if edited.agent.provider.expected_model(edited.agent.model).is_some() { return .Some("The model ID does not look right") }
+    if provider.expected_model(edited.agent.model).is_some() { return .Some("The model ID does not look right") }
     .None
 }
 
@@ -189,7 +190,7 @@ fn State.provider_status(s: State, provider: vigia.Provider) -> Option<vigia.Pro
 
 /// The models of the draft's provider, once they are known.
 fn State.listed_models(s: State) -> Vec<vigia.ModelInfo> {
-    if s.draft is .Some(d) { if s.models[provider_place(d.agent.provider)] is .Ready(models) { return models.clone() } }
+    if s.draft is .Some(d) { if d.agent.provider is .Some(p) { if s.models[provider_place(p)] is .Ready(models) { return models.clone() } } }
     []
 }
 
@@ -213,8 +214,8 @@ fn State.efforts(s: State) -> Vec<str> {
 /// usual one.
 fn State.choose_provider(mut s: State, provider: vigia.Provider) {
     let .Some(d) = s.draft.clone() else { return }
-    if d.agent.provider == provider { return }
-    s.left[provider_place(d.agent.provider)] = .Some(Left { model: d.agent.model.clone(), effort: d.agent.effort.clone() })
+    if d.agent.provider == .Some(provider) { return }
+    if d.agent.provider is .Some(p) { s.left[provider_place(p)] = .Some(Left { model: d.agent.model.clone(), effort: d.agent.effort.clone() }) }
     let before = s.left[provider_place(provider)].clone()
     d.agent.use_provider(provider, if before is .Some(l) { .Some(l.model.clone()) } else { .None })
     d.agent.effort = if before is .Some(l) { l.effort.clone() } else { .None }

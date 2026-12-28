@@ -66,8 +66,8 @@ priv fn ask(command: Command, client: vigia.Client, s: Style) needs { std.sys.Ho
         .Settings { action } => change_settings(client, action, s)?
         .Models { provider, refresh } => {
             let mine = client.settings()?.settings.agent
-            let asked = if provider is .Some(p) { p.provider() } else { mine.provider }
-            let current: Option<str> = if asked == mine.provider { .Some(mine.model.clone()) } else { .None }
+            let asked = if provider is .Some(p) { p.provider() } else { mine.provider ?? fail failed("say whose: `vigia models claude`, `anthropic` or `opencode`") }
+            let current: Option<str> = if mine.provider == .Some(asked) { .Some(mine.model.clone()) } else { .None }
             say(models(asked, client.models(asked, refresh)?, current, s))?
         }
         .ApiKey { action } => api_key(client, action, s)?
@@ -147,7 +147,10 @@ priv fn run(client: vigia.Client, request: vigia.RunRequest, detach: bool, s: St
         if id is .Some(started) { fail failed("the server closed the event stream before run #$started finished") }
         fail e.clone()
     }
-    if finished { say_line("\nSee `vigia status` for what needs attention.")? }
+    if finished {
+        say_line("\nSee `vigia status` for what needs attention.")?
+        if client.health()?.provider.is_none() { say_line("Nothing was analyzed with AI: $CHOOSE_PROVIDER")? }
+    }
 }
 
 /// Starts a run and answers its id.
@@ -158,6 +161,9 @@ priv fn start(client: vigia.Client, request: vigia.RunRequest) -> i64 needs { st
     }
     response.run_id ?? fail failed("the server did not start a run")
 }
+
+/// How to have analyses.
+const CHOOSE_PROVIDER: str = "choose who does it with `vigia settings use claude`, `anthropic` or `opencode`."
 
 priv fn change_settings(client: vigia.Client, action: SettingsAction, s: Style) needs { std.sys.Host } fails { Failed, vigia.ClientError, std.sys.IoError } {
     let current = client.settings()?

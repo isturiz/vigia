@@ -17,7 +17,8 @@ pub layer Analyst.Live(tooling: Tooling, work_dir: str, opencode_dir: str): Anal
     let lists: Shared<Mutex<Map<str, FreshList>>> = Shared.new_mutex<Map<str, FreshList>>(Map.new())
 
     fn analyze(job: Job, config: AgentConfig) -> Analysis fails { Failure } {
-        match config.provider {
+        let .Some(provider) = config.provider else { fail Failure { error: .Process("no AI provider was chosen") } }
+        match provider {
             .Claude => claude_analyze(job, config, tooling, work_dir)?
             .Anthropic => anthropic_analyze(job, config)?
             .Opencode => opencode_analyze(job, config, tooling, OpencodeDirs { work: work_dir.clone(), config: opencode_dir.clone() })?

@@ -257,7 +257,8 @@ fn State.menu_name(s: State, menu: Menu) -> str {
 priv fn provider_state(s: State, mut v: ui.View<Msg>, w: f32) {
     let .Some(d) = s.draft else { return }
     let t = s.theme
-    let (color, words) = if s.provider_status(d.agent.provider) is .Some(status) {
+    let .Some(provider) = d.agent.provider else { return }
+    let (color, words) = if s.provider_status(provider) is .Some(status) {
         if status.problem() is .Some(problem) { (t.danger.icon, s.told(problem)) } else { (t.success.icon, s.ready_words(status)) }
     } else { (t.icon_faint, s.t("Its state is unknown")) }
     v.row("provider-status", ui.Box { gap: 8.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
@@ -286,7 +287,7 @@ priv fn api_key_control(s: State, mut v: ui.View<Msg>) {
 
 priv fn model_control(s: State, mut v: ui.View<Msg>) {
     let .Some(d) = s.draft else { return }
-    let provider = d.agent.provider
+    let .Some(provider) = d.agent.provider else { return }
     let loading = s.models[provider_place(provider)] is .Loading
     v.col("model", ui.Box { w: .Fixed { pt: CONTROL + 32.0 }, gap: 8.0, align: .End }) { mut v =>
         v.row("line", ui.Box { gap: 4.0, align: .Center }) { mut v =>
@@ -337,7 +338,17 @@ priv fn State.shortcut_settings(s: State) -> Vec<Setting> {
 
 /// Who analyzes, with which model, how hard it thinks and in what language.
 priv fn State.analysis_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
-    let provider = d.agent.provider
+    let language = Setting {
+        key: "language-setting", title: s.t("Analysis language"), words: s.t("translation"), control: .Language
+        about: s.t("Summaries, rationales and fixes are written in it. After a change, components are analyzed again gradually, within the per-run limit.")
+    }
+    let .Some(provider) = d.agent.provider else {
+        let choose = Setting {
+            key: "provider-setting", title: s.t("Provider"), words: s.t("claude code anthropic api opencode privacy"), control: .Menu(.Provider)
+            about: s.t("Nobody yet, so nothing is analyzed with AI. Choose who does it: Claude Code or OpenCode, with your accounts there, or Anthropic's API, with a key.")
+        }
+        return [move choose, move language]
+    }
     let how = s.t(match provider {
         .Claude => "Claude Code with your account, within your plan's limits."
         .Anthropic => "Anthropic's API; every analysis is billed to your account."
@@ -367,17 +378,15 @@ priv fn State.analysis_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
             all.push(Setting { key: "effort-setting", title: s.t("Effort"), about, words: s.t("thinking reasoning cost"), control: .Menu(.Effort) })
         }
     }
-    all.push(Setting {
-        key: "language-setting", title: s.t("Analysis language"), words: s.t("translation"), control: .Language
-        about: s.t("Summaries, rationales and fixes are written in it. After a change, components are analyzed again gradually, within the per-run limit.")
-    })
+    all.push(move language)
     all
 }
 
 /// What is known of the models: the chosen one, how many there are, or why there are none.
 priv fn State.model_words(s: State, d: vigia.Settings) -> str {
-    match s.models[provider_place(d.agent.provider)] {
-        .Loading => s.f("Asking {name} for its models…", [("name", d.agent.provider.name())])
+    let .Some(provider) = d.agent.provider else { return "" }
+    match s.models[provider_place(provider)] {
+        .Loading => s.f("Asking {name} for its models…", [("name", provider.name())])
         .Failed(why) => s.f("The models could not be listed: {err}", [("err", s.told(why))])
         .Ready(models) => {
             let available = s.n("models available", models.len())
@@ -390,9 +399,10 @@ priv fn State.model_words(s: State, d: vigia.Settings) -> str {
 
 /// What vigia does without being asked, each with its switch, and when it does it next.
 priv fn State.automatic_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
-    let ai = if d.agent.enabled {
-        s.f("Up to {count} components with {name}, on your plan or your money. It looks for vulnerabilities first.", [("count", "${d.agent.max_per_run}"), ("name", d.agent.provider.name())])
-    } else { s.t("Turned off under AI analysis, so it does nothing here.") }
+    let ai = if d.agent.provider is .Some(provider) {
+        if d.agent.enabled { s.f("Up to {count} components with {name}, on your plan or your money. It looks for vulnerabilities first.", [("count", "${d.agent.max_per_run}"), ("name", provider.name())]) }
+        else { s.t("Turned off under AI analysis, so it does nothing here.") }
+    } else { s.t("It needs a provider: choose one under AI analysis.") }
     [
         Setting { key: "next-automatic", title: s.t("Next automatic run"), about: s.last_automatic(), words: s.t("schedule [search]"), control: .Words(s.next_automatic()) }
         Setting {

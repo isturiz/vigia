@@ -2,7 +2,7 @@
 /// A note in brackets tells apart two messages that English writes with the same words.
 namespace vigia.desktop
 
-const ES: [(str, str); 606] = [
+const ES: [(str, str); 609] = [
     (" or ", " o ")
     (" · {count} could not be read", " · {count} no se han podido leer")
     (" · {count} failed", " · {count} con error")
@@ -216,6 +216,7 @@ const ES: [(str, str); 606] = [
     ("It keeps the findings and runs the analyses. Start it from a terminal and this window connects on its own.", "Guarda los hallazgos y hace los análisis. Inícialo desde una terminal y esta ventana se conectará sola.")
     ("It moves to Ignored and is not evaluated until you take it back.", "Pasa a Ignorados y no se evalúa hasta que la recuperes.")
     ("It moves to Ignored and keeps being analyzed. It comes back when its version, its verdict or its vulnerabilities change.", "Pasa a Ignorados y se sigue analizando. Vuelve cuando cambie su versión, su veredicto o sus vulnerabilidades.")
+    ("It needs a provider: choose one under AI analysis.", "Necesita un proveedor: elige uno en Análisis con IA.")
     ("It passes when any of these does.", "Se cumple si se cumple cualquiera de estas.")
     ("It sees names, versions and known advisories; never paths, settings or their values.", "Ve nombres, versiones y avisos conocidos; nunca rutas, ajustes ni sus valores.")
     ("It should not wait.", "No debería esperar.")
@@ -266,6 +267,7 @@ const ES: [(str, str); 606] = [
     ("No risk", "Sin riesgo")
     ("No runs yet", "Aún no hay ejecuciones")
     ("No setting matches “{search}”.", "Ningún ajuste coincide con «{search}».")
+    ("Nobody yet, so nothing is analyzed with AI. Choose who does it: Claude Code or OpenCode, with your accounts there, or Anthropic's API, with a key.", "Todavía nadie, así que no se analiza nada con IA. Elige quién lo hace: Claude Code u OpenCode, con las cuentas que tengas allí, o la API de Anthropic, con una clave.")
     ("None [run]", "Ninguna")
     ("None covers it: the AI researches it", "Ninguno lo cubre: lo investiga la IA")
     ("None of them is urgent.", "Ninguna es urgente.")
@@ -609,4 +611,5 @@ const ES: [(str, str); 606] = [
     ("{words}, or not set", "{words}, o sin definir")
     ("↑ ↓  or  K J", "↑ ↓  o  K J")
     ("Enter Full Screen", "Usar pantalla completa")
+    ("You have not chosen an AI provider. Without one, this run finds what is installed and its known vulnerabilities, and leaves out the analysis.", "No has elegido un proveedor de IA. Sin él, esta ejecución encuentra qué hay instalado y sus vulnerabilidades conocidas, y deja fuera el análisis.")
 ]

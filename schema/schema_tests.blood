@@ -168,6 +168,13 @@ test "an ignored verdict comes back when something changes" {
 
 test "nothing is daily until it is turned on" {
     let s = Settings {}
+    // Nobody analyzes until the user chooses who, not even when asked for a run.
+    assert s.daily_tasks().is_empty() && s.run_tasks() == [.Vulnerabilities, .Checks]
+    s.schedule.checks = true
+    s.schedule.analysis = true
+    assert s.daily_tasks() == [.Vulnerabilities, .Checks]
+    s.schedule = ScheduleConfig {}
+    s.agent.use_provider(.Claude, .None)
     assert s.daily_tasks().is_empty() && s.run_tasks() == [.Vulnerabilities, .Checks, .Analysis]
     // An analysis brings what it needs, and goes away with it.
     s.schedule.turn(.Analysis, true)

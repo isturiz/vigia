@@ -76,7 +76,7 @@ priv fn State.options_of(s: State, menu: Menu) -> Vec<Choice> {
             for (id, name) in SPOKEN { options.push(Choice { label: name.clone(), chosen: s.prefs.language == .Some(id.clone()) }) }
         }
         .Scheme => for a in APPEARANCES { options.push(Choice { label: s.t(a.title()), chosen: s.prefs.appearance == a }) }
-        .Provider => for p in vigia.PROVIDERS { options.push(Choice { label: p.name(), chosen: if s.draft is .Some(d) { d.agent.provider == p } else { false } }) }
+        .Provider => for p in vigia.PROVIDERS { options.push(Choice { label: p.name(), chosen: if s.draft is .Some(d) { d.agent.provider == .Some(p) } else { false } }) }
         .Model => for (_, c) in s.model_choices() { options.push(c.clone()) }
         .Effort => for (_, c) in s.effort_choices() { options.push(c.clone()) }
         .Language => {

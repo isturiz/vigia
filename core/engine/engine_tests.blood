@@ -51,7 +51,7 @@ priv fn machine(home: str, packages: Vec<str>) -> (Paths, Tooling) needs { Syste
     stand_in("$home/bin/bun", "cat $home/tree")?
     let paths = Paths { home: home.clone(), state_dir: "$home/state", config_file: "$home/config.toml", socket: "$home/s" }
     paths.ensure()?
-    std.sys.write_text(paths.config_file, "[sources]\nhomebrew = false\nnpm = false\npnpm = false\nuv = false\npipx = false\ncargo = false\napps = false\n[checks]\nbuiltin = false\nshell = \"/bin/sh\"\n[agent]\nmax_per_run = 5\n")?
+    std.sys.write_text(paths.config_file, "[sources]\nhomebrew = false\nnpm = false\npnpm = false\nuv = false\npipx = false\ncargo = false\napps = false\n[checks]\nbuiltin = false\nshell = \"/bin/sh\"\n[agent]\nprovider = \"claude\"\nmax_per_run = 5\n")?
     (paths, Tooling.of(home, [("PATH", "$home/bin:/usr/bin:/bin"), ("HOME", home.clone())]))
 }
 
