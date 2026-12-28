@@ -103,7 +103,7 @@ priv fn reason(kind: std.sys.IoKind) -> str {
     }
 }
 
-/// The body of a successful answer.
+/// The body of a successful answer, as it came.
 priv fn Client.call(c: Client, method: http.Method, path: str, body: Option<str>, seconds: u64) -> str needs { Wire } fails { ClientError } {
     let ms = seconds * 1000
     provide { http.TlsNone } {
@@ -112,15 +112,17 @@ priv fn Client.call(c: Client, method: http.Method, path: str, body: Option<str>
         let status = stream.status()
         let text = try { stream.read_all_text()? } catch { e => fail failure(e, seconds) }
         if status < 200 || status >= 300 {
-            fail ClientError.Api { status, message: if (try std.json.decode<ErrorBody>(text)) is .Ok(e) { e.error.clone() } else { text } }
+            fail ClientError.Api { status, message: plain_text(if (try std.json.decode<ErrorBody>(text)) is .Ok(e) { e.error.clone() } else { text }) }
         }
         text
     }
 }
 
+/// The answer without the characters that do not show. The service cleans what it stores, but
+/// there is what it stored before, and what packages and databases say of themselves.
 priv fn Client.ask<T: std.Json>(c: Client, method: http.Method, path: str, body: Option<str>, seconds: u64) -> T needs { Wire } fails { ClientError } {
     let text = c.call(method, path, body, seconds)?
-    try { std.json.decode<T>(text)? } catch { e => fail ClientError.Invalid(json_problem(e)) }
+    try { std.json.decode<T>(plain_json(text))? } catch { e => fail ClientError.Invalid(json_problem(e)) }
 }
 
 priv fn Client.get<T: std.Json>(c: Client, path: str) -> T needs { Wire } fails { ClientError } { c.ask<T>(.Get, path, .None, c.quick)? }
@@ -143,7 +145,7 @@ pub fn Client.cancel_run(c: Client, id: i64) -> i64 needs { Wire } fails { Clien
     c.ask<CancelResponse>(.Post, "/runs/$id/cancel", .Some("{}"), c.quick)?.run_id
 }
 
-pub fn Client.report_markdown(c: Client) -> str needs { Wire } fails { ClientError } { c.call(.Get, "/report?format=markdown", .None, c.quick)? }
+pub fn Client.report_markdown(c: Client) -> str needs { Wire } fails { ClientError } { plain_text(c.call(.Get, "/report?format=markdown", .None, c.quick)?) }
 
 pub fn Client.claim_notices(c: Client) -> Vec<Notice> needs { Wire } fails { ClientError } {
     c.ask<NoticeClaimResponse>(.Post, "/notice/claim", .Some("{}"), c.quick)?.notices
@@ -211,7 +213,7 @@ pub fn Client.follow(c: Client, each: (Option<Event>) -> bool) needs { Wire } fa
             let next = try { stream.next_sse(mut parser)? } catch { e => fail failure(e, EVENTS_IDLE) }
             let .Some(raw) = next else { fail ClientError.Unavailable("it closed the event stream") }
             // An event from a newer server is not for this client.
-            let event = std.json.decode<Event>(raw.data) ?? continue
+            let event = std.json.decode<Event>(plain_json(raw.data)) ?? continue
             if !each(.Some(event)) { return }
         }
     }

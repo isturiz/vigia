@@ -16,6 +16,31 @@ pub fn Style.red(s: Style, text: str) -> str { s.paint("31", text) }
 pub fn Style.yellow(s: Style, text: str) -> str { s.paint("33", text) }
 pub fn Style.green(s: Style, text: str) -> str { s.paint("32", text) }
 
+/// The codes of the colours below, and the one that ends them.
+const STYLES: [str; 6] = ["[0m", "[1m", "[2m", "[31m", "[32m", "[33m"]
+
+/// The text without what does not show, except for the escape sequences vigia writes. Others
+/// move the cursor, hide what follows, write in the clipboard or pass for a link.
+pub fn only_colors(text: str) -> str {
+    let out = ""
+    let first = true
+    for part in text.split("\x1b") {
+        if !first { for style in STYLES { if part.starts_with(style) { out.push("\x1b") } } }
+        out.push(vigia.plain_text(part))
+        first = false
+    }
+    out
+}
+
+/// What the AI wrote says so: it reads pages anyone can write.
+const BY_AI: str = "written by the AI"
+
+/// A link with where it leads in front, which in a long address is easy to miss.
+priv fn link(url: str, s: Style) -> str {
+    let .Some(l) = vigia.web_link(url) else { return "${s.yellow("not a public page:")} ${vigia.one_line(url)}" }
+    "${l.host}  ${s.dim(l.url)}"
+}
+
 /// Lines of output that build up.
 pub struct Out { pub text: str = "" }
 pub fn Out.line(mut o: Out, text: str) { o.text.push("$text\n") }
@@ -93,9 +118,11 @@ priv fn check_line(c: vigia.CheckResult, s: Style) -> str {
         .Unknown => s.yellow(pad("unknown", 8))
         .Pass => s.green(pad("ok", 8))
     }
-    let how = c.check.remediation.clone()
-    if c.status is .Fail && c.check.fix is .Some(fix) { how = "${fix.label}  ${s.dim("vigia fix ${c.check.id}")}" }
-    "  $marker ${c.check.headline(c.status)}  ${s.dim("(${c.observed})")}\n          ${s.dim("fix:")} $how"
+    let by_ai = c.check.origin is .Agent(_)
+    let how = wrap(c.check.remediation, 100, "          ")
+    // The label of a button is one more text of the AI: the command is what it does.
+    if c.status is .Fail && c.check.fix is .Some(fix) { how = "${if by_ai { fix.action.command() } else { fix.label.clone() }}  ${s.dim("vigia fix ${c.check.id}")}" }
+    "  $marker ${vigia.one_line(c.check.headline(c.status))}  ${s.dim("(${vigia.one_line(c.observed)})${when(by_ai, " · $BY_AI")}")}\n          ${s.dim(if by_ai { "the AI suggests:" } else { "fix:" })} $how"
 }
 
 /// What a run was for, when it was not to analyze. Older runs do not say, and all of them
@@ -131,7 +158,7 @@ pub fn status(health: vigia.Health, r: vigia.FindingsResponse, all: bool, s: Sty
                 titled = true
             }
             out.line("  ${verdict(a.verdict, s)} ${risk(a.risk, s)} ${s.bold(f.key)} ${version(f.component)}")
-            out.line("  ${s.dim(wrap(a.summary, 100, "  "))}")
+            out.line("  ${s.dim("AI: ${wrap(a.summary, 100, "  ")}")}")
         }
     }
 
@@ -175,12 +202,12 @@ pub fn component(d: vigia.ComponentDetail, s: Style) -> str needs { std.sys.Cloc
     for row in [
         ("description", c.description.clone()), ("homepage", c.homepage.clone()), ("repository", c.repository.clone()), ("location", c.location.clone()),
         ("installed", if installed is .Some(by) { Option<str>.Some("with $by") } else { .None }), ("upgrade", if way is .Some(w) { w.command() } else { .None }),
-    ] { if row.1 is .Some(value) { out.line("  ${s.dim(pad(row.0, 12))} $value") } }
+    ] { if row.1 is .Some(value) { out.line("  ${s.dim(pad(row.0, 12))} ${if row.0 == "homepage" || row.0 == "repository" { link(value, s) } else { vigia.one_line(value) }}") } }
     out.line("  ${s.dim(pad("coverage", 12))} ${if f.coverage is .Scanned { "Scanned" } else { "None" }}${when(!c.requested, " · dependency")}")
-    c.attributes.for_each { name, value => out.line("  ${s.dim(pad(name, 12))} $value") }
+    c.attributes.for_each { name, value => out.line("  ${s.dim(pad(name, 12))} ${vigia.one_line(value)}") }
     if !f.vulnerabilities.is_empty() {
         out.line("\n${s.bold("Known vulnerabilities (scanners)")}")
-        for v in f.vulnerabilities { out.line("  ${v.id} ${s.dim(vigia.wire(v.severity))} ${v.summary}${s.dim(when(!v.fixed.is_empty(), " · fixed: ${std.text.join(v.fixed, ", ")}"))}") }
+        for v in f.vulnerabilities { out.line("  ${v.id} ${s.dim(vigia.wire(v.severity))} ${vigia.one_line(v.summary)}${s.dim(when(!v.fixed.is_empty(), " · fixed: ${std.text.join(v.fixed, ", ")}"))}") }
     }
     if !f.accepted.is_empty() { out.line("  ${s.dim("accepted:")} ${std.text.join(f.accepted, ", ")}") }
     if f.ignored is .Some(entry) { out.line("  ${s.dim("verdict ignored:")} ${entry.reason}") }
@@ -201,7 +228,8 @@ pub fn component(d: vigia.ComponentDetail, s: Style) -> str needs { std.sys.Cloc
 
 priv fn Out.assessment(mut out: Out, f: vigia.Finding, a: vigia.Assessment, s: Style) needs { std.sys.Clock } {
     let note = if f.superseded() { " · ${f.component.version} is installed now; re-check pending" } else { when(f.stale, " · due again") }
-    out.line("\n${s.bold("Assessment")} ${verdict(a.verdict, s)} ${risk(a.risk, s)} ${s.dim("${ago(a.assessed_at)} · ${a.made_with()} · v${a.version}$note")}")
+    out.line("\n${s.bold("Assessment")} ${verdict(a.verdict, s)} ${risk(a.risk, s)} ${s.dim("${ago(a.assessed_at)} · v${a.version}$note")}")
+    out.line("  ${s.dim("$BY_AI, ${a.made_with()}, from public pages: check what matters")}")
     out.line("  ${wrap(a.summary, 100, "  ")}")
     for v in a.vulnerabilities {
         let applies = match v.applies {
@@ -211,16 +239,16 @@ priv fn Out.assessment(mut out: Out, f: vigia.Finding, a: vigia.Assessment, s: S
         }
         out.line("  - ${v.id} $applies ${s.dim(vigia.wire(v.severity))}${if v.fixed_in is .Some(fixed) { " · fixed in $fixed" } else { "" }}")
         out.line("    ${wrap(v.rationale, 96, "    ")}")
-        for url in v.sources { out.line("    ${s.dim(url)}") }
+        for url in v.sources { out.line("    ${link(url, s)}") }
     }
     if a.upgrade is .Some(u) {
         out.line("  ${s.bold("Upgrade to")} ${u.target_version}: ${wrap(u.recommendation, 90, "    ")}")
-        for fix in u.security_fixes { out.line("    security: $fix") }
-        for r in u.regressions { out.line("    regression: ${r.description} ${s.dim(r.source)}") }
+        for fix in u.security_fixes { out.line("    security: ${wrap(fix, 90, "    ")}") }
+        for r in u.regressions { out.line("    regression: ${wrap(r.description, 90, "    ")}\n      ${link(r.source, s)}") }
     }
     if !a.sources.is_empty() {
-        out.line("  ${s.dim("sources:")}")
-        for url in a.sources { out.line("    $url") }
+        out.line("  ${s.dim("sources the AI gives:")}")
+        for url in a.sources { out.line("    ${link(url, s)}") }
     }
     if a.usage is .Some(u) { out.line("  ${s.dim("used:")} ${u.brief()} (${u.breakdown()})") }
 }
@@ -257,11 +285,11 @@ pub fn event(e: vigia.Event, s: Style) -> Option<str> {
         .ComponentStarted { key, version, .. } => .Some(s.dim("  … $key $version"))
         .ComponentAnalyzed { key, verdict: v, summary, usage, .. } => {
             let cost = if usage is .Some(u) { "\n               ${u.brief()}" } else { "" }
-            .Some("  ${verdict(v, s)} ${s.bold(key)}  ${s.dim("${wrap(summary, 90, "               ")}$cost")}")
+            .Some("  ${verdict(v, s)} ${s.bold(key)}  ${s.dim("AI: ${wrap(summary, 90, "               ")}$cost")}")
         }
-        .ComponentFailed { key, error, .. } => .Some("  ${s.red("failed     ")} $key: $error")
+        .ComponentFailed { key, error, .. } => .Some("  ${s.red("failed     ")} $key: ${vigia.one_line(error)}")
         .RunFinished { summary: r, .. } => {
-            let errors = if r.errors.is_empty() { "" } else { "\n${s.dim(std.text.join(r.errors.map { e => "  ! $e" }, "\n"))}" }
+            let errors = if r.errors.is_empty() { "" } else { "\n${s.dim(std.text.join(r.errors.map { e => "  ! ${vigia.one_line(e)}" }, "\n"))}" }
             .Some("${s.bold("Run #${r.id}")} ${r.status.label()} · ${r.analyzed} analyzed, ${r.failed} failed${used(r.usage)}$errors")
         }
         .NoticeCreated(_) => .None
@@ -279,7 +307,8 @@ pub fn notices(all: Vec<vigia.Notice>, s: Style) -> str {
                 "run" => s.red("!")
                 _ => s.yellow("⚙ ${item.kind}")
             }
-            out.line("  $label ${s.bold(item.subject)}: ${wrap(item.message, 100, "    ")}")
+            let by_ai = item.by_ai || item.kind == "verdict"
+            out.line("  $label ${s.bold(vigia.one_line(item.subject))}: ${wrap(item.message, 100, "    ")}${when(by_ai, " ${s.dim("($BY_AI)")}")}")
         }
     }
     out.line("  ${s.dim("Details: vigia status")}\n")
@@ -328,7 +357,7 @@ pub fn runs(all: Vec<vigia.RunSummary>, s: Style) -> str needs { std.sys.Clock }
         let took = if run.finished_at is .Some(end) { "in ${duration((vigia.instant(end).ns - vigia.instant(run.started_at).ns) / 1_000_000_000)}" } else { "" }
         let did = partial(run) ?? "${run.analyzed}/${run.planned} analyzed"
         out.line("#${pad("${run.id}", 5)} $state${pad(vigia.wire(run.trigger), 9)} ${local(run.started_at)}${s.dim(" ${pad(took, 10)}")} ${s.dim("${run.components} components · $did${when(run.failed > 0, " · ${run.failed} failed")}${used(run.usage)}")}")
-        for i in 0..std.num.min(run.errors.len(), 3) { out.line("       ${s.dim(run.errors[i])}") }
+        for i in 0..std.num.min(run.errors.len(), 3) { out.line("       ${s.dim(vigia.one_line(run.errors[i]))}") }
     }
     out.text.clone()
 }

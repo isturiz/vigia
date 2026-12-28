@@ -382,6 +382,8 @@ pub struct NoticeItem {
     pub kind: str
     pub subject: str
     pub message: str
+    /// The subject is in the words of the AI. The message of a verdict always is.
+    pub by_ai: bool = false
 }
 
 @derive(Eq, Show, std.Json)

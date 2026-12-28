@@ -4,7 +4,29 @@ namespace vigia
 /// `2026-12-23 10:00 UTC`
 priv fn moment(text: str) -> str { "${std.time.format_civil(std.time.utc(instant(text)), "%Y-%m-%d %H:%M")} UTC" }
 
-priv fn links(sources: Vec<str>) -> str { std.text.join(sources.map { s => "<$s>" }, ", ") }
+/// Links with where they lead in front.
+priv fn links(sources: Vec<str>) -> str { std.text.join(sources.map { s => if web_link(s) is .Some(l) { "${l.host} <${l.url}>" } else { "not a public page: ${inline(s)}" } }, ", ") }
+
+/// Words of others inside vigia's document: in one line, and with nothing that Markdown would
+/// turn into a heading, an image, a link or HTML. What is between backticks is already safe.
+priv fn inline(text: str) -> str {
+    let out = ""
+    let parts = one_line(text).split("`")
+    for i in 0..parts.len() {
+        // The odd ones are code, unless the last backtick has no pair.
+        let is_code = i % 2 == 1 && i + 1 < parts.len()
+        if i > 0 { out.push(if is_code || i % 2 == 0 { "`" } else { "\\`" }) }
+        if is_code {
+            out.push(parts[i])
+            continue
+        }
+        for c in parts[i].chars() {
+            for special in "\\<>[]|*_#!".chars() { if c == special { out.push("\\") } }
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
 
 /// Lines of text that build up a document.
 struct Page { text: str = "" }
@@ -24,7 +46,7 @@ pub fn report_markdown(r: FindingsResponse, now: std.time.Timestamp) -> str {
     if !r.ignored.is_empty() { p.line("\n## Ignored\n") }
     for i in r.ignored {
         let what = match i.subject {
-            .Some(.Check(check)) => if check.problem.is_empty() { "${i.entry.component} ${i.entry.finding}" } else { "${check.problem} (`${i.entry.finding}`)" }
+            .Some(.Check(check)) => if check.problem.is_empty() { "${i.entry.component} ${i.entry.finding}" } else { "${inline(check.problem)} (`${i.entry.finding}`)" }
             .Some(_) => "${i.entry.component} ${i.entry.finding}"
             .None => "${i.entry.component} ${i.entry.finding} (no longer applies)"
         }
@@ -41,7 +63,7 @@ priv fn Page.attention(mut p: Page, findings: Vec<Finding>) {
     for f in all {
         let .Some(a) = f.assessment else { continue }
         p.line("### ${f.key} ${f.component.version} — ${wire(a.verdict)} (risk: ${wire(a.risk)})\n")
-        p.line("${a.summary}\n")
+        p.line("Written by the AI: ${inline(a.summary)}\n")
         for v in a.vulnerabilities {
             let applies = match v.applies {
                 .Yes => "applies"
@@ -49,12 +71,12 @@ priv fn Page.attention(mut p: Page, findings: Vec<Finding>) {
                 .Uncertain => "uncertain"
             }
             let fixed_in = if v.fixed_in is .Some(version) { ", fixed in $version" } else { "" }
-            p.line("- **${v.id}** (${wire(v.severity)}, $applies$fixed_in): ${v.rationale} ${links(v.sources)}")
+            p.line("- **${inline(v.id)}** (${wire(v.severity)}, $applies${inline(fixed_in)}): ${inline(v.rationale)} ${links(v.sources)}")
         }
         if a.upgrade is .Some(u) {
-            p.line("- Upgrade to ${u.target_version}: ${u.recommendation}")
-            for fix in u.security_fixes { p.line("  - security: $fix") }
-            for r in u.regressions { p.line("  - regression: ${r.description} <${r.source}>") }
+            p.line("- Upgrade to ${inline(u.target_version)}: ${inline(u.recommendation)}")
+            for fix in u.security_fixes { p.line("  - security: ${inline(fix)}") }
+            for r in u.regressions { p.line("  - regression: ${inline(r.description)} ${links([r.source.clone()])}") }
         }
         if !a.sources.is_empty() { p.line("- Sources: ${links(a.sources)}") }
         let used = if a.usage is .Some(u) { ", ${u.brief()}" } else { "" }
@@ -75,8 +97,10 @@ priv fn Page.configuration(mut p: Page, checks: Vec<CheckResult>) {
             current = .Some(concern)
         }
         let status = if c.status is .Fail { wire(c.check.severity) } else { "unknown" }
-        let fix = if c.check.fix is .Some(f) { " Automatic fix: `${f.action.describe()}`." } else { "" }
-        p.line("- **${c.check.headline(c.status)}** ($status, `${c.check.id}`) — observed: ${c.observed}. Fix: ${c.check.remediation}$fix ${links(c.check.sources)}")
+        let by_ai = c.check.origin is .Agent(_)
+        let fix = if c.check.fix is .Some(f) { " ${if by_ai { "Command the AI proposed" } else { "Automatic fix" }}: `${f.action.describe()}`." } else { "" }
+        let what = if by_ai { ", written by the AI" } else { "" }
+        p.line("- **${inline(c.check.headline(c.status))}** ($status, `${c.check.id}`$what) — observed: ${inline(c.observed)}. ${if by_ai { "The AI suggests" } else { "Fix" }}: ${inline(c.check.remediation)}$fix ${links(c.check.sources)}")
     }
     let passing = checks.len() - failing.len()
     if passing > 0 && !failing.is_empty() { p.line("\n$passing other checks pass.") }
@@ -122,6 +146,6 @@ priv fn Page.fixed(mut p: Page, findings: Vec<Finding>, checks: Vec<CheckResult>
         }
         lines.push("- ${f.key}: ${past.version} → ${f.component.version} (was ${wire(past.verdict)}$pending)")
     }
-    for c in checks { if c.resolved is .Some(r) { lines.push("- ${c.check.title} (${moment(r.at)})") } }
+    for c in checks { if c.resolved is .Some(r) { lines.push("- ${inline(c.check.title)} (${moment(r.at)})") } }
     if !lines.is_empty() { p.line("\n## Fixed\n\n${std.text.join(lines, "\n")}") }
 }

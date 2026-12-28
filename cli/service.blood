@@ -131,7 +131,7 @@ priv fn service_logs(paths: vigia.Paths, lines: u64) needs { std.sys.Host } fail
     let file = paths.server_log()
     let text = (try std.sys.Fs.read(file)).ok() ?? fail failed("no log at $file")
     let all = std.text.from_utf8_lossy(text).lines()
-    for i in (if all.len() > lines { all.len() - lines } else { 0 })..all.len() { say_line(all[i])? }
+    for i in (if all.len() > lines { all.len() - lines } else { 0 })..all.len() { say_line(vigia.plain_text(all[i]))? }
 }
 
 priv fn doctor(paths: vigia.Paths, client: vigia.Client, s: Style) needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {

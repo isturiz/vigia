@@ -1,9 +1,9 @@
 /// What each command does.
 namespace vigia.cli
 
-/// Prints a text as it is.
-priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }
-priv fn say_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+/// Prints a text. Whatever is in it, the terminal only gets lines and colours.
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(only_colors(text))? }
+priv fn say_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { say("$text\n")? }
 
 /// A failed call as the user reads it, with a hint when the server is down.
 pub fn explained(e: vigia.ClientError) -> Failed {
@@ -321,12 +321,13 @@ priv fn fix(client: vigia.Client, id: str, yes: bool, s: Style) needs { std.sys.
     let checks = client.findings()?.checks
     let at = checks.find_index({ c => c.check.id == id }) ?? fail failed("no check $id; `vigia status` lists them")
     let c = checks[at].clone()
-    let .Some(action) = c.check.fix else { fail failed("${c.check.headline(c.status)} has no automatic fix: ${c.check.remediation}") }
+    let .Some(action) = c.check.fix else { fail failed("${c.check.headline(c.status)} has no automatic fix. ${if c.check.origin is .Agent(_) { "The AI suggests" } else { "By hand" }}: ${vigia.one_line(c.check.remediation)}") }
     say_line(s.bold(c.check.headline(c.status)))?
     say_line("${s.dim("will run:")} ${action.action.describe()}")?
+    if c.check.origin is .Agent(component) { say_line(s.yellow("The AI proposed this command when it analyzed $component, from pages anyone can write. vigia only lets it flip a known switch: make sure it is what you want."))? }
     if !yes {
         if !std.sys.Stdio.is_tty(0) { fail failed("pass --yes to apply it without a terminal") }
-        say("${action.label} [y/N] ")?
+        say(if c.check.origin is .Agent(_) { "Run it? [y/N] " } else { "${action.label} [y/N] " })?
         let answer = std.bytes.Bytes.new()
         let _ = std.sys.Stdio.read_in(mut answer)?
         let word = std.text.ascii_lower_str(std.text.from_utf8_lossy(answer.view_of()).trim())

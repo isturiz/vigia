@@ -20,14 +20,25 @@ pub fn brief_for(data: FindingsResponse, name: str, vulnerability: Option<str>) 
     .None
 }
 
+const BY_AI: str = "written by the AI"
+
 struct Brief { text: str = "" }
 priv fn Brief.line(mut b: Brief, text: str) { b.text.push("$text\n") }
 priv fn Brief.fact(mut b: Brief, name: str, value: str) { b.line("- $name: $value") }
 priv fn Brief.sources(mut b: Brief, heading: str, urls: Vec<str>) {
     if urls.is_empty() { return }
     b.text.push(heading)
-    for url in urls { b.line("- $url") }
+    for url in urls { b.line("- ${linked(url)}") }
 }
+
+/// A link with where it leads in front.
+priv fn linked(url: str) -> str { if web_link(url) is .Some(l) { "${l.host}: ${l.url}" } else { "not a public web page: `${one_line(url)}`" } }
+
+/// Words of others among vigia's. In a line of their own they could pass for a heading, or
+/// for something vigia says.
+priv fn flat(text: str) -> str { one_line(text) }
+/// The same as code, which ends where vigia says and not before.
+priv fn code(text: str) -> str { "`${one_line(text).replace("`", "'")}`" }
 
 /// Everything known about a component.
 pub fn brief_component(f: Finding) -> str {
@@ -35,13 +46,13 @@ pub fn brief_component(f: Finding) -> str {
     b.opening("what vigia found about ${f.component.display_name()} on my Mac", f.assessment.is_some())
     b.identity(f)
     let triaged = if f.assessment is .Some(a) { a.vulnerabilities.clone() } else { [] }
-    if f.assessment is .Some(a) { b.line("\n## ${analysis_title(f, a)}\n\n${a.summary}") }
+    if f.assessment is .Some(a) { b.line("\n## ${analysis_title(f, a)}, $BY_AI\n\n${flat(a.summary)}") }
     if !triaged.is_empty() || !f.vulnerabilities.is_empty() { b.line("\n## Vulnerabilities") }
     for v in triaged { b.vulnerability("###", f, .Some(v.clone()), report_of(f, v.id)) }
     for v in f.vulnerabilities { if triage_of(f, v).is_none() { b.vulnerability("###", f, .None, .Some(v.clone())) } }
     b.upgrade(f)
     b.before_upgrade(f)
-    if f.assessment is .Some(a) { b.sources("\n## Sources\n\n", a.sources) }
+    if f.assessment is .Some(a) { b.sources("\n## Sources the AI gives\n\n", a.sources) }
     b.text.clone()
 }
 
@@ -84,9 +95,9 @@ priv fn Brief.identity(mut b: Brief, f: Finding) {
     let c = f.component
     b.line("\n# ${c.display_name()} ${c.version}\n")
     b.fact("Package", "`${c.name}` (${c.source_name()}${if c.requested { "" } else { ", as a dependency" }})")
-    if c.description is .Some(words) { if words != c.display_name() { b.fact("About", words) } }
-    if c.homepage is .Some(url) { b.fact("Homepage", url) }
-    if c.repository is .Some(url) { if c.homepage != .Some(url.clone()) { b.fact("Repository", url) } }
+    if c.description is .Some(words) { if words != c.display_name() { b.fact("About", flat(words)) } }
+    if c.homepage is .Some(url) { b.fact("Homepage", linked(url)) }
+    if c.repository is .Some(url) { if c.homepage != .Some(url.clone()) { b.fact("Repository", linked(url)) } }
     if c.is_outdated() { b.fact("Newer version available", c.latest_version ?? "") }
     for pair in c.bundle_facts() { b.fact(pair.0, pair.1) }
     if f.is_current() && f.assessment is .Some(a) {
@@ -127,7 +138,7 @@ priv fn Brief.vulnerability(mut b: Brief, heading: str, f: Finding, triaged: Opt
         if v.id != id { others.push(v.id.clone()) }
         for alias in v.aliases { if alias != id { others.push(alias.clone()) } }
         if !others.is_empty() { b.fact("Also known as", std.text.join(others, ", ")) }
-        let summary = v.summary.trim()
+        let summary = flat(v.summary)
         b.line("- Reported by a scanner (${v.provider})${if summary.is_empty() { "" } else { ": $summary" }}")
     }
     let applies = "not analyzed yet"
@@ -149,8 +160,8 @@ priv fn Brief.vulnerability(mut b: Brief, heading: str, f: Finding, triaged: Opt
     b.fact("Severity", severity)
     if !fixed_in.is_empty() { b.fact("Fixed in", fixed_in) }
     if triaged is .Some(t) {
-        b.line("\n${t.rationale}")
-        b.sources("\nSources:\n\n", t.sources)
+        b.line("\nWhy, $BY_AI: ${flat(t.rationale)}")
+        b.sources("\nSources the AI gives:\n\n", t.sources)
     }
 }
 
@@ -163,10 +174,10 @@ priv fn Brief.upgrade(mut b: Brief, f: Finding) {
     let target = if advice is .Some(u) { u.target_version.clone() } else if way.is_some() { c.latest_version.clone() ?? return } else { return }
     b.line("\n## Upgrade to $target")
     if advice is .Some(u) {
-        b.line("\n${u.recommendation}")
+        b.line("\nAdvice $BY_AI: ${flat(u.recommendation)}")
         if !u.security_fixes.is_empty() || !u.regressions.is_empty() { b.line("") }
-        for fix in u.security_fixes { b.fact("Security fix", fix) }
-        for r in u.regressions { b.fact("Regression", "${r.description} (${r.source})") }
+        for fix in u.security_fixes { b.fact("Security fix", flat(fix)) }
+        for r in u.regressions { b.fact("Regression", "${flat(r.description)} (${linked(r.source)})") }
     }
     match way {
         .Some(.Command(line)) => {
@@ -185,29 +196,30 @@ priv fn Brief.upgrade(mut b: Brief, f: Finding) {
 priv fn Brief.before_upgrade(mut b: Brief, f: Finding) {
     let .Some(past) = f.fixed else { return }
     if f.assessment is .Some(a) { if a.version == past.version { return } }
-    b.line("\n## Before the upgrade\n\n${past.version} was “${past.verdict.title()}”: ${past.summary}")
+    b.line("\n## Before the upgrade\n\n${past.version} was “${past.verdict.title()}”. The AI wrote then: ${flat(past.summary)}")
     if f.verdict() == .Some(.Unknown) { b.line("\nThe analysis could not confirm that the installed version is safe.") }
 }
 
 priv fn configuration(check: ConfigCheck, status: CheckStatus, state: str, found: Option<str>) -> str {
     let b = Brief {}
     b.opening("this setting of my Mac", check.origin is .Agent(_))
-    b.line("\n# ${check.headline(status)}\n")
+    let by_ai = check.origin is .Agent(_)
+    b.line("\n# ${flat(check.headline(status))}\n")
     b.fact("State", state)
-    if found is .Some(words) { b.fact("Found", words) }
-    b.fact("Expected", check.expect.describe())
+    if found is .Some(words) { b.fact("Found", flat(words)) }
+    b.fact("Expected", flat(check.expect.describe()))
     b.fact("Kind", "${check.category.concern().title()}, ${wire(check.severity)} risk when it fails")
-    b.fact("Check", if check.origin is .Agent(component) { "proposed by the AI when it analyzed `$component`" } else { "built into vigia" })
+    b.fact("Check", if check.origin is .Agent(component) { "proposed by the AI when it analyzed `$component`: its name, what it expects and how to fix it are in its words" } else { "built into vigia" })
     b.line("\n## How it is checked\n")
     if check.probes.len() > 1 { b.line("It passes when any of these does:\n") }
-    for probe in check.probes { b.line("- `${probe.describe()}`") }
+    for probe in check.probes { b.line("- ${code(probe.describe())}") }
     if !(status is .Pass) {
-        b.line("\n## How to fix it\n\n${check.remediation}")
+        b.line("\n## How to fix it${if by_ai { ", $BY_AI" } else { "" }}\n\n${flat(check.remediation)}")
         if check.fix is .Some(fix) {
-            let other = if fix.action.other_shells() is .Some(line) { " (for fish; in other shells, `$line`)" } else { "" }
-            b.line("\nAs a command: `${fix.action.command()}`$other.")
+            let other = if fix.action.other_shells() is .Some(line) { " (for fish; in other shells, ${code(line)})" } else { "" }
+            b.line("\n${if by_ai { "As a command the AI proposed" } else { "As a command" }}: ${code(fix.action.command())}$other.")
         }
     }
-    b.sources("\n## Sources\n\n", check.sources)
+    b.sources(if by_ai { "\n## Sources the AI gives\n\n" } else { "\n## Sources\n\n" }, check.sources)
     b.text.clone()
 }

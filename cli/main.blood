@@ -179,7 +179,7 @@ pub fn main() -> u8 {
             0
         } catch {
             Failed { why, code } => {
-                std.sys.Stdio.eprintln("vigia: $why")
+                std.sys.Stdio.eprintln("vigia: ${only_colors(why)}")
                 code
             }
             // Whoever was reading went away, as `head` does.

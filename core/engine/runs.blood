@@ -186,6 +186,7 @@ priv fn carry_out(mut summary: RunSummary, order: RunOrder, paths: Paths, toolin
             for r in store_save_check_results(results)? {
                 tally.notice.push(NoticeItem {
                     kind: std.text.ascii_lower_str(r.check.category.concern().title()), subject: r.check.headline(r.status), message: r.check.remediation.clone(),
+                    by_ai: r.check.origin is .Agent(_),
                 })
             }
         }
