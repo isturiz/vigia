@@ -147,6 +147,9 @@ fn problems(run: vigia.RunSummary, s: Style, indent: str) -> str {
     out.text.clone()
 }
 
+/// The part of what a run analyzed that only had to be confirmed.
+priv fn unchanged(run: vigia.RunSummary) -> str { when(run.confirmed > 0, " (${run.confirmed} confirmed unchanged)") }
+
 /// What a run was for, when it was not to analyze. Older runs do not say, and all of them
 /// analyzed.
 priv fn partial(run: vigia.RunSummary) -> Option<str> {
@@ -241,8 +244,8 @@ pub fn component(d: vigia.ComponentDetail, s: Style) -> str needs { std.sys.Cloc
     if d.history.len() > 1 {
         out.line("\n${s.bold("History")}")
         for a in d.history {
-            let cost = if a.usage is .Some(u) { " · ${u.brief()}" } else { "" }
-            out.line("  ${local(a.assessed_at)} ${verdict(a.verdict, s)} v${a.version} ${s.dim("${a.made_with()}$cost")}")
+            let how = if a.recheck is .Some(r) { "confirmed unchanged with ${r.made_with()}" } else { "${a.made_with()}${if a.usage is .Some(u) { " · ${u.brief()}" } else { "" }}" }
+            out.line("  ${local(a.assessed_at)} ${verdict(a.verdict, s)} v${a.version} ${s.dim(how)}")
         }
     }
     out.text.clone()
@@ -250,8 +253,9 @@ pub fn component(d: vigia.ComponentDetail, s: Style) -> str needs { std.sys.Cloc
 
 priv fn Out.assessment(mut out: Out, f: vigia.Finding, a: vigia.Assessment, s: Style) needs { std.sys.Clock } {
     let note = if f.superseded() { " · ${f.component.version} is installed now; re-check pending" } else { when(f.stale, " · due again") }
-    out.line("\n${s.bold("Assessment")} ${verdict(a.verdict, s)} ${risk(a.risk, s)} ${s.dim("${ago(a.assessed_at)} · v${a.version}$note")}")
+    out.line("\n${s.bold("Assessment")} ${verdict(a.verdict, s)} ${risk(a.risk, s)} ${s.dim("${ago(a.analyzed_at())} · v${a.version}$note")}")
     out.line("  ${s.dim("$BY_AI, ${a.made_with()}, from public pages: check what matters")}")
+    if a.recheck is .Some(r) { out.line("  ${s.dim("confirmed unchanged ${ago(a.assessed_at)} with ${r.made_with()}")}") }
     out.line("  ${wrap(a.summary, 100, "  ")}")
     for v in a.vulnerabilities {
         let applies = match v.applies {
@@ -268,9 +272,10 @@ priv fn Out.assessment(mut out: Out, f: vigia.Finding, a: vigia.Assessment, s: S
         for fix in u.security_fixes { out.line("    security: ${wrap(fix, 90, "    ")}") }
         for r in u.regressions { out.line("    regression: ${wrap(r.description, 90, "    ")}\n      ${link(r.source, s)}") }
     }
-    if !a.sources.is_empty() {
+    let sources = a.all_sources()
+    if !sources.is_empty() {
         out.line("  ${s.dim("sources the AI gives:")}")
-        for url in a.sources { out.line("    ${link(url, s)}") }
+        for url in sources { out.line("    ${link(url, s)}") }
     }
     if a.usage is .Some(u) { out.line("  ${s.dim("used:")} ${u.brief()} (${u.breakdown()})") }
 }
@@ -295,7 +300,7 @@ pub fn inventory(items: Vec<vigia.InventoryItem>, source: Option<str>, s: Style)
 pub fn plan(r: vigia.RunResponse, s: Style) -> str {
     let out = Out {}
     if r.plan.is_empty() { out.line("Nothing is due for analysis.") }
-    for job in r.plan { out.line("${s.bold(job.key)} ${job.version}  ${s.dim(job.reason)}  ${s.dim(std.text.join(job.tasks.map { t => vigia.wire(t) }, ","))}") }
+    for job in r.plan { out.line("${s.bold(job.key)} ${job.version}  ${s.dim("${job.reason}${when(job.quick, ", quick recheck")}")}  ${s.dim(std.text.join(job.tasks.map { t => vigia.wire(t) }, ","))}") }
     if r.deferred > 0 { out.line(s.dim("${r.deferred} more due, left for later runs (cap).")) }
     out.text.clone()
 }
@@ -305,8 +310,9 @@ pub fn event(e: vigia.Event, s: Style) -> Option<str> {
         .RunProgress { message, .. } => .Some(s.dim("· $message"))
         .RunStarted { planned, deferred, .. } => .Some("· analyzing ${vigia.counted(planned, "component")}${when(deferred > 0, " ($deferred more left for later runs)")}")
         .ComponentStarted { key, version, .. } => .Some(s.dim("  … $key $version"))
-        .ComponentAnalyzed { key, verdict: v, summary, usage, .. } => {
+        .ComponentAnalyzed { key, verdict: v, summary, usage, confirmed, .. } => {
             let cost = if usage is .Some(u) { "\n               ${u.brief()}" } else { "" }
+            if confirmed { return .Some("  ${verdict(v, s)} ${s.bold(key)}  ${s.dim("nothing new: confirmed unchanged$cost")}") }
             .Some("  ${verdict(v, s)} ${s.bold(key)}  ${s.dim("AI: ${wrap(summary, 90, "               ")}$cost")}")
         }
         .ComponentFailed { key, error, problem, .. } => {
@@ -315,7 +321,7 @@ pub fn event(e: vigia.Event, s: Style) -> Option<str> {
         }
         .RunFinished { summary: r, .. } => {
             let errors = problems(r, s, "  ")
-            .Some("${s.bold("Run #${r.id}")} ${r.status.label()} · ${r.analyzed} analyzed, ${r.failed} failed${when(r.postponed > 0, ", ${r.postponed} left for the next run")}${used(r.usage)}${when(!errors.is_empty(), "\n${errors.trim_end()}")}")
+            .Some("${s.bold("Run #${r.id}")} ${r.status.label()} · ${r.analyzed} analyzed${unchanged(r)}, ${r.failed} failed${when(r.postponed > 0, ", ${r.postponed} left for the next run")}${used(r.usage)}${when(!errors.is_empty(), "\n${errors.trim_end()}")}")
         }
         .NoticeCreated(_) => .None
     }
@@ -352,6 +358,7 @@ pub fn settings(r: vigia.SettingsResponse, s: Style) -> str {
         out.line("  ${pad(when(mine, "provider"), 12)} ${if mine { s.bold(name) } else { s.dim(name) }} $state")
     }
     if agent.provider.is_none() { out.line("  provider     none: $CHOOSE_PROVIDER") } else { out.line("  model        ${agent.model}, ${if agent.effort is .Some(effort) { "$effort effort" } else { "its default effort" }}") }
+    if agent.provider.is_some() { out.line("  recheck      ${if agent.quick_recheck { "quick: when a verdict only expires, asks ${agent.quick_model ?? "the same model"} if there is news before analyzing it all" } else { "off: a verdict that expires is analyzed all over again" }}") }
     out.line("  language     ${vigia.language_native(agent.language)}")
     out.line("  per run      ${agent.max_per_run} components, ${agent.concurrency} at a time, ${agent.timeout_minutes} min timeout${when(!agent.enabled, " (agent disabled)")}")
     let daily = r.settings.daily_tasks()
@@ -380,7 +387,7 @@ pub fn runs(all: Vec<vigia.RunSummary>, s: Style) -> str needs { std.sys.Clock }
             _ => s.yellow(padded)
         }
         let took = if run.finished_at is .Some(end) { "in ${duration((vigia.instant(end).ns - vigia.instant(run.started_at).ns) / 1_000_000_000)}" } else { "" }
-        let did = partial(run) ?? "${run.analyzed}/${run.planned} analyzed"
+        let did = partial(run) ?? "${run.analyzed}/${run.planned} analyzed${unchanged(run)}"
         out.line("#${pad("${run.id}", 5)} $state${pad(vigia.wire(run.trigger), 9)} ${local(run.started_at)}${s.dim(" ${pad(took, 10)}")} ${s.dim("${run.components} components · $did${when(run.failed > 0, " · ${run.failed} failed")}${when(run.postponed > 0, " · ${run.postponed} left for the next one")}${used(run.usage)}")}")
         out.text.push(problems(run, s, "       "))
     }

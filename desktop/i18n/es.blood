@@ -2,7 +2,7 @@
 /// A note in brackets tells apart two messages that English writes with the same words.
 namespace vigia.desktop
 
-const ES: [(str, str); 646] = [
+const ES: [(str, str); 656] = [
     (" or ", " o ")
     (" · {count} could not be read", " · {count} no se han podido leer")
     (" · {count} failed", " · {count} con error")
@@ -338,7 +338,7 @@ const ES: [(str, str); 646] = [
     ("Run #{id}", "Ejecución #{id}")
     ("Run #{id} failed: {why}", "La ejecución #{id} ha fallado: {why}")
     ("Run #{id} stopped: {count} analyzed before it was canceled{failed}.", "Ejecución #{id} detenida: {count} analizados antes de cancelarla{failed}.")
-    ("Run #{id} {status}: {count} analyzed{failed}{used}.", "Ejecución #{id} {status}: {count} analizados{failed}{used}.")
+    ("Run #{id} {status}: {count} analyzed{confirmed}{failed}{used}.", "Ejecución #{id} {status}: {count} analizados{confirmed}{failed}{used}.")
     ("Run Now", "Ejecutar ahora")
     ("Run `brew analytics off` (or export `HOMEBREW_NO_ANALYTICS=1`).", "Ejecuta `brew analytics off` (o exporta `HOMEBREW_NO_ANALYTICS=1`).")
     ("Run `gh config set telemetry disabled`.", "Ejecuta `gh config set telemetry disabled`.")
@@ -647,6 +647,16 @@ const ES: [(str, str); 646] = [
     ("components left.one", "{count} componente queda para la próxima ejecución")
     ("components left.other", "{count} componentes quedan para la próxima ejecución")
     ("vigia cannot see what is in them. `pipx list` says which ones, and `pipx reinstall-all` repairs them.", "vigia no puede ver qué hay dentro. `pipx list` dice cuáles son y `pipx reinstall-all` los repara.")
+    (" ({count} confirmed unchanged)", " ({count} confirmados sin cambios)")
+    ("Confirmed unchanged", "Confirmado sin cambios")
+    ("Confirmed {when} with {what}", "Confirmado {when}, {what}")
+    ("Unchanged", "Sin cambios")
+    ("It uses the lowest effort the model has.", "Usa el esfuerzo más bajo que tenga el modelo.")
+    ("Model for the quick recheck", "Modelo de la comprobación rápida")
+    ("Quick recheck", "Comprobación rápida")
+    ("The one that analyzes", "El que analiza")
+    ("When a verdict expires and nothing else changed, it asks first whether there is news, and only repeats the whole analysis if there may be.", "Cuando un veredicto caduca y nada más ha cambiado, pregunta antes si hay novedades y solo repite el análisis entero si puede haberlas.")
+    ("tokens expired cost [search]", "tokens caducado coste gasto")
     ("{kind}: {count} component left for the next run", "{kind}: {count} componente queda para la próxima ejecución")
     ("{kind}: {count} components left for the next run", "{kind}: {count} componentes quedan para la próxima ejecución")
 ]

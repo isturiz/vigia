@@ -2,11 +2,11 @@
 /// (`vigia-desktop --scene overview --out overview.png`).
 namespace vigia.desktop
 
-const SCENES: [str; 49] = [
+const SCENES: [str; 51] = [
     "overview", "overview-clear", "welcome", "attention", "watch", "components", "configuration", "watched", "accepting", "running", "resumed", "fix", "confirm-fix"
-    "not-on-disk", "leftover-record", "runs", "run-no-network", "ignore-check", "ignore-verdict", "ai-check", "ai-fix", "manipulated", "static-only", "fixed", "fixed-component", "ignored", "ignored-verdict"
+    "not-on-disk", "leftover-record", "runs", "run-no-network", "rechecked", "ignore-check", "ignore-verdict", "ai-check", "ai-fix", "manipulated", "static-only", "fixed", "fixed-component", "ignored", "ignored-verdict"
     "copied", "chat", "all-clear", "filtered", "context-menu", "shortcuts", "offline"
-    "settings", "settings-no-provider", "settings-analysis", "settings-custom", "settings-anthropic", "settings-opencode", "settings-models", "settings-effort", "settings-automatic", "settings-runs", "settings-sources", "settings-shortcuts", "settings-about"
+    "settings", "settings-no-provider", "settings-analysis", "settings-custom", "settings-anthropic", "settings-opencode", "settings-models", "settings-effort", "settings-quick-model", "settings-automatic", "settings-runs", "settings-sources", "settings-shortcuts", "settings-about"
     "settings-search", "settings-offline"
 ]
 
@@ -129,6 +129,10 @@ priv fn State.arrange(mut s: State, name: str) {
             s.runs[0] = move offline
             s.look_at(.Runs, .Run(6))
         }
+        "rechecked" => {
+            s.confirm("brew:ffmpeg")
+            s.look_at(.Attention, .Component("brew:ffmpeg"))
+        }
         "ignore-check" => {
             s.look_at(.Configuration, .Check("builtin:homebrew-analytics"))
             s.begin_ignore("builtin:homebrew-analytics")
@@ -225,6 +229,7 @@ priv fn State.arrange(mut s: State, name: str) {
             s.open_menu(.Model, menu_at)
         }
         "settings-effort" => s.open_menu(.Effort, menu_at)
+        "settings-quick-model" => s.open_menu(.QuickModel, menu_at)
         "settings-runs" => {
             s.section = .Runs
             for _ in 0..8 { s.edit(.MaxPerRun(true)) }
@@ -400,6 +405,26 @@ priv fn State.add_leftover(mut s: State) {
 
 /// Adds what only some time with vigia brings: an app the AI proposed a check for and that
 /// was upgraded out of a problem, a fixed setting and ignored risks.
+/// The verdict of a component expired, and there was nothing new.
+priv fn State.confirm(mut s: State, key: str) {
+    let .Some(f) = s.finding(key) else { return }
+    let .Some(before) = f.assessment else { return }
+    let old = before.clone()
+    old.assessed_at = hours_ago(75)
+    let now = old.clone()
+    now.assessed_at = hours_ago(2)
+    now.recheck = .Some(vigia.Recheck {
+        analyzed_at: old.assessed_at.clone(), times: 1, provider: .Some(.Claude), model: "claude-opus-5-5", effort: .Some("low")
+        usage: .Some(vigia.Usage { input: 9_200, cache_read: 21_000, output: 900, web_searches: 2, cost_usd: .Some(0.06) }), sources: ["https://ffmpeg.org/security.html"]
+    })
+    f.assessment = .Some(now.clone())
+    let changed = f.clone()
+    s.change { mut d => for x in mut d.findings { if x.key == changed.key { x.assessment = changed.assessment.clone() } } }
+    s.detail = .Some(vigia.ComponentDetail { finding: move f, checks: [], history: [now, old] })
+    s.runs[0].analyzed = 4
+    s.runs[0].confirmed = 3
+}
+
 priv fn State.add_history(mut s: State) {
     let key = "app:com.example.editor"
     let editor = a_finding(component("app", "com.example.editor", .MacosApp, "4.102.0", .None, "Example Editor"), .None, []

@@ -196,6 +196,10 @@ priv fn change_settings(client: vigia.Client, action: SettingsAction, s: Style) 
                 vigia.ClientError.Api { message, .. } if key == "agent.provider" => fail failed("try `vigia settings use $value`: $message")
                 e => fail e
             }
+            // As with `use`, the list is only advice.
+            if key == "agent.quick_model" && value != "" && edited.agent.provider is .Some(provider) {
+                if (try client.models(provider, false)) is .Ok(listed) { if doubt(listed, value, .None)? is .Some(warning) { say_line("${s.yellow("note:")} $warning")? } }
+            }
             say("Saved $key. It applies from the next run.\n\n${settings(saved, s)}")?
         }
     }

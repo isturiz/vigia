@@ -14,7 +14,7 @@ fn State.open_menu(mut s: State, menu: Menu, at: Anchor) {
     s.menu_at = at.clone()
     s.model_search = ""
     s.go_to_chosen()
-    if menu is .Model { s.deeds.push(.Focus(.ModelSearch)) }
+    if menu.lists_models() { s.deeds.push(.Focus(.ModelSearch)) }
 }
 
 /// Puts the keyboard on what is chosen in the open menu.
@@ -34,29 +34,40 @@ fn State.chosen(s: State, menu: Menu) -> str {
         for m in s.listed_models() { if m.id == d.agent.model { return m.name.clone() } }
         return d.agent.model.clone()
     }
+    if menu is .QuickModel {
+        if s.draft is .Some(d) { if d.agent.quick_model is .Some(id) {
+            for m in s.listed_models() { if m.id == id { return m.name.clone() } }
+            return id.clone()
+        } }
+        return s.t("The one that analyzes")
+    }
     for o in s.options_of(menu) { if o.chosen { return o.label.clone() } }
     ""
 }
 
 fn State.options(s: State) -> Vec<Choice> { if s.menu is .Some(menu) { s.options_of(menu) } else { [] } }
 
-/// The models the search leaves, and the ids they stand for. The last one is typed by hand.
-priv fn State.model_choices(s: State) -> Vec<(Option<str>, Choice)> {
+/// The models the search leaves, and the ids they stand for. The one that analyzes can also
+/// be typed by hand, and the one of the rechecks can be the same.
+priv fn State.model_choices(s: State, menu: Menu) -> Vec<(Option<str>, Choice)> {
     let all: Vec<(Option<str>, Choice)> = []
     let .Some(d) = s.draft else { return all }
-    let current = d.agent.model.clone()
+    let quick = menu is .QuickModel
+    let current = if quick { d.agent.quick_model.clone() ?? "" } else { d.agent.model.clone() }
+    let typed = !quick && s.custom_model
     let listed = s.listed_models()
     let query = s.model_search.trim().lower()
     let known = false
     for m in listed { if m.id == current { known = true } }
+    if quick { all.push((.None, Choice { label: s.t("The one that analyzes"), chosen: current == "" })) }
     // Typed by hand, or chosen before the list arrived.
-    if current != "" && !known { all.push((.Some(current.clone()), Choice { label: current.clone(), chosen: !s.custom_model })) }
-    for m in listed { all.push((.Some(m.id.clone()), Choice { label: m.name.clone(), detail: m.description.clone(), chosen: !s.custom_model && m.id == current })) }
+    if current != "" && !known { all.push((.Some(current.clone()), Choice { label: current.clone(), chosen: !typed })) }
+    for m in listed { all.push((.Some(m.id.clone()), Choice { label: m.name.clone(), detail: m.description.clone(), chosen: !typed && m.id == current })) }
     let kept: Vec<(Option<str>, Choice)> = []
     for (id, c) in all {
         if query == "" || c.label.lower().contains(query) || (if id is .Some(i) { i.lower().contains(query) } else { false }) { kept.push((id.clone(), c.clone())) }
     }
-    kept.push((.None, Choice { label: s.t("Another model…"), chosen: s.custom_model }))
+    if !quick { kept.push((.None, Choice { label: s.t("Another model…"), chosen: s.custom_model })) }
     kept
 }
 
@@ -77,7 +88,7 @@ priv fn State.options_of(s: State, menu: Menu) -> Vec<Choice> {
         }
         .Scheme => for a in APPEARANCES { options.push(Choice { label: s.t(a.title()), chosen: s.prefs.appearance == a }) }
         .Provider => for p in vigia.PROVIDERS { options.push(Choice { label: p.name(), chosen: if s.draft is .Some(d) { d.agent.provider == .Some(p) } else { false } }) }
-        .Model => for (_, c) in s.model_choices() { options.push(c.clone()) }
+        .Model | .QuickModel => for (_, c) in s.model_choices(menu) { options.push(c.clone()) }
         .Effort => for (_, c) in s.effort_choices() { options.push(c.clone()) }
         .Language => {
             let current = if s.draft is .Some(d) { d.agent.language.clone() } else { "" }
@@ -108,8 +119,12 @@ fn State.choose(mut s: State, row: Option<u64>) {
             s.choose_provider(vigia.PROVIDERS[at])
         }
         .Model => {
-            let id = s.model_choices()[at].0.clone()
+            let id = s.model_choices(menu)[at].0.clone()
             s.choose_model(id)
+        }
+        .QuickModel => {
+            let id = s.model_choices(menu)[at].0.clone()
+            s.choose_quick_model(id)
         }
         .Effort => {
             let level = s.effort_choices()[at].0.clone()

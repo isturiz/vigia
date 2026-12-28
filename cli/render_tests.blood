@@ -100,3 +100,24 @@ test "the report keeps the words of the AI out of its Markdown" {
     assert text.contains("nvd.nist.gov <https://nvd.nist.gov/x>") && text.contains("Command the AI proposed: `set -Ux TOOL_NO_TELEMETRY 1") && text.contains("written by the AI) — observed")
     for line in text.lines() { assert !line.starts_with("## How to fix it") }
 }
+
+test "a confirmed verdict says when it was analyzed and what confirmed it" {
+    let f = nasty_finding()
+    if f.assessment is .Some(a) {
+        let confirmed = a.clone()
+        confirmed.assessed_at = "2026-12-26T10:00:00Z"
+        confirmed.recheck = .Some(vigia.Recheck {
+            analyzed_at: a.assessed_at.clone(), times: 1, provider: .Some(.Claude), model: "small", effort: .Some("low"), usage: .Some(vigia.Usage { input: 9000 }), sources: ["https://example.org/releases"],
+        })
+        f.assessment = .Some(confirmed.clone())
+        provide { std.sys.Clock.Live } {
+            let page = component(vigia.ComponentDetail { finding: f.clone(), history: [confirmed.clone(), a.clone()], checks: [] }, PLAIN)
+            assert page.contains("with small (low effort) via Claude Code, ${vigia.Usage { input: 9000 }.brief()}") && page.contains("https://example.org/releases")
+            let history = "${page[page.find("History") ?? 0..]}".lines()
+            assert history[1].contains("confirmed unchanged with small (low effort)") && history[2].contains("m via Claude Code") && !history[2].contains("confirmed")
+            let line = event(.ComponentAnalyzed { run_id: 1, key: "npm:x", verdict: .Watch, summary: "old words", usage: .None, confirmed: true }, PLAIN) ?? ""
+            assert line.contains("nothing new: confirmed unchanged") && !line.contains("old words")
+        }
+        assert vigia.brief_component(f).contains("Analysis (2026-12-23, confirmed unchanged 2026-12-26)")
+    } else { assert false }
+}

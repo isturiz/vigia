@@ -65,7 +65,7 @@ fn State.apply(mut s: State, move reply: Reply) {
                 .Err(why) => Models.Failed(why)
             }
             // Opened before there was a list.
-            if s.menu == .Some(.Model) && s.model_search == "" { s.go_to_chosen() }
+            if (if s.menu is .Some(menu) { menu.lists_models() } else { false }) && s.model_search == "" { s.go_to_chosen() }
         }
         .ApiKey(result) => {
             s.key_busy = false
@@ -242,8 +242,9 @@ priv fn State.finished(s: State, r: vigia.RunSummary) -> str {
         .Cancelled => s.f("Run #{id} stopped: {count} analyzed before it was canceled{failed}.", [("id", "${r.id}"), ("count", "${r.analyzed}"), ("failed", failed)])
         .Failed => s.f("Run #{id} failed: {why}", [("id", "${r.id}"), ("why", if r.errors.is_empty() { s.t("see Runs") } else { r.errors[r.errors.len() - 1].clone() })])
         _ => {
-            let words = s.f("Run #{id} {status}: {count} analyzed{failed}{used}.", [
+            let words = s.f("Run #{id} {status}: {count} analyzed{confirmed}{failed}{used}.", [
                 ("id", "${r.id}"), ("status", s.t(r.status.label())), ("count", "${r.analyzed}"), ("failed", failed)
+                ("confirmed", if r.confirmed > 0 { s.f(" ({count} confirmed unchanged)", [("count", "${r.confirmed}")]) } else { "" })
                 ("used", if r.usage.is_empty() { "" } else { ", ${r.usage.brief()}" })
             ])
             // What stopped it matters more than what it did.

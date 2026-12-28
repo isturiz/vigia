@@ -152,7 +152,7 @@ priv fn component_page(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) 
     part(s, mut v, "details", s.t("Details"), .None) { mut v => component_facts(s, mut v, f, w) }
     history_part(s, mut v, f, w)
     if f.assessment is .Some(a) {
-        if !a.sources.is_empty() { part(s, mut v, "sources", s.t("Sources"), .Some(s.ai_pill())) { mut v => links(s, mut v, "assessment", a.sources, w) } }
+        if !a.all_sources().is_empty() { part(s, mut v, "sources", s.t("Sources"), .Some(s.ai_pill())) { mut v => links(s, mut v, "assessment", a.all_sources(), w) } }
     }
 }
 
@@ -236,9 +236,13 @@ priv fn component_facts(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32)
             else { s.f("{count} open vulnerabilities reported", [("count", "$n")]) }))
     }
     if f.assessment is .Some(a) {
-        let words = s.f("{when} with {what}", [("when", s.ago(a.assessed_at)), ("what", s.made_with(a))])
+        let words = s.f("{when} with {what}", [("when", s.ago(a.analyzed_at())), ("what", s.made_with(a))])
         if f.stale && !f.superseded() { words.push(s.t(", due again")) }
         facts.push((s.t("AI analysis"), capitalize(words)))
+        if a.recheck is .Some(r) {
+            let used = if r.usage is .Some(usage) { " · ${usage.brief()}" } else { "" }
+            facts.push((s.t("Unchanged"), "${s.f("Confirmed {when} with {what}", [("when", s.ago(a.assessed_at)), ("what", s.confirmed_with(r))])}$used"))
+        }
     }
     card(s, mut v, "facts") { mut v =>
         for i in 0..facts.len() { fact(s, mut v, i, facts[i].0, facts[i].1, w) }
@@ -435,12 +439,17 @@ priv fn history_part(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) {
                     let a = d.history[i]
                     if i > 0 { rule(s, mut v, "rule$i") }
                     let tag = s.verdict_pill(a.verdict)
-                    let version = s.metrics.fitted(.Ui, a.version, 140.0)
-                    let words = if a.usage is .Some(usage) { "${s.made_with(a)} · ${usage.brief()}" } else { s.made_with(a) }
+                    let (author, used) = if a.recheck is .Some(r) { (s.confirmed_with(r), r.usage.clone()) } else { (s.made_with(a), a.usage.clone()) }
+                    // Cut short, what it used is still there.
+                    let words = if used is .Some(usage) { "${usage.brief()} · $author" } else { author }
+                    let what = if a.recheck.is_some() { "${a.version} · ${s.t("Confirmed unchanged")}" } else { a.version.clone() }
+                    let room = w - 24.0 - 64.0 - tag.width(s) - 40.0
                     v.row_at("analysis", i, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
                         say_in(s, mut v, "when", .Caption, s.local(a.assessed_at), t.muted, 64.0)
-                        say(mut v, .Ui, version, t.text)
-                        say_in(s, mut v, "made", .Caption, words, t.muted, w - 24.0 - 64.0 - s.metrics.width(.Ui, version) - tag.width(s) - 52.0)
+                        v.col("what", ui.Box { w: .Fixed { pt: room }, gap: 2.0 }) { mut v =>
+                            say_in(s, mut v, "version", .Ui, what, t.text, room)
+                            say_in(s, mut v, "made", .Caption, words, t.muted, room)
+                        }
                         v.space()
                         pill(s, mut v, "tag", tag)
                     }
@@ -521,7 +530,7 @@ priv fn run_page(s: State, mut v: ui.View<Msg>, r: vigia.RunSummary, w: f32) {
     if live.is_none() {
         facts.push((s.t("Components"), "${r.components}"))
         facts.push((s.t("Due"), "${r.planned}"))
-        facts.push((s.t("Analyzed"), "${r.analyzed}"))
+        facts.push((s.t("Analyzed"), "${r.analyzed}${if r.confirmed > 0 { s.f(" ({count} confirmed unchanged)", [("count", "${r.confirmed}")]) } else { "" }}"))
         facts.push((s.t("Failed"), "${r.failed}"))
         if r.postponed > 0 { facts.push((s.t("Left for later"), "${r.postponed}")) }
     }

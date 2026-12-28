@@ -15,7 +15,7 @@ pub fn flatten(settings: vigia.Settings) -> Vec<(str, str)> {
 }
 
 /// Settings that may have no value.
-priv fn is_optional(key: str) -> bool { key == "agent.provider" || key == "agent.effort" || key == "checks.shell" }
+priv fn is_optional(key: str) -> bool { key == "agent.provider" || key == "agent.effort" || key == "agent.quick_model" || key == "checks.shell" }
 
 /// `settings` with `key` set to `value`, parsed as the type the key holds now: `true`/`false`
 /// (or on/off, yes/no), a whole number, a comma-separated list or text. The server validates
@@ -64,6 +64,8 @@ test "values take the type of what they replace" {
     assert set(base, "schedule.checks", "on")?.schedule.checks && set(base, "sources.app_dirs", "/A, ~/B,")?.sources.app_dirs == ["/A", "~/B"]
     let high = set(base, "agent.effort", "high")?
     assert high.agent.effort == .Some("high") && set(high, "agent.effort", "")? == base && set(base, "checks.shell", "/bin/zsh")?.checks.shell == .Some("/bin/zsh")
+    let quick = set(base, "agent.quick_model", "haiku")?
+    assert quick.agent.quick_model == .Some("haiku") && set(quick, "agent.quick_model", "")? == base && !set(base, "agent.quick_recheck", "off")?.agent.quick_recheck
     for bad in [("agent", "x"), ("agent.colour", "x"), ("agent.language.code", "x"), ("agent.max_per_run", "many"), ("schedule.checks", "maybe"), ("agent.provider", "nobody")] {
         assert (try set(base, bad.0, bad.1)).is_err()
     }

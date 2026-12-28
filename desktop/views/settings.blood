@@ -250,7 +250,7 @@ fn picker(s: State, mut v: ui.View<Msg>, menu: Menu, label: str) {
 }
 
 fn State.menu_name(s: State, menu: Menu) -> str {
-    match menu { .Interface => "interface", .Scheme => "scheme", .Provider => "provider", .Model => "model", .Effort => "effort", .Language => "language" }
+    match menu { .Interface => "interface", .Scheme => "scheme", .Provider => "provider", .Model => "model", .Effort => "effort", .QuickModel => "quick-model", .Language => "language" }
 }
 
 /// Whether the provider can analyze, under what it is.
@@ -377,6 +377,13 @@ priv fn State.analysis_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
         } else {
             all.push(Setting { key: "effort-setting", title: s.t("Effort"), about, words: s.t("thinking reasoning cost"), control: .Menu(.Effort) })
         }
+    }
+    all.push(Setting {
+        key: "quick-recheck", title: s.t("Quick recheck"), about: s.t("When a verdict expires and nothing else changed, it asks first whether there is news, and only repeats the whole analysis if there may be.")
+        words: s.t("tokens expired cost [search]"), control: .Switch { on: d.agent.quick_recheck, does: .Edit(.QuickRecheck) }
+    })
+    if d.agent.quick_recheck {
+        all.push(Setting { key: "quick-model-setting", title: s.t("Model for the quick recheck"), about: s.t("It uses the lowest effort the model has."), control: .Menu(.QuickModel) })
     }
     all.push(move language)
     all

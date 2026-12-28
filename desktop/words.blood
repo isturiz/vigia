@@ -61,13 +61,17 @@ fn State.effort_words(s: State, level: str) -> str {
 }
 
 /// What made an analysis: the model, its effort and who ran it.
-fn State.made_with(s: State, a: vigia.Assessment) -> str {
-    let provider: Option<str> = if a.provider is .Some(p) { .Some(p.name()) } else { .None }
-    match (a.effort, provider) {
-        (.Some(e), .Some(p)) => s.f("{model} ({effort} effort) via {provider}", [("model", a.model.clone()), ("effort", s.effort_words(e)), ("provider", p)])
-        (.Some(e), .None) => s.f("{model} ({effort} effort)", [("model", a.model.clone()), ("effort", s.effort_words(e))])
-        (.None, .Some(p)) => s.f("{model} via {provider}", [("model", a.model.clone()), ("provider", p)])
-        (.None, .None) => a.model.clone()
+fn State.made_with(s: State, a: vigia.Assessment) -> str { s.author(a.model, a.effort, a.provider) }
+/// What confirmed one.
+fn State.confirmed_with(s: State, r: vigia.Recheck) -> str { s.author(r.model, r.effort, r.provider) }
+
+priv fn State.author(s: State, model: str, effort: Option<str>, provider: Option<vigia.Provider>) -> str {
+    let provider: Option<str> = if provider is .Some(p) { .Some(p.name()) } else { .None }
+    match (effort.clone(), provider) {
+        (.Some(e), .Some(p)) => s.f("{model} ({effort} effort) via {provider}", [("model", model.clone()), ("effort", s.effort_words(e)), ("provider", p)])
+        (.Some(e), .None) => s.f("{model} ({effort} effort)", [("model", model.clone()), ("effort", s.effort_words(e))])
+        (.None, .Some(p)) => s.f("{model} via {provider}", [("model", model.clone()), ("provider", p)])
+        (.None, .None) => model.clone()
     }
 }
 

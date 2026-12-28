@@ -31,7 +31,7 @@ fn menu_layer(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
     let .Some(menu) = s.menu else { return }
     let t = s.theme
     let options = s.options()
-    let searches = menu is .Model
+    let searches = menu.lists_models()
     let wide: f32 = if searches { 320.0 } else { std.num.max<f32>(s.menu_at.w, 160.0) }
     let listed = std.num.min<f32>(options.len().to_f32() * MENU_ROW, 320.0)
     let tall = listed + 10.0 + (if searches { 38.0 } else { 0.0 })

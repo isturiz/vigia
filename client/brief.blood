@@ -52,7 +52,7 @@ pub fn brief_component(f: Finding) -> str {
     for v in f.vulnerabilities { if triage_of(f, v).is_none() { b.vulnerability("###", f, .None, .Some(v.clone())) } }
     b.upgrade(f)
     b.before_upgrade(f)
-    if f.assessment is .Some(a) { b.sources("\n## Sources the AI gives\n\n", a.sources) }
+    if f.assessment is .Some(a) { b.sources("\n## Sources the AI gives\n\n", a.all_sources()) }
     b.text.clone()
 }
 
@@ -113,7 +113,8 @@ priv fn Brief.identity(mut b: Brief, f: Finding) {
 priv fn day(at: str) -> str { if at.len() >= 10 { "${at[..10]}" } else { at.clone() } }
 
 priv fn analysis_title(f: Finding, a: Assessment) -> str {
-    if f.superseded() { "Analysis of ${a.version}, which is no longer installed (${day(a.assessed_at)})" } else { "Analysis (${day(a.assessed_at)})" }
+    let when = "${day(a.analyzed_at())}${if a.recheck.is_some() { ", confirmed unchanged ${day(a.assessed_at)}" } else { "" }}"
+    if f.superseded() { "Analysis of ${a.version}, which is no longer installed ($when)" } else { "Analysis ($when)" }
 }
 
 priv fn names(v: Vulnerability, id: str) -> bool { v.id == id || v.aliases.contains(id) }

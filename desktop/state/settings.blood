@@ -14,6 +14,7 @@ fn provider_place(p: vigia.Provider) -> u64 {
 @derive(Copy, Eq, Show)
 enum Edit {
     AgentEnabled
+    QuickRecheck
     /// What the daily run does.
     Daily(vigia.RunTask)
     /// Up or down.
@@ -96,7 +97,7 @@ fn State.section_edited(s: State, section: Section) -> bool {
     let a = old.agent.clone()
     let b = new.agent.clone()
     match section {
-        .Analysis => a.enabled != b.enabled || a.provider != b.provider || a.model != b.model || a.effort != b.effort || a.language != b.language
+        .Analysis => a.enabled != b.enabled || a.provider != b.provider || a.model != b.model || a.effort != b.effort || a.quick_recheck != b.quick_recheck || a.quick_model != b.quick_model || a.language != b.language
         .Runs => a.max_per_run != b.max_per_run || a.concurrency != b.concurrency || a.timeout_minutes != b.timeout_minutes
         .Automatic => old.schedule != new.schedule
         .Sources => old.sources != new.sources || old.checks != new.checks
@@ -152,6 +153,7 @@ fn State.edit(mut s: State, edit: Edit) {
     let .Some(d) = s.draft.clone() else { return }
     match edit {
         .AgentEnabled => d.agent.enabled = !d.agent.enabled
+        .QuickRecheck => d.agent.quick_recheck = !d.agent.quick_recheck
         .Daily(task) => d.schedule.turn(task, !d.schedule.has(task))
         .MaxPerRun(up) => d.agent.max_per_run = stepped(d.agent.max_per_run, up, 1, 0, 200)
         .Concurrency(up) => d.agent.concurrency = stepped(d.agent.concurrency, up, 1, 1, 8)
@@ -215,10 +217,13 @@ fn State.efforts(s: State) -> Vec<str> {
 fn State.choose_provider(mut s: State, provider: vigia.Provider) {
     let .Some(d) = s.draft.clone() else { return }
     if d.agent.provider == .Some(provider) { return }
-    if d.agent.provider is .Some(p) { s.left[provider_place(p)] = .Some(Left { model: d.agent.model.clone(), effort: d.agent.effort.clone() }) }
+    if d.agent.provider is .Some(p) { s.left[provider_place(p)] = .Some(Left { model: d.agent.model.clone(), effort: d.agent.effort.clone(), quick_model: d.agent.quick_model.clone() }) }
     let before = s.left[provider_place(provider)].clone()
     d.agent.use_provider(provider, if before is .Some(l) { .Some(l.model.clone()) } else { .None })
-    d.agent.effort = if before is .Some(l) { l.effort.clone() } else { .None }
+    if before is .Some(l) {
+        d.agent.effort = l.effort.clone()
+        d.agent.quick_model = l.quick_model.clone()
+    }
     s.draft = .Some(move d)
     s.custom_model = false
     s.close_menus()
@@ -240,6 +245,14 @@ fn State.choose_model(mut s: State, id: Option<str>) {
     let info = s.model_info(model)
     d.agent.model = model.clone()
     if info is .Some(m) { if d.agent.effort is .Some(e) { if !m.efforts.contains(e) { d.agent.effort = .None } } }
+    s.draft = .Some(move d)
+}
+
+/// Picks the model of the rechecks; `None` is the one that analyzes.
+fn State.choose_quick_model(mut s: State, id: Option<str>) {
+    s.close_menus()
+    let .Some(d) = s.draft.clone() else { return }
+    d.agent.quick_model = id.clone()
     s.draft = .Some(move d)
 }
 

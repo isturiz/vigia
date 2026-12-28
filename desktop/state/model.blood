@@ -173,15 +173,18 @@ fn Section.about(s: Section) -> str {
 
 /// A setting whose options can be shown.
 @derive(Copy, Eq, Show)
-enum Menu { Interface, Scheme, Provider, Model, Effort, Language }
+enum Menu { Interface, Scheme, Provider, Model, Effort, QuickModel, Language }
+
+/// Whether it offers the models of the provider, which can be many.
+fn Menu.lists_models(m: Menu) -> bool { m is .Model | .QuickModel }
 
 /// The models of one provider.
 @derive(Eq, Show)
 enum Models { Unasked, Loading, Ready(Vec<vigia.ModelInfo>), Failed(str) }
 
-/// The model and effort a provider had when the draft switched to another.
+/// The models and effort a provider had when the draft switched to another.
 @derive(Eq, Show)
-struct Left { model: str, effort: Option<str> }
+struct Left { model: str, effort: Option<str>, quick_model: Option<str> }
 
 /// Text the user types.
 @derive(Copy, Eq, Show)

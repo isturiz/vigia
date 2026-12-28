@@ -285,6 +285,34 @@ test "a model is picked from the list or typed" {
     assert (x.s.edited_settings() ?? vigia.Settings {}).agent.model == "ollama/lfm3:latest-q8"
 }
 
+test "a verdict that was confirmed says so, with its model and its tokens" {
+    let texts = stage("rechecked").texts()
+    let all = std.text.join(texts, " ")
+    // The analysis is the one of then: what happened today is something else.
+    assert all.contains("3d ago with claude-opus-5-5 (high effort) via Claude Code") && all.contains("Unchanged Confirmed 2h ago with claude-opus-5-5 (low effort)") && all.contains("ffmpeg.org")
+    let at = texts.find_index({ t => t == "9.1 · Confirmed unchanged" }) ?? 0
+    assert at > 0 && texts[at + 1].starts_with("31k tokens · ≈ $$0.06 · claude-opus-5-5 (low")
+}
+
+test "the recheck has its switch and its model" {
+    let x = stage("settings-quick-model")
+    // The first one is no other.
+    assert x.s.options()[0].label == "The one that analyzes" && x.s.options()[0].chosen && !(x.s.options()[x.s.options().len() - 1].label.contains("Another"))
+    x.s.model_search = "haiku"
+    x.draw()
+    x.key(.Enter, PLAIN)
+    let chosen = x.s.edited_settings() ?? vigia.Settings {}
+    assert chosen.agent.quick_model == .Some("haiku") && chosen.agent.model == "opus" && x.s.section_edited(.Analysis)
+    // Each provider has its own names.
+    x.s.choose_provider(.Opencode)
+    assert (x.s.edited_settings() ?? vigia.Settings {}).agent.quick_model == .None
+    x.s.choose_provider(.Claude)
+    assert (x.s.edited_settings() ?? vigia.Settings {}).agent.quick_model == .Some("haiku")
+    x.s.edit(.QuickRecheck)
+    x.draw()
+    assert !(x.s.edited_settings() ?? vigia.Settings {}).agent.quick_recheck && !x.has("quick-model-setting")
+}
+
 /// Whether the option the keyboard is on is where it can be seen.
 fn Stage.option_in_sight(x: Stage) -> bool {
     let options = ui.key("window").child("menu").child("place").child("panel").child("options")
