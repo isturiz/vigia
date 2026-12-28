@@ -1,0 +1,33 @@
+/// Who may have the socket.
+namespace vigia
+
+fn refusal(path: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    if (try claim_socket(path)) is .Err(ServeError { message }) { message.clone() } else { "" }
+}
+
+test "a socket is taken over only when nobody listens on it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Unix.Live, std.sys.Net.Live } {
+        // The usual folder is too long for the path of a socket.
+        let dir = std.test.TempDir.new_in("/tmp", "s")?
+        defer dir.close()?
+        set_mode(dir.path(), 0o700)?
+        let path = "${dir.path()}/v.sock"
+        assert refusal(path) == ""
+        let live = std.sys.Unix.listen(path, 1)?
+        // Somebody listens: it is theirs, and it stays where it is.
+        let (said, stays) = (refusal(path), std.sys.Fs.exists(path) ?? false)
+        std.sys.Net.close_quiet(move live)
+        assert said == "another vigia server is already listening on $path" && stays
+        // A crash left it behind.
+        assert std.sys.Fs.exists(path)? && refusal(path) == "" && !std.sys.Fs.exists(path)?
+        std.sys.Fs.write(path, std.bytes.of_str("mine"))?
+        assert refusal(path) == "$path exists and is not a socket; refusing to replace it" && std.sys.Fs.read_text(path)? == "mine"
+        std.sys.Fs.remove(path)?
+        let bound = bind_socket(path)?
+        let stat = (try std.sys.Fs.stat(path))
+        std.sys.Net.close_quiet(move bound)
+        assert stat?.mode & 0o777 == 0o600
+        set_mode(dir.path(), 0o755)?
+        assert refusal(path).contains("must be private to you")
+    }
+}

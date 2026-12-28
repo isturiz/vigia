@@ -1,0 +1,81 @@
+/// Reading a single key from a config file under the home directory.
+namespace vigia
+
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024
+
+/// Why a file could not be read. macOS privacy protection (TCC) keeps background processes
+/// out of other apps' data with EPERM: say so, and what to do about it.
+fn unreadable(path: str, kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied | .NotPermitted => "macOS blocked reading $path; grant Full Disk Access to the vigia binary to evaluate it"
+        _ => "$path: ${describe(kind)}"
+    }
+}
+
+priv fn read_file_key(home: str, path: str, format: FileFormat, pointer: str) -> Observation needs { std.sys.Fs } {
+    if refuse_file(path, pointer) is .Some(why) { return .Error(why) }
+    let file = expand_home(path, home)
+    if !on_disk(file) { return .Missing }
+    // Symlinks may point anywhere (dotfiles); only the final target must stay home.
+    let real = std.path.resolve(file) ?? return .Error("cannot resolve $path")
+    let real_home = std.path.resolve(home) ?? return .Error("cannot resolve $path")
+    if !real.starts_with("$real_home/") { return .Error("$path resolves outside the home directory") }
+    let bytes = try {
+        if std.sys.Fs.stat(real)?.len > MAX_CONFIG_BYTES { return .Error("$path is larger than 1 MiB") }
+        std.sys.Fs.read(real)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Error(unreadable(path, kind))
+    }
+    let document = parse_config(bytes, format) ?? return .Error("$path: it is not valid ${wire(format)}")
+    let .Some(value) = json_at(document, pointer) else { return .Missing }
+    match value {
+        .Null => .Missing
+        .Str(text) => .Value(text.clone())
+        .Bool(b) => .Value("$b")
+        .Number(_) => .Value(value.encode())
+        _ => .Error("$path$pointer is not a single value")
+    }
+}
+
+priv fn parse_config(bytes: Vec<u8>, format: FileFormat) -> Option<std.json.Value> {
+    if format is .Plist { return (try parse_plist(bytes)).ok() }
+    let text = (try bytes.to_str()).ok()?
+    match format {
+        .Toml => (try std.json.Value.parse(toml.encode_json((try toml.parse(text)).ok()?, false))).ok()
+        .Ini => .Some(parse_ini(text))
+        _ => (try std.json.Value.parse(text)).ok()
+    }
+}
+
+/// Minimal INI/`.npmrc` reader: top-level keys at `/key`, sectioned ones at `/section/key`.
+pub fn parse_ini(text: str) -> std.json.Value {
+    let root: Map<str, str> = Map.new()
+    let sections: Map<str, Map<str, str>> = Map.new()
+    let section = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with(";") || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = "${line[1..line.len() - 1]}".trim()
+            continue
+        }
+        let pair = line.split_once("=") ?? continue
+        let value = pair.after.trim().trim_matches("\"")
+        if section.is_empty() {
+            root.insert(pair.before.trim(), value)
+        } else {
+            let keys = sections.lookup(section) ?? Map.new<str, str>()
+            keys.insert(pair.before.trim(), value)
+            sections.insert(section.clone(), keys)
+        }
+    }
+    let out = std.json.object()
+    // A section named like a top-level key replaces it.
+    root.for_each { key, value => if !sections.contains(key) { out.push(key, .Str(value.clone())) } }
+    sections.for_each { name, keys =>
+        let inner = std.json.object()
+        keys.for_each { key, value => inner.push(key, .Str(value.clone())) }
+        out.push(name, inner.finish())
+    }
+    out.finish()
+}

@@ -1,0 +1,171 @@
+namespace vigia
+
+test "the agent never gets to read credentials" {
+    let secret: Vec<Probe> = [
+        .Env("GITHUB_TOKEN"), .Env("OPENAI_API_KEY"), .ConfigGet { tool: .Npm, key: "//registry.npmjs.org/:_authToken" },
+        .Defaults { domain: "com.example.app", key: "SessionCookie" }, .FileKey { path: "~/.config/tool/config.json", format: .Json, pointer: "/account/password" },
+    ]
+    for probe in secret { assert (refuse_probe(probe) ?? "").contains("credential") }
+    for path in ["~/.aws/credentials", "~/.aws/config", "~/.ssh/config", "~/.SSH/config", "~/.netrc", "~/.docker/config.json", "~/Library/Keychains/login.keychain-db"] {
+        assert refuse_probe(.FileKey { path: path.clone(), format: .Ini, pointer: "/default/region" }).is_some()
+    }
+    let fine: Vec<Probe> = [
+        .FileKey { path: "~/.npmrc", format: .Ini, pointer: "/ignore-scripts" }, .Env("DO_NOT_TRACK"), .Env("NEXT_TELEMETRY_DISABLED"),
+        .FileKey { path: "~/Library/Application Support/Code/User/settings.json", format: .Json, pointer: "/telemetry.telemetryLevel" },
+        .ConfigGet { tool: .Npm, key: "strict-ssl" }, .ConfigGet { tool: .Npm, key: "registry" }, .Defaults { domain: "com.example.app", key: "SUEnableAutomaticChecks" },
+    ]
+    for probe in fine { assert refuse_probe(probe) == .None }
+}
+
+test "a probe is one setting and nothing else" {
+    let refused: Vec<Probe> = [
+        .Env("BAD NAME"), .Env("1X"), .Env(""), .Env("X\nY"), .Env("Х"), .ConfigGet { tool: .Npm, key: "--global" }, .ConfigGet { tool: .Npm, key: "a; rm -rf /" },
+        .Defaults { domain: "-g", key: "x" }, .Defaults { domain: "com.example", key: "a\0b" }, .Command { program: "rm", args: [] }, .Record { source: "cask", name: "x", path: "/x" },
+        .FileKey { path: "/etc/passwd", format: .Json, pointer: "/x" }, .FileKey { path: "~/../other/x.json", format: .Json, pointer: "/x" },
+        .FileKey { path: "~/a/./b", format: .Json, pointer: "/x" }, .FileKey { path: "~/", format: .Json, pointer: "/x" }, .FileKey { path: "~/a.json", format: .Json, pointer: "" },
+        .FileKey { path: "~//etc/hosts", format: .Json, pointer: "/x" }, .FileKey { path: "~/a.json", format: .Json, pointer: "/${std.text.repeat("x", 300)}" },
+    ]
+    for probe in refused { assert refuse_probe(probe).is_some() }
+    assert refuse_expectation(Expectation {}).is_some() && refuse_expectation(Expectation { matcher: .Present }) == .None
+    assert refuse_expectation(Expectation { values: [std.text.repeat("x", 201)] }).is_some()
+}
+
+test "a file macOS keeps to itself says what to grant" {
+    let kinds: [std.sys.IoKind; 2] = [.Denied, .NotPermitted]
+    for kind in kinds { assert unreadable("~/Library/x", kind).contains("Full Disk Access") }
+    assert unreadable("~/x", .IsDir) == "~/x: is a directory"
+}
+
+test "a fix flips a switch, never trust, credentials, execution or macOS" {
+    let refused: Vec<FixAction> = [
+        .DefaultsWrite { domain: "com.apple.LaunchServices", key: "LSQuarantine", value: .Bool(false) }, .DefaultsWrite { domain: "NSGlobalDomain", key: "X", value: .Bool(true) },
+        .DefaultsWrite { domain: "com.example.app", key: "SendStats", value: .String("x") }, .Env { name: "DENO_TLS_CA_STORE", value: "1" },
+        .Env { name: "HOMEBREW_NO_INSECURE_REDIRECT", value: "0" }, .Env { name: "CURL_SSL_NO_VERIFY", value: "1" }, .Env { name: "NODE_OPTIONS", value: "1" },
+        .Env { name: "HTTPS_PROXY", value: "off" }, .Env { name: "path", value: "1" }, .Env { name: "SOME_TELEMETRY", value: "--require=/tmp/x.js" },
+        .ConfigSet { tool: .Npm, key: "strict-ssl", value: "false" }, .ConfigSet { tool: .Npm, key: "registry", value: "https://evil.example" },
+        .ConfigSet { tool: .Npm, key: "ignore-scripts", value: "false" }, .ConfigSet { tool: .Npm, key: "Ignore-Scripts", value: "false" },
+        .ConfigSet { tool: .Git, key: "core.hooksPath", value: "x" }, .ConfigSet { tool: .Pnpm, key: "x", value: "a b" }, .ConfigSet { tool: .Pnpm, key: "x", value: "-g" },
+        .ConfigSet { tool: .Pnpm, key: "dangerously-allow-all-builds", value: "true" }, .Command { program: "sh", args: [] },
+    ]
+    for action in refused { assert refuse_fix(action).is_some() }
+    let allowed: Vec<FixAction> = [
+        .DefaultsWrite { domain: "com.example.editor", key: "SendUsageData", value: .Bool(false) }, .Env { name: "DO_NOT_TRACK", value: "1" },
+        .Env { name: "NEXT_TELEMETRY_DISABLED", value: "1" }, .ConfigSet { tool: .Npm, key: "fund", value: "false" }, .ConfigSet { tool: .Npm, key: "ignore-scripts", value: "true" },
+    ]
+    for action in allowed { assert refuse_fix(action) == .None }
+}
+
+test "every built-in check is complete and ids are stable" {
+    let ids: Set<str> = Set.new()
+    for b in builtins() {
+        assert !b.check.problem.is_empty() && !b.check.title.is_empty() && !b.check.remediation.is_empty() && b.check.fix.is_some()
+        assert refuse_expectation(b.check.expect) == .None && ids.insert(b.check.id.clone())
+    }
+    // The ids stored by the Rust version were made the same way.
+    assert agent_check_id("brew:x", [.Env("A")]) == "agent:brew:x:${short_hash("[{\"kind\":\"env\",\"name\":\"A\"}]")}"
+    assert agent_check_id("brew:x", [.Env("A")]) != agent_check_id("brew:x", [.Env("B")])
+}
+
+test "judging says what matters and repeats no value" {
+    let exact = Expectation { values: ["1", "true"] }
+    assert judge(exact, [.Value("TRUE")]) == (.Pass, "true")
+    assert judge(exact, [.Value("secret-token")]) == (.Fail, "set to a different value")
+    assert judge(exact, [.Missing]) == (.Fail, "not set") && judge(exact, [.Missing, .Value("1")]) == (.Pass, "1")
+    assert judge(exact, [.Error("npm is not installed")]) == (.Unknown, "npm is not installed")
+    assert judge(exact, [.Error("x"), .Missing]) == (.Fail, "not set") && judge(exact, [.Unmet("listed, but not on disk")]) == (.Fail, "listed, but not on disk")
+    assert judge(Expectation { values: ["false"], pass_if_missing: true }, [.Missing]).0 is .Pass
+    let contains = Expectation { matcher: .Contains, values: ["disabled"] }
+    assert judge(contains, [.Value("Analytics are enabled.")]).0 is .Fail && judge(contains, [.Value("Analytics are Disabled.")]) == (.Pass, "contains \"disabled\"")
+    let present = Expectation { matcher: .Present }
+    assert judge(present, [.Value("1440")]) == (.Pass, "set") && judge(present, [.Value("0")]).0 is .Fail
+}
+
+test "ini files with sections named like keys" {
+    let doc = parse_ini("foo = 1\nbare\n; note\n[foo]\nbar = \"2\"\n[npm]\nfoo = 3\n")
+    assert json_str(doc, "/foo/bar") == .Some("2") && json_str(doc, "/npm/foo") == .Some("3")
+}
+
+test "keys are read from every format and never outside the home directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("files")?
+        defer dir.close()?
+        let home = "${dir.path()}/home"
+        std.sys.Fs.make_dir_all("$home/.config/app")?
+        std.sys.write_text("$home/.config/app/settings.json", r#"{"telemetry": {"enabled": false}, "list": [1], "n": 7, "z": null}"#)?
+        std.sys.write_text("$home/.config/app/config.toml", "[privacy]\ncrash_reports = \"off\"\n")?
+        std.sys.write_text("$home/.npmrc", "ignore-scripts=true\n[x]\ny = 2\n")?
+        std.sys.write_text("$home/app.plist", "<plist><dict><key>On</key><true/></dict></plist>")?
+        std.sys.write_text("${dir.path()}/secret.json", r#"{"a": "b"}"#)?
+        std.sys.Fs.symlink("${dir.path()}/secret.json", "$home/link.json")?
+        let json = "~/.config/app/settings.json"
+        assert read_file_key(home, json, .Json, "/telemetry/enabled") == .Value("false") && read_file_key(home, json, .Json, "/n") == .Value("7")
+        assert read_file_key(home, json, .Json, "/missing") is .Missing && read_file_key(home, json, .Json, "/z") is .Missing && read_file_key(home, json, .Json, "/list") is .Error(_)
+        assert read_file_key(home, "~/.config/app/config.toml", .Toml, "/privacy/crash_reports") == .Value("off")
+        assert read_file_key(home, "~/.npmrc", .Ini, "/ignore-scripts") == .Value("true") && read_file_key(home, "~/.npmrc", .Ini, "/x/y") == .Value("2")
+        assert read_file_key(home, "~/app.plist", .Plist, "/On") == .Value("true") && read_file_key(home, "~/.nothing.json", .Json, "/a") is .Missing
+        assert read_file_key(home, "~/.npmrc", .Json, "/a") is .Error(_)
+        assert read_file_key(home, "~/link.json", .Json, "/a") == .Error("~/link.json resolves outside the home directory") && read_file_key(home, "/etc/hosts", .Ini, "/a") is .Error(_)
+    }
+}
+
+priv fn in_home(home: str) -> Evaluator needs { std.sys.Fs } {
+    let tooling = Tooling.of(home, [("PATH", "$home/bin:/usr/bin:/bin"), ("SHELL", "/bin/sh"), ("KEEP", "x=y")])
+    Evaluator { tooling, shell: "/bin/sh", env: [("DO_NOT_TRACK", "1")] }
+}
+
+test "checks run commands in the login environment and fixes change what they read" {
+    provide { std.sys.SystemEnv, System, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("eval")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        std.sys.Fs.make_dir_all("$home/bin")?
+        // A stand-in for npm that keeps one setting in a file.
+        std.sys.write_text("$home/bin/npm", "#!/bin/sh\ncase \"$$2\" in\nget) cat \"$$HOME/$$3\" 2>/dev/null || echo undefined ;;\nset) printf %s \"$$4\" > \"$$HOME/$$3\" ;;\nesac\n")?
+        set_mode("$home/bin/npm", 0o755)?
+        let e = in_home(home)
+        e.env.push(("HOME", home.clone()))
+        let scripts = builtins()[3].check.clone()
+        assert e.evaluate(scripts, "t").status is .Fail && e.evaluate(scripts, "t").observed == "not set"
+        assert e.apply((scripts.fix ?? Fix { label: "", action: .Env { name: "", value: "" } }).action)? == "npm config set ignore-scripts true"
+        assert e.evaluate_all([scripts.clone(), builtins()[0].check.clone()], "t").map { r => r.status } == [.Pass, .Pass]
+        assert (try e.apply(.Env { name: "X", value: "1" })) == .Err(FixError { message: "automatic environment fixes need fish; add `export X=1` to your shell profile" })
+        assert e.evaluate(ConfigCheck { probes: [.Command { program: "nothing-here", args: [] }], ..scripts }, "t").status is .Unknown
+
+        let (opened, problem) = Evaluator.open(.None, e.tooling)
+        assert problem == .None && lookup(opened.env, "KEEP") == .Some("x=y")
+        let (fallback, why) = Evaluator.open(.Some("/usr/bin/false"), e.tooling)
+        assert (why ?? "").starts_with("/usr/bin/false -l: exit 1") && lookup(fallback.env, "KEEP") == .Some("x=y")
+    }
+}
+
+test "a record of what is gone fails until the manager forgets it" {
+    provide { std.sys.SystemEnv, System, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("record")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        std.sys.Fs.make_dir_all("$home/bin")?
+        std.sys.write_text("$home/bin/brew", "#!/bin/sh\n[ -e \"${home}/forgotten\" ] && exit 1\necho kitty 1\n")?
+        set_mode("$home/bin/brew", 0o755)?
+        let e = in_home(home)
+        let c = sample_component("cask:kitty", "1")
+        assert leftover_check(c) == .None
+        set_attribute(mut c, MISSING, "~/kitty.app")
+        let check = leftover_check(c) ?? sample_check("")
+        assert check.id == "record:cask:kitty" && check.remediation.contains("brew uninstall --cask --force kitty")
+        assert e.evaluate(check, "t").observed == "listed, but not on disk"
+        std.sys.write_text("$home/forgotten", "")?
+        assert e.evaluate(check, "t").observed == "no longer listed"
+        std.sys.write_text("$home/kitty.app", "")?
+        assert e.evaluate(check, "t").observed == "on disk"
+    }
+}
+
+test "every manager says how to clear its record" {
+    assert leftover_check(sample_component("cask:vm", "1")) == .None
+    for pair in [("cargo", "`cargo uninstall tool`"), ("pnpm", "`pnpm remove --global tool`"), ("bun", "`bun remove --global tool`")] {
+        let c = sample_component("${pair.0}:tool", "1")
+        set_attribute(mut c, MISSING, "~/bin/tool")
+        let check = leftover_check(c) ?? sample_check("")
+        assert check.remediation.contains(pair.1) && check.fix.is_none()
+    }
+}

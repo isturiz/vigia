@@ -1,0 +1,267 @@
+/// The window that is really there: it follows the service, the system and the menu bar,
+/// and carries out what the state asks for.
+namespace vigia.desktop
+
+/// Name the window's frame is remembered under.
+const FRAME: str = "vigia"
+
+/// Everything the window needs of the machine.
+bundle Desk = { std.sys.Fs, std.sys.Clock, ui.WindowHost, Bridge, ui.desktop.Host }
+
+/// Runs the window until it closes. Quitting ends the process: what the service was asked
+/// goes on there. With `picture` there is no window: it saves what one would show once
+/// the service answers, and ends.
+fn run_window(home: str, socket: str, picture: Option<str>) -> u8 needs { Desk, vigia.Wire, Bell, std.tasks.Tasks, std.os.Libc } {
+    let woken = Bridge.start()
+    if woken < 0 { return 1 }
+    let s = State.new("en", Bridge.dark() == 1)
+    s.prefs = load_prefs(prefs_path(home))
+    s.system_languages = system_languages()
+    s.speech = Speech.of(negotiate(s.prefs.language, s.system_languages))
+    s.wear()
+    s.now = std.sys.Clock.wall()
+    s.zone = local_zone(s.now)
+    s.connected = true
+
+    let client = vigia.Client { socket: socket.clone() }
+    let requests: std.sync.Channel<Request> = std.sync.Channel.unbounded<Request>()
+    defer std.sync.Channel.release<Request>(move requests)
+    let replies: std.sync.Channel<Reply> = std.sync.Channel.unbounded<Reply>()
+    defer std.sync.Channel.release<Reply>(move replies)
+    let wanted: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release<()>(move wanted)
+    let closed = std.sync.WaitFlag.new()
+    defer close_flag(move closed)
+    want_refresh(wanted)
+    let status: u8 = 0
+    scope {
+        let snapshots = fork { refresher(client, wanted, replies) }
+        let events = fork { follower(client, wanted, replies, closed) }
+        let clerks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..CLERKS {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { clerk(client, requests, wanted, replies) }
+            clerks.push_linear(move task)
+        }
+        status = turn(mut s, home, woken, requests, replies, picture)
+        // The window is gone: nobody is left to wait for the threads.
+        std.os.exit(status)
+        closed.notify_all()
+        requests.close()
+        wanted.close()
+        std.tasks.Task.join_ok<()>(move snapshots)
+        std.tasks.Task.join_ok<()>(move events)
+        for task in move clerks { std.tasks.Task.join_ok<()>(move task) }
+    }
+    status
+}
+
+priv fn close_flag(move flag: std.sync.WaitFlag) { flag.close() }
+
+priv fn State.window_spec(s: State, w: f32, h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(w, h), min: .Some(ui.app.Size.new(980.0, 600.0)), toolbar: .Unified { sidebar_w: 0.0 } }
+        theme: if s.theme.dark { .Dark } else { .Light }, capacity: 4096
+    }
+}
+
+/// The turns of the window: each one draws what changed and waits for something to happen.
+priv fn turn(mut s: State, home: str, woken: i32, requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>, picture: Option<str>) -> u8 needs { Desk } {
+    let saved = Bridge.saved_size(FRAME)
+    let (w, h) = if saved == 0 { (1180.0f32, 760.0f32) } else { ((saved >> 32).to_f32(), (saved & 0xffff_ffff).to_f32()) }
+    let r = if picture.is_some() { ui.app.Runner.open_headless<ui.app.Main, Msg>() } else { ui.app.Runner.open<ui.app.Main, Msg>() }
+    defer r.close()
+    let ready = false
+    let settled: u64 = 0
+    let changed = false
+    // The first turn only opens the window: text is measured with it.
+    r.wake_now()
+    while r.next(
+        mut s,
+        { st, mut sh =>
+            sh.window_with(ui.app.MAIN, st.title(), st.window_spec(w, h))
+            sh.on_change(|info| .Focused(info.focused))
+            sh.fd(woken, .Woken)
+            sh.every("clock", std.time.Duration { ns: 30_000_000_000 }, .Clock)
+        },
+        { _id, st, mut v => if !st.metrics.latin.is_empty() { window(st, mut v) } },
+        { mut st, move msg, mut cmds =>
+            st.now = std.sys.Clock.wall()
+            changed = true
+            if msg is .Woken {
+                look_around(mut st, replies)
+                st.hand_over(mut cmds)
+            } else { update(mut st, move msg, mut cmds) }
+        },
+    ) {
+        if !ready {
+            if r.has_open_error(ui.app.MAIN) { return 2 }
+            ready = true
+            r.with_window(ui.app.MAIN, |mut win| { s.metrics = Metrics.of(win) })
+            if picture.is_none() {
+                let _ = Bridge.remember_frame(FRAME)
+                s.name_menus()
+            }
+            r.invalidate_all()
+            r.wake_now()
+        }
+        if clicked_notification() {
+            Bridge.front()
+            s.select_tab(.Attention)
+            r.invalidate_all()
+            r.wake_now()
+        }
+        let deeds = std.mem.replace(mut s.deeds, [])
+        for deed in move deeds {
+            match move deed {
+                .Ask(request) => { let _ = requests.send(move request) }
+                .Copy(words) => { let _ = r.with_window(ui.app.MAIN, |mut win| { let _ = win.clipboard_write(words) }) }
+                .Open(url) => { let _ = try ui.desktop.Host.open_url(url) }
+                .SavePrefs => if (try save_prefs(prefs_path(home), s.prefs)) is .Err(std.sys.IoError { kind, .. }) {
+                    let said = s.f("Cannot save the preferences: {err}", [("err", vigia.describe(kind))])
+                    s.notify(said, .Error)
+                    r.invalidate_all()
+                    r.wake_now()
+                }
+                .NameMenus => s.name_menus()
+                .Notify { id, title, body } => { let _ = try ui.desktop.Host.notify(ui.desktop.Notification { title, body, identifier: .Some("notice-$id") }) }
+                .Titlebar(clicks) => Bridge.titlebar(clicks)
+                .Reveal(key) => reveal(mut r, key, s.list_name())
+                .Focus(_) | .Unfocus | .Later { .. } => {}
+            }
+        }
+        if picture is .Some(path) {
+            // What arrives with the snapshot takes a turn to be drawn.
+            if !(s.connection is .Connecting) && !s.detail_loading { settled += 1 }
+            if settled > 2 {
+                let saved = false
+                let _ = r.with_window(ui.app.MAIN, |mut win| { saved = win.screenshot(path) })
+                return if saved { 0 } else { 1 }
+            }
+            r.wake_now()
+        }
+        // What changed is drawn in the next turn, and only then its new size is known.
+        if changed || settle_window(mut r, mut s) { r.wake_now() }
+        changed = false
+        let typing = keyboard_in_field(mut r)
+        if typing != s.typing {
+            s.typing = typing
+            r.invalidate_all()
+            r.wake_now()
+        }
+    }
+    0
+}
+
+/// Everything that came from outside since the last time: what was chosen in the menu bar,
+/// what the service answered and how the system looks.
+priv fn look_around(mut s: State, replies: std.sync.Channel<Reply>) needs { Bridge } {
+    Bridge.drain()
+    loop {
+        let command = Bridge.take_command()
+        if command < 0 { break }
+        s.command(SHORTCUTS[command.to_u64()].command)
+    }
+    while replies.try_recv() is .Ok(reply) { s.apply(move reply) }
+    let dark = Bridge.dark() == 1
+    if dark != s.system_dark {
+        s.system_dark = dark
+        s.wear()
+    }
+}
+
+/// Puts the commands in the menu bar, and names what is there already in the language
+/// spoken.
+priv fn State.name_menus(s: State) needs { Bridge } {
+    Bridge.menu_clear()
+    for i in 0..SHORTCUTS.len() {
+        let c = SHORTCUTS[i]
+        Bridge.menu_add(c.menu, s.t(c.title), c.key.to_u32(), 1 | (if c.shift { 2 } else { 0 }) | (if c.option { 4 } else { 0 }), i.to_i32())
+    }
+    for title in SYSTEM_TITLES { Bridge.menu_name(title, s.t(title)) }
+    for title in ["Hide {app}", "Quit {app}"] { Bridge.menu_name(fill(title, [("app", "vigia")]), s.f(title, [("app", "vigia")])) }
+}
+
+/// Whether a notification was clicked since the last time. Only the bundle can post any.
+priv fn clicked_notification() -> bool needs { ui.desktop.Host } {
+    if (try ui.desktop.Host.poll_notification_click()) is .Ok(clicked) { clicked.is_some() } else { false }
+}
+
+/// Whether what has the keyboard is a text field.
+priv fn keyboard_in_field(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool {
+    let leased = r.take_slot(0)
+    let typing = false
+    if move leased is .Some(slot) {
+        let focused = slot.session.scene.focused()
+        if !focused.is_none() { for f in slot.session.scene.slab.v.fields { if f.id == focused { typing = true } } }
+        r.restore_slot(0, move slot)
+    }
+    typing
+}
+
+priv fn settle_window(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) -> bool {
+    let leased = r.take_slot(0)
+    let moved = false
+    if move leased is .Some(slot) {
+        moved = show_option(mut slot.session.scene, mut s)
+        r.restore_slot(0, move slot)
+    }
+    moved
+}
+
+/// Scrolls the list until the row `key` is in sight.
+priv fn reveal(mut r: ui.app.Runner<ui.app.Main, Msg>, key: str, name: str) {
+    let leased = r.take_slot(0)
+    if move leased is .Some(slot) {
+        scroll_to_row(mut slot.session.scene, key, name)
+        r.restore_slot(0, move slot)
+    }
+    r.wake_now()
+}
+
+fn list_id(name: str) -> ui.Id { ui.key("window").child("findings").child("list").child(name) }
+
+/// Room left between a row and the edge of the list; the title of its group fits in it.
+const ROW_MARGIN: f32 = 34.0
+
+/// Works with places inside the list, which are the same whatever it is scrolled: several
+/// keys may be pressed before it is drawn again.
+fn scroll_to_row(mut scene: ui.Scene<Msg>, key: str, name: str) {
+    let list = list_id(name)
+    let .Some(view) = scene.rect_of(list) else { return }
+    let .Some(all) = scene.rect_of(list.child("rows")) else { return }
+    let .Some(row) = scene.rect_of(list.child("rows").child(key)) else { return }
+    let _ = bring(mut scene, list, view.h, all.h, row.y - all.y, row.h, ROW_MARGIN)
+}
+
+/// Scrolls the options of the open menu until the one the keyboard is on is in sight. True
+/// when it had to.
+fn show_option(mut scene: ui.Scene<Msg>, mut s: State) -> bool {
+    if !s.menu_moved { return false }
+    // Until the menu is drawn there is nothing to scroll.
+    let options = ui.key("window").child("menu").child("place").child("panel").child("options")
+    let Some(view) = scene.rect_of(options) else { return false }
+    s.menu_moved = false
+    bring(mut scene, options, view.h, s.options().len().to_f32() * MENU_ROW, s.menu_row.to_f32() * MENU_ROW, MENU_ROW, MENU_ROW)
+}
+
+/// Scrolls `area`, which shows `seen` points of `whole`, the least that brings what is at
+/// `at` into sight. True when it moves.
+priv fn bring(mut scene: ui.Scene<Msg>, area: ui.Id, seen: f32, whole: f32, at: f32, len: f32, margin: f32) -> bool {
+    let to = nearest_offset(scene.scroll_of(area), seen, whole, at, len, margin)
+    let now = scene.now_ns
+    let by = to - scene.eph.scroll_at(area, now).x
+    if by == 0.0 || !scene.eph.scroll_by(area, by, ui.nonneg_f32(whole - seen), now) { return false }
+    scene.invalidate()
+    true
+}
+
+/// Where to scroll from `current` so that what is at `at` is in sight with `margin` around
+/// it. Stays when it already is. What does not fit shows its start, so asking again never
+/// moves it back and forth.
+fn nearest_offset(current: f32, seen: f32, whole: f32, at: f32, len: f32, margin: f32) -> f32 {
+    let most = ui.nonneg_f32(whole - seen)
+    let now = std.f32.clamp(current, 0.0, most)
+    let (first, last) = (at - margin, at + len + margin)
+    let to = if last - first >= seen || first < now { first } else if last > now + seen { last - seen } else { now }
+    std.f32.clamp(to, 0.0, most)
+}

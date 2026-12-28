@@ -1,0 +1,14 @@
+/// `vigia`: the command line, and `vigia serve`, the service itself.
+Package {
+    name: "vigia.cli"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    entry: "vigia.cli.main"
+    deps: [
+        Dep { name: "vigia.schema", source: .Path { path: "../schema" }, caps: [] }
+        Dep { name: "vigia.client", source: .Path { path: "../client" }, caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler] }
+        Dep { name: "vigia.core", source: .Path { path: "../core" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}

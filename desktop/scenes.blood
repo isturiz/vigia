@@ -1,0 +1,417 @@
+/// Named states of the window with made-up data, for pictures and tests
+/// (`vigia-desktop --scene overview --out overview.png`).
+namespace vigia.desktop
+
+const SCENES: [str; 44] = [
+    "overview", "overview-clear", "welcome", "attention", "watch", "components", "configuration", "watched", "accepting", "running", "resumed", "fix", "confirm-fix"
+    "not-on-disk", "leftover-record", "runs", "ignore-check", "ignore-verdict", "ai-check", "static-only", "fixed", "fixed-component", "ignored", "ignored-verdict"
+    "copied", "chat", "all-clear", "filtered", "context-menu", "shortcuts", "offline"
+    "settings", "settings-analysis", "settings-custom", "settings-anthropic", "settings-opencode", "settings-models", "settings-effort", "settings-runs", "settings-sources", "settings-shortcuts", "settings-about"
+    "settings-search", "settings-offline"
+]
+
+/// When everything in a scene happens: a Wednesday at noon.
+const SCENE_NOW: str = "2026-12-23T12:00:00Z"
+
+priv fn scene_time() -> std.time.Timestamp { (try std.time.parse_rfc3339(SCENE_NOW)).ok() ?? std.time.Timestamp { ns: 0 } }
+priv fn seconds_ago(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: scene_time().ns - seconds * 1_000_000_000 }) }
+priv fn hours_ago(hours: i64) -> str { seconds_ago(hours * 3600) }
+
+/// The window before the service answers.
+fn State.new(language: str, dark: bool) -> State {
+    State { speech: Speech.of(language), theme: Theme.of(dark), metrics: Metrics {}, now: std.time.Timestamp { ns: 0 }, system_dark: dark }
+}
+
+/// The scene called `name`, or `None`.
+fn scene(name: str, language: str, dark: bool) -> Option<State> {
+    let known = false
+    for n in SCENES { if n == name { known = true } }
+    if !known { return .None }
+    let s = State.new(language, dark)
+    s.fixture = true
+    s.now = scene_time()
+    s.prefs.language = .Some(language.clone())
+    s.tab = .Attention
+    if name.ends_with("offline") {
+        s.connection = .Offline(NOT_RUNNING)
+        if name == "settings-offline" {
+            s.page = .Settings
+            s.section = .Analysis
+            s.settings_error = .Some(NOT_RUNNING)
+        }
+        return .Some(move s)
+    }
+    s.fill()
+    if name.starts_with("settings") {
+        s.fill_settings()
+        s.page = .Settings
+        s.section = .Analysis
+    }
+    s.arrange(name)
+    s.deeds.clear()
+    .Some(move s)
+}
+
+priv fn State.look_at(mut s: State, tab: Tab, about: Selection) {
+    s.tab = tab
+    s.selected = .Some(about.clone())
+}
+
+fn State.change(mut s: State, change: |mut vigia.FindingsResponse| -> ()) {
+    let .Some(d) = s.data.clone() else { return }
+    change(mut d)
+    s.data = .Some(move d)
+}
+
+priv fn State.arrange(mut s: State, name: str) {
+    let menu_at = Anchor { x: 700.0, y: 300.0, w: CONTROL, h: 30.0 }
+    match name {
+        "overview" => s.tab = .Overview
+        "overview-clear" => {
+            s.only_fine()
+            s.tab = .Overview
+        }
+        "welcome" => {
+            s.tab = .Overview
+            s.runs = []
+            if s.health.clone() is .Some(h) { s.health = .Some(vigia.Health { last_run: .None, ..h }) }
+            s.data = .Some(vigia.FindingsResponse { findings: [], checks: [], last_run: .None })
+        }
+        "attention" => s.look_at(.Attention, .Component("cask:electron"))
+        "watch" => s.look_at(.Attention, .Component("brew:ffmpeg"))
+        "components" => s.look_at(.Components, .Component("brew:zstd"))
+        "configuration" => s.look_at(.Configuration, .Check("builtin:homebrew-analytics"))
+        "watched" => {
+            s.add_watched()
+            s.look_at(.Attention, .Component("manual:node"))
+        }
+        "accepting" => {
+            s.look_at(.Attention, .Component("brew:libyaml"))
+            s.begin_accept("brew:libyaml", "OSV-2020-1611")
+            s.reason = "Fuzzing crash in the emitter; nothing here emits YAML"
+        }
+        "running" => {
+            s.run = .Some(RunView { id: 7, planned: 12, done: 5, current: ["app:com.example.browser", "cask:orbstack"], deferred: 9 })
+            let run = vigia.RunSummary { id: 7, trigger: .Manual, status: .Running, started_at: seconds_ago(240), finished_at: .None, components: 100, planned: 12, analyzed: 0, failed: 0 }
+            let runs: Vec<vigia.RunSummary> = [run.clone()]
+            for r in s.runs { runs.push(r.clone()) }
+            s.runs = move runs
+            if s.health.clone() is .Some(h) { s.health = .Some(vigia.Health { active_run: .Some(7), last_run: .Some(run), ..h }) }
+            s.follow_run(7)
+        }
+        "resumed" => {
+            // The app opened while a run was already going.
+            if s.health.clone() is .Some(h) { s.health = .Some(vigia.Health { active_run: .Some(7), ..h }) }
+            s.run = .Some(RunView { id: 7, planned: 12, done: 3, message: "in progress" })
+        }
+        "fix" => s.look_at(.Attention, .Check("builtin:gh-telemetry"))
+        "confirm-fix" => {
+            s.look_at(.Attention, .Check("builtin:gh-telemetry"))
+            s.confirming = .Some("builtin:gh-telemetry")
+        }
+        "not-on-disk" => {
+            s.add_leftover()
+            s.look_at(.Attention, .Component("cask:vm"))
+        }
+        "leftover-record" => {
+            s.add_leftover()
+            s.look_at(.Attention, .Check("record:cask:vm"))
+        }
+        "runs" => s.look_at(.Runs, .Run(5))
+        "ignore-check" => {
+            s.look_at(.Configuration, .Check("builtin:homebrew-analytics"))
+            s.begin_ignore("builtin:homebrew-analytics")
+            s.reason = "Shared machine; the admin keeps analytics on"
+        }
+        "ignore-verdict" => {
+            s.look_at(.Attention, .Component("brew:ffmpeg"))
+            s.begin_ignore_verdict("brew:ffmpeg")
+        }
+        "ai-check" => {
+            s.add_history()
+            s.look_at(.Attention, .Check("agent:app:com.example.editor:1"))
+        }
+        "static-only" => {
+            s.add_history()
+            s.filter_origin(.Some(.Static))
+        }
+        "fixed" => {
+            s.add_history()
+            s.look_at(.Fixed, .Check("builtin:npm-ignore-scripts"))
+        }
+        "fixed-component" => {
+            s.add_history()
+            s.look_at(.Fixed, .Component("app:com.example.editor"))
+        }
+        "ignored" => {
+            s.add_history()
+            s.look_at(.Ignored, .Ignored { component: "builtin", finding: "builtin:do-not-track" })
+        }
+        "ignored-verdict" => {
+            s.add_history()
+            s.look_at(.Ignored, .Ignored { component: "brew:libyaml", finding: "verdict:watch@0.2.7" })
+        }
+        "copied" => {
+            s.look_at(.Attention, .Check("builtin:gh-telemetry"))
+            s.copied = .Some("copy-probe0")
+            s.notify("Checks evaluated again: 3 need attention.", .Info)
+        }
+        "chat" => {
+            s.look_at(.Attention, .Component("brew:ffmpeg"))
+            s.chat_about(.Component("brew:ffmpeg"))
+        }
+        "all-clear" => {
+            s.only_fine()
+            s.selected = .None
+        }
+        "filtered" => {
+            s.look_at(.Components, .Component("cask:electron"))
+            s.filter = .Outdated
+            s.search = "e"
+        }
+        "context-menu" => {
+            s.look_at(.Attention, .Component("cask:electron"))
+            s.context = .Some(.Component("cask:electron"))
+            s.context_at = Anchor { x: 380.0, y: 210.0 }
+        }
+        "shortcuts" => s.shortcuts_open = true
+        "settings" => s.section = .Preferences
+        "settings-custom" => {
+            s.choose_model(.None)
+            s.model_edit = "claude-opus-5-5"
+            s.choose_language(.None)
+            s.language_edit = "Català"
+        }
+        "settings-anthropic" => s.choose_provider(.Anthropic)
+        "settings-opencode" => {
+            s.choose_provider(.Opencode)
+            s.choose_model(.Some("openai/gpt-6.2-sol"))
+            s.choose_effort(.Some("high"))
+        }
+        "settings-models" => {
+            s.choose_provider(.Opencode)
+            s.open_menu(.Model, menu_at)
+        }
+        "settings-effort" => s.open_menu(.Effort, menu_at)
+        "settings-runs" => {
+            s.section = .Runs
+            for _ in 0..8 { s.edit(.MaxPerRun(true)) }
+        }
+        "settings-sources" => s.section = .Sources
+        "settings-shortcuts" => s.section = .Shortcuts
+        "settings-about" => s.section = .About
+        "settings-search" => s.settings_search = "run"
+        _ => {}
+    }
+}
+
+// --- What there is to see --------------------------------------------------------------------
+
+priv fn component(source: str, name: str, ecosystem: vigia.Ecosystem, version: str, latest: Option<str>, description: str) -> vigia.Component {
+    vigia.Component {
+        source: source.clone(), name: name.clone(), ecosystem, version: version.clone(), latest_version: latest.clone(), description: .Some(description.clone())
+        homepage: .Some("https://example.com/$name"), repository: .None, requested: true, location: .None, attributes: Map.new()
+    }
+}
+
+/// What one analysis uses, more or less.
+priv fn used() -> vigia.Usage { vigia.Usage { input: 18_400, cache_read: 142_000, cache_write: 14_100, output: 9_800, web_searches: 6, cost_usd: .Some(0.42) } }
+
+priv fn assessment(key: str, version: str, verdict: vigia.Verdict, risk: vigia.Risk, summary: str) -> vigia.Assessment {
+    vigia.Assessment {
+        component: key.clone(), version: version.clone(), verdict, risk, summary: summary.clone(), vulnerabilities: [], upgrade: .None, checks: [], sources: ["https://osv.dev/list?q=$key"]
+        fingerprint: "fixture", provider: .Some(.Claude), model: "claude-opus-5-5", effort: .Some("high"), usage: .Some(used()), assessed_at: hours_ago(3)
+    }
+}
+
+priv fn a_finding(move c: vigia.Component, coverage: vigia.Coverage, move vulnerabilities: Vec<vigia.Vulnerability>, move a: Option<vigia.Assessment>) -> vigia.Finding {
+    vigia.Finding { key: c.key(), component: move c, coverage, vulnerabilities: move vulnerabilities, accepted: [], assessment: move a, stale: false, ignored: .None, fixed: .None }
+}
+
+priv fn reported(id: str, severity: vigia.Severity, summary: str) -> vigia.Vulnerability { vigia.Vulnerability { id: id.clone(), severity, summary: summary.clone(), provider: "brew-vulns" } }
+
+struct CheckText { id: str, title: str, problem: str, observed: str, remediation: str }
+
+priv fn a_check(text: CheckText, category: vigia.CheckCategory, status: vigia.CheckStatus, move probe: vigia.Probe, move fix: Option<vigia.Fix>) -> vigia.CheckResult {
+    vigia.CheckResult {
+        check: vigia.ConfigCheck {
+            id: text.id.clone(), title: text.title.clone(), problem: text.problem.clone(), category, severity: if category is .InstallScripts { .Medium } else { .Low }, probes: [move probe]
+            expect: vigia.Expectation { values: ["disabled"] }, remediation: text.remediation.clone(), fix: move fix, sources: ["https://cli.github.com/manual/gh_config"], origin: .Builtin
+        }
+        status, observed: text.observed.clone(), evaluated_at: hours_ago(1), failing_since: if status is .Fail { .Some(hours_ago(40)) } else { .None }, resolved: .None
+    }
+}
+
+priv fn a_run(id: i64, trigger: vigia.RunTrigger, status: vigia.RunStatus, started: i64, took: i64, move errors: Vec<str>, planned: u64, analyzed: u64, usage: vigia.Usage) -> vigia.RunSummary {
+    vigia.RunSummary {
+        id, trigger, status, started_at: hours_ago(started), finished_at: .Some(seconds_ago(started * 3600 - took)), components: 100, planned, analyzed
+        failed: if status is .Partial { 1 } else { 0 }, errors: move errors, usage: usage.clone()
+    }
+}
+
+/// Leaves only what is fine.
+priv fn State.only_fine(mut s: State) {
+    s.change { mut d =>
+        let findings: Vec<vigia.Finding> = []
+        let checks: Vec<vigia.CheckResult> = []
+        for f in d.findings { if !f.needs_attention() { findings.push(f.clone()) } }
+        for c in d.checks { if !(c.status is .Fail) { checks.push(c.clone()) } }
+        d.findings = move findings
+        d.checks = move checks
+    }
+}
+
+priv fn State.fill(mut s: State) {
+    s.connection = .Online
+    let run = a_run(6, .Schedule, .Succeeded, 2, 900, [], 12, 12, vigia.Usage { input: 212_000, cache_read: 1_610_000, cache_write: 170_000, output: 118_000, web_searches: 64, cost_usd: .Some(5.12) })
+    s.health = .Some(vigia.Health { version: "0.1.0", pid: 4242, active_run: .None, last_run: .Some(run.clone()), next_scheduled: .Some(hours_ago(-20)), pending_notice: false })
+
+    let electron = assessment("cask:electron", "43.3.0", .UpgradeNow, .Medium, "Electron 43.3.0 is affected by four high-severity sandbox and isolation bypasses fixed in 43.4.1. The cask is disabled in Homebrew, so `brew upgrade` will not update it: install 44.x from the releases page.")
+    electron.vulnerabilities = [vigia.VulnAssessment {
+        id: "CVE-2026-102674", applies: .Yes, severity: .High, fixed_in: .Some("43.4.1"), rationale: "Renderer sandbox bypass reachable from untrusted content loaded by Electron apps."
+        sources: ["https://github.com/electron/electron/security/advisories"]
+    }]
+    electron.upgrade = .Some(vigia.UpgradeAssessment {
+        target_version: "44.1.0", security_fixes: ["Sandbox and context-isolation bypasses (4 advisories)"], regressions: [], recommendation: "Upgrade now; no blocking regressions are reported for 44.1.0."
+    })
+    let ffmpeg = assessment("brew:ffmpeg", "9.1", .Watch, .Medium, "Two of the four reported CVEs are already fixed in 9.1; the other two have no fixed release yet. Avoid running ffmpeg on untrusted media until 9.1.x ships.")
+    ffmpeg.vulnerabilities = [
+        vigia.VulnAssessment {
+            id: "CVE-2026-58049", applies: .Yes, severity: .High, fixed_in: .None, rationale: "Heap out-of-bounds write in the RASC decoder; reachable when probing crafted files.", sources: ["https://ffmpeg.org/security.html"]
+        }
+        vigia.VulnAssessment { id: "CVE-2026-144456", applies: .No, severity: .Medium, fixed_in: .Some("8.1.3"), rationale: "Fixed before 9.1 was released.", sources: [] }
+    ]
+    let python = assessment("brew:python@3.15", "3.15.2", .UpgradeNow, .Medium, "Python 3.15.3 fixes several standard-library security issues (cookie injection, STARTTLS injection).")
+    python.upgrade = .Some(vigia.UpgradeAssessment {
+        target_version: "3.15.3", security_fixes: ["http.cookies cookie injection", "imaplib STARTTLS plaintext injection"], recommendation: "Upgrade with `brew upgrade python@3.15`."
+        regressions: [vigia.Regression { description: "A venv activation script issue on fish, fixed in a follow-up", source: "https://github.com/python/cpython/issues" }]
+    })
+    let libyaml = assessment("brew:libyaml", "0.2.7", .Watch, .Low, "OSV-2020-1611 is a fuzzing over-read in the emitter with no fixed release; parsing untrusted YAML does not reach it.")
+    let disabled = component("cask", "electron", .HomebrewCask, "43.3.0", .Some("44.1.0"), "Build desktop apps with web technologies")
+    // As its analysis says.
+    disabled.attributes.insert(vigia.DISABLED.clone(), "true")
+    let findings: Vec<vigia.Finding> = [
+        a_finding(move disabled, .None, [], .Some(electron))
+        a_finding(component("brew", "python@3.15", .Homebrew, "3.15.2", .Some("3.15.3"), "Interpreted, interactive, object-oriented language"), .Scanned, [], .Some(python))
+        a_finding(component("brew", "ffmpeg", .Homebrew, "9.1", .None, "Play, record, convert, and stream audio and video"), .Scanned, [
+            reported("CVE-2026-58049", .Unknown, "Heap out-of-bounds write in the RASC decoder"), reported("CVE-2026-144456", .Unknown, "NULL pointer dereference in DASH byte ranges")
+        ], .Some(ffmpeg))
+        a_finding(component("brew", "libyaml", .Homebrew, "0.2.7", .None, "YAML Parser"), .Scanned, [reported("OSV-2020-1611", .Medium, "Heap-buffer-overflow in yaml_emitter_emit_flow_mapping_key")], .Some(libyaml))
+        a_finding(component("brew", "zstd", .Homebrew, "1.6.0", .None, "Zstandard is a real-time compression algorithm"), .Scanned, [], .Some(assessment("brew:zstd", "1.6.0", .Clean, .None, "No advisories affect zstd 1.6.0.")))
+        a_finding(component("pnpm", "typescript", .Npm, "5.9.3", .None, "TypeScript compiler"), .Scanned, [], .None)
+    ]
+    let checks: Vec<vigia.CheckResult> = [
+        a_check(CheckText { id: "builtin:gh-telemetry", title: "GitHub CLI telemetry is disabled", problem: "GitHub CLI telemetry is enabled", observed: "set to a different value", remediation: "Run `gh config set telemetry disabled`." }
+            .Telemetry, .Fail, .ConfigGet { tool: .Gh, key: "telemetry" }, .Some(vigia.Fix { label: "Turn off telemetry", action: .ConfigSet { tool: .Gh, key: "telemetry", value: "disabled" } }))
+        a_check(CheckText { id: "builtin:homebrew-analytics", title: "Homebrew analytics are disabled", problem: "Homebrew analytics are enabled", observed: "set to a different value", remediation: "Run `brew analytics off` (or export `HOMEBREW_NO_ANALYTICS=1`)." }
+            .Telemetry, .Fail, .Command { program: "brew", args: ["analytics", "state"] }, .Some(vigia.Fix { label: "Turn off analytics", action: .Command { program: "brew", args: ["analytics", "off"] } }))
+        a_check(CheckText { id: "builtin:pnpm-minimum-release-age", title: "pnpm waits before installing freshly published versions", problem: "pnpm installs versions minutes after they are published", observed: "not set", remediation: "Set `minimumReleaseAge` in pnpm's global config." }
+            .InstallScripts, .Fail, .ConfigGet { tool: .Pnpm, key: "minimum-release-age" }, .Some(vigia.Fix { label: "Wait 24 h for new versions", action: .ConfigSet { tool: .Pnpm, key: "minimum-release-age", value: "1440" } }))
+        a_check(CheckText {
+            id: "builtin:brave-telemetry", title: "Brave does not send usage pings", problem: "Brave sends usage pings"
+            observed: "macOS blocked reading ~/Library/Application Support/BraveSoftware/Brave-Browser/Local State; grant Full Disk Access to the vigia binary to evaluate it"
+            remediation: "Turn off “Automatically send daily usage ping to Brave” in Settings › Privacy."
+        }, .Telemetry, .Unknown, .FileKey { path: "~/Library/Application Support/BraveSoftware/Brave-Browser/Local State", format: .Json, pointer: "/brave/stats/reporting_enabled" }, .None)
+        a_check(CheckText { id: "builtin:npm-ignore-scripts", title: "npm does not run dependency install scripts", problem: "npm runs the install scripts of every dependency", observed: "true", remediation: "Run `npm config set ignore-scripts true`." }
+            .InstallScripts, .Pass, .ConfigGet { tool: .Npm, key: "ignore-scripts" }, .None)
+    ]
+    s.data = .Some(vigia.FindingsResponse { findings: move findings, checks: move checks, last_run: .Some(run.clone()) })
+    s.runs = [
+        run
+        a_run(5, .Manual, .Partial, 26, 431, ["manual:neovim: claude timed out after 900s", "sources: bun: No package.json was found"], 3, 2, used())
+        a_run(4, .Manual, .Cancelled, 50, 95, ["cancelled"], 12, 4, vigia.Usage {})
+    ]
+}
+
+/// Adds a Node that fnm installed, watched by hand, and what npm put inside it.
+priv fn State.add_watched(mut s: State) {
+    let node = component("manual", "node", .Other, "24.16.0", .None, "JavaScript runtime")
+    node.attributes.insert(vigia.INSTALLED_BY.clone(), "fnm")
+    node.attributes.insert(vigia.INSTALLED_AS.clone(), "node")
+    let analysis = assessment("manual:node", "24.16.0", .UpgradeNow, .High, "Node.js 24.16.0 misses five rounds of security patches, one of them for a flaw that is being exploited.")
+    analysis.upgrade = .Some(vigia.UpgradeAssessment { target_version: "24.24.0", security_fixes: ["Code execution in the Brotli decoder"], regressions: [], recommendation: "Install 24.24.0 and restart what runs on Node." })
+    let watched = a_finding(move node, .None, [], .Some(analysis))
+    let hub = a_finding(component("npm", "mcp-hub", .Npm, "5.1.0", .None, "A hub for MCP servers"), .Scanned, [], .None)
+    s.change { mut d =>
+        d.findings.push(watched.clone())
+        d.findings.push(hub.clone())
+    }
+}
+
+/// Adds a cask whose app was deleted, and the check on what is left of it.
+priv fn State.add_leftover(mut s: State) {
+    let app = "/Applications/VM.app"
+    let vm = component("cask", "vm", .HomebrewCask, "2.2.3", .Some("2.2.5"), "Run Linux machines and containers")
+    vm.attributes.insert(vigia.MISSING.clone(), app.clone())
+    let record = a_check(CheckText {
+        id: "record:cask:vm", title: "What Homebrew has on record about vm is right", problem: "Homebrew still lists vm, which is gone", observed: "listed, but not on disk"
+        remediation: "Nothing is left at `/Applications/VM.app`, so it was deleted without Homebrew, which goes on offering upgrades for it. If you do not want it back, clear the record with `brew uninstall --cask --force vm` (Homebrew refuses without `--force` because the app is missing). If you only moved it, ignore this check."
+    }, .Records, .Fail, .Record { source: "cask", name: "vm", path: app }, .Some(vigia.Fix { label: "Clear the record", action: .Command { program: "brew", args: ["uninstall", "--cask", "--force", "vm"] } }))
+    record.check.expect.values = ["on disk", "no longer listed"]
+    record.check.sources = []
+    let gone = a_finding(move vm, .None, [], .None)
+    s.change { mut d =>
+        d.findings.push(gone.clone())
+        d.checks.push(record.clone())
+    }
+}
+
+/// Adds what only some time with vigia brings: an app the AI proposed a check for and that
+/// was upgraded out of a problem, a fixed setting and ignored risks.
+priv fn State.add_history(mut s: State) {
+    let key = "app:com.example.editor"
+    let editor = a_finding(component("app", "com.example.editor", .MacosApp, "4.102.0", .None, "Example Editor"), .None, []
+        .Some(assessment(key, "4.102.0", .Clean, .None, "4.102.0 includes the fixes of 4.101.0; nothing is open against it.")))
+    editor.component.location = .Some("/Applications/Example Editor.app")
+    editor.fixed = .Some(assessment(key, "4.100.1", .UpgradeNow, .High, "Remote code execution in the extension host, fixed in 4.101.0."))
+    let telemetry = a_check(CheckText {
+        id: "agent:app:com.example.editor:1", title: "Example Editor does not send usage data", problem: "Example Editor sends usage data", observed: "not set"
+        remediation: "Set `telemetry.enabled` to `false` in the settings of Example Editor."
+    }, .Telemetry, .Fail, .FileKey { path: "~/.config/example-editor/settings.json", format: .Json, pointer: "/telemetry/enabled" }, .None)
+    telemetry.check.origin = .Agent { component: key }
+    telemetry.check.expect.values = ["false"]
+    let do_not_track = a_check(CheckText {
+        id: "builtin:do-not-track", title: "DO_NOT_TRACK is set for command-line tools", problem: "DO_NOT_TRACK is not set, so CLIs that honor it still send telemetry", observed: "not set"
+        remediation: "Export `DO_NOT_TRACK=1` from your login shell (fish: `set -Ux DO_NOT_TRACK 1`). Many CLIs honor it; tools that do not still need their own opt-out."
+    }, .Telemetry, .Fail, .Env { name: "DO_NOT_TRACK" }, .Some(vigia.Fix { label: "Set DO_NOT_TRACK=1", action: .Env { name: "DO_NOT_TRACK", value: "1" } }))
+    do_not_track.check.expect.values = ["1"]
+    let verdict = vigia.AcceptEntry { component: "brew:libyaml", finding: "verdict:watch@0.2.7", reason: "Nothing here emits YAML" }
+    let resolved = vigia.Resolution { at: hours_ago(5), by: .Some(.Vigia) }
+    s.change { mut d =>
+        d.findings.push(editor.clone())
+        d.checks.push(telemetry.clone())
+        for c in mut d.checks { if c.check.id == "builtin:npm-ignore-scripts" { c.resolved = .Some(resolved.clone()) } }
+        for f in mut d.findings { if f.key == "brew:libyaml" { f.ignored = .Some(verdict.clone()) } }
+        d.ignored = [
+            vigia.Ignored { entry: verdict.clone(), subject: .Some(.Verdict) }
+            vigia.Ignored { entry: vigia.AcceptEntry { component: "builtin", finding: "builtin:do-not-track", reason: "Each tool is configured on its own" }, subject: .Some(.Check { check: do_not_track.check.clone() }) }
+            vigia.Ignored { entry: vigia.AcceptEntry { component: "brew:gitleaks", finding: "CVE-2025-1", reason: "Waiting for 8.31" }, subject: .None }
+        ]
+    }
+}
+
+priv fn a_model(id: str, name: str, description: str, move efforts: Vec<str>) -> vigia.ModelInfo { vigia.ModelInfo { id: id.clone(), name: name.clone(), description: description.clone(), efforts: move efforts } }
+
+/// The settings as the service sends them.
+priv fn State.fill_settings(mut s: State) {
+    let all: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
+    s.models[0] = .Ready([
+        a_model("opus", "Opus", "Opus 5.5 · Best for everyday, complex tasks", all.clone())
+        a_model("sonnet", "Sonnet", "Sonnet 5.5 · Efficient for routine tasks", all.clone())
+        a_model("haiku", "Haiku", "Haiku 5.5 · Fastest for quick answers", ["low", "medium", "high"])
+    ])
+    s.models[2] = .Ready([
+        a_model("ollama/lfm3:latest", "lfm3:latest", "ollama", [])
+        a_model("openai/gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI", all.clone())
+        a_model("openai/gpt-6-luna", "GPT-6 Luna", "OpenAI", ["none", "low", "high"])
+    ])
+    s.load_settings(vigia.SettingsResponse {
+        settings: vigia.Settings {}
+        providers: [
+            vigia.ProviderStatus { version: .Some("2.1.341 (Claude Code)"), signed_in: .Some(true), ..vigia.ProviderStatus.new(.Claude) }
+            vigia.ProviderStatus { signed_in: .Some(false), ..vigia.ProviderStatus.new(.Anthropic) }
+            vigia.ProviderStatus { version: .Some("2.5.0"), ..vigia.ProviderStatus.new(.Opencode) }
+        ]
+        config_file: "~/.config/vigia/config.toml"
+    })
+}

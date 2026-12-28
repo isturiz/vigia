@@ -1,0 +1,118 @@
+/// vigia's colours: OpenCode's, with the ones of a state corrected so that what a finding
+/// says can be read in both appearances.
+namespace vigia.desktop
+
+/// The colours of a state: its text, what is behind it and its mark.
+@derive(Copy, Eq, Show)
+struct Tint { fg: u32, bg: u32, icon: u32 }
+
+/// Colours as `0xRRGGBB`; the ones with an opacity have it apart.
+@derive(Copy, Eq, Show)
+struct Theme {
+    dark: bool
+    base: u32
+    deep: u32
+    layer1: u32
+    layer2: u32
+    layer3: u32
+    text: u32
+    muted: u32
+    faint: u32
+    accent_text: u32
+    icon: u32
+    icon_faint: u32
+    /// Black or white, for lines, shades and what is pressed.
+    ink: u32
+    line: f32
+    strong_line: f32
+    hover: f32
+    pressed: f32
+    scrim: f32
+    focus: u32
+    accent: u32
+    contrast: u32
+    success: Tint
+    warning: Tint
+    danger: Tint
+    info: Tint
+    /// Neither good nor bad. Darker than a selected row, so a tag stays a tag on one.
+    neutral: Tint
+    /// The mark of what has no state: quieter than any that has one.
+    no_state: u32
+}
+
+/// Marks (icons, dots, the parts of a bar) need more colour than text does: these are told
+/// apart with any kind of colour blindness, red from amber above all.
+const DARK: Theme = Theme {
+    dark: true, base: 0x161616, deep: 0x080808, layer1: 0x242424, layer2: 0x2e2e2e, layer3: 0x3a3a3a
+    text: 0xfafafa, muted: 0xaeaeae, faint: 0x8f8f8f, accent_text: 0xa2bcff, icon: 0x8f8f8f, icon_faint: 0x5c5c5c
+    ink: 0xffffff, line: 0.08, strong_line: 0.2, hover: 0.06, pressed: 0.1, scrim: 0.6, focus: 0xa2bcff, accent: 0x3b5cf6, contrast: 0x5c5c5c
+    success: Tint { fg: 0x6bd586, bg: 0x14361d, icon: 0x3fae62 }
+    warning: Tint { fg: 0xf2cf76, bg: 0x4b4025, icon: 0xc9971f }
+    danger: Tint { fg: 0xf17471, bg: 0x461516, icon: 0xdc5553 }
+    info: Tint { fg: 0x7698fd, bg: 0x021945, icon: 0x5f84fb }
+    neutral: Tint { fg: 0xaeaeae, bg: 0x3a3a3a, icon: 0x8f8f8f }
+    no_state: 0x757575
+}
+const LIGHT: Theme = Theme {
+    dark: false, base: 0xffffff, deep: 0xfafafa, layer1: 0xfafafa, layer2: 0xf2f2f2, layer3: 0xeeeeee
+    text: 0x161616, muted: 0x5c5c5c, faint: 0x6b6b6b, accent_text: 0x3b5cf6, icon: 0x737373, icon_faint: 0xaeaeae
+    ink: 0x000000, line: 0.08, strong_line: 0.2, hover: 0.04, pressed: 0.08, scrim: 0.4, focus: 0x7698fd, accent: 0x3b5cf6, contrast: 0x242424
+    success: Tint { fg: 0x136c35, bg: 0xe0f5e6, icon: 0x23924c }
+    warning: Tint { fg: 0x7d5500, bg: 0xfcf0cc, icon: 0xbf8600 }
+    danger: Tint { fg: 0xb0252e, bg: 0xfce6e5, icon: 0xc4262f }
+    info: Tint { fg: 0x3250df, bg: 0xecf1fe, icon: 0x3b5cf6 }
+    neutral: Tint { fg: 0x5c5c5c, bg: 0xe4e4e4, icon: 0x737373 }
+    no_state: 0x8f8f8f
+}
+
+fn Theme.of(dark: bool) -> Theme { if dark { DARK } else { LIGHT } }
+
+fn rgb(color: u32) -> ui.Color { ui.Color.from_rgb(color, 1.0) }
+/// `ink` at an opacity, over whatever there is. `ui` blends in linear light and these
+/// opacities are meant for sRGB, so it takes the one that looks the same on the paper.
+fn Theme.veil(t: Theme, ink: u32, by: f32) -> ui.Color {
+    let (paper, wanted) = (rgb(if t.dark { 0x1d1d1d } else { t.base }), ui.Color.over_srgb(rgb(if t.dark { 0x1d1d1d } else { t.base }), rgb(ink), by))
+    let full = rgb(ink)
+    let way = full.r - paper.r
+    ui.Color.from_rgb(ink, if way == 0.0 { by } else { ui.clamp01((wanted.r - paper.r) / way) })
+}
+fn Theme.rule(t: Theme) -> ui.Color { t.veil(t.ink, t.line) }
+fn Theme.edge(t: Theme) -> ui.Color { t.veil(t.ink, t.strong_line) }
+/// The shade of what the pointer is over.
+fn Theme.touched(t: Theme) -> ui.Color { t.veil(t.ink, t.hover) }
+/// What a shade of the pointer over `under` looks like.
+fn Theme.shaded(t: Theme, under: u32, by: f32) -> ui.Color { ui.Color.over_srgb(rgb(under), rgb(t.ink), by) }
+
+// --- Checking that it can be read ----------------------------------------------------------
+
+priv fn luminance(color: u32) -> f64 {
+    0.2126 * linear(color >> 16) + 0.7152 * linear(color >> 8) + 0.0722 * linear(color)
+}
+
+priv fn linear(channel: u32) -> f64 {
+    let c = (channel & 255).to_f64() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn contrast(a: u32, b: u32) -> f64 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.num.max<f64>(x, y) + 0.05) / (std.num.min<f64>(x, y) + 0.05)
+}
+
+/// Text needs 4.5:1 and an icon that says something 3:1 (WCAG 2.2, 1.4.3 and 1.4.11).
+test "what is written can be read" {
+    for t in [DARK, LIGHT] {
+        for tint in [t.success, t.warning, t.danger, t.info, t.neutral] {
+            assert contrast(tint.fg, tint.bg) >= 4.5
+            assert contrast(tint.fg, t.base) >= 4.5
+            assert contrast(tint.icon, t.base) >= 3.0
+        }
+        assert contrast(t.no_state, t.layer1) >= 3.0
+        for paper in [t.base, t.deep, t.layer1, t.layer2] {
+            for ink in [t.text, t.muted, t.accent_text] { assert contrast(ink, paper) >= 4.5 }
+            assert contrast(t.icon, paper) >= 3.0
+        }
+        for paper in [t.base, t.deep, t.layer1] { assert contrast(t.faint, paper) >= 4.5 }
+    }
+}

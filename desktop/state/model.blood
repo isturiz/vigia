@@ -1,0 +1,311 @@
+/// What the window shows and what the user is doing. Everything here is plain data: what
+/// has to happen outside (asking the service, copying, opening a page) is left in `deeds`
+/// for whoever runs the window, so scenes and tests need nothing else.
+namespace vigia.desktop
+
+/// Heading of a group in a list, and its rows.
+@derive(Eq, Show)
+struct Group { title: str, rows: Vec<Row> }
+
+/// A row of the list, by its place in what the service sent.
+@derive(Copy, Eq, Show)
+enum Row {
+    Finding(u64)
+    Check(u64)
+    Ignored(u64)
+    Run(u64)
+}
+
+@derive(Copy, Eq, Show)
+enum Tab { Overview, Attention, Fixed, Ignored, Components, Configuration, Runs }
+
+/// The views in the navigation, in the order of their shortcuts.
+const TABS: [Tab; 7] = [.Overview, .Attention, .Fixed, .Ignored, .Components, .Configuration, .Runs]
+
+/// The heading a view goes under, for the first of each group.
+fn Tab.heading(t: Tab) -> Option<str> {
+    match t {
+        .Attention => .Some("Findings")
+        .Components => .Some("This Mac")
+        .Runs => .Some("Activity")
+        _ => .None
+    }
+}
+
+fn Tab.title(t: Tab) -> str {
+    match t {
+        .Overview => "Overview"
+        .Attention => "Attention"
+        .Fixed => "Fixed [view]"
+        .Ignored => "Ignored [view]"
+        .Components => "Components"
+        .Configuration => "Checks"
+        .Runs => "Runs"
+    }
+}
+
+/// Whether its rows are findings, which either a static rule or the AI made.
+fn Tab.has_origins(t: Tab) -> bool { t is .Attention | .Fixed | .Ignored | .Configuration }
+
+/// What found something: a scanner or a check built into vigia, without AI; or the
+/// analysis, whose checks vigia still evaluates locally.
+@derive(Copy, Eq, Show)
+enum Origin { Static, Ai }
+
+fn origin_of_check(o: vigia.CheckOrigin) -> Origin { if o is .Builtin { .Static } else { .Ai } }
+
+/// Scanners found it when they report vulnerabilities for it; what no scanner reports comes
+/// from the analysis.
+fn origin_of_finding(f: vigia.Finding) -> Origin { if f.vulnerabilities.is_empty() { .Ai } else { .Static } }
+
+fn origin_of_ignored(i: vigia.Ignored) -> Origin {
+    match i.subject {
+        .Some(.Check(check)) => origin_of_check(check.origin)
+        .Some(.Vulnerability(_)) => .Static
+        _ => .Ai
+    }
+}
+
+/// The choices of the origin filter.
+const ORIGINS: [(Option<Origin>, str); 3] = [(.None, "All"), (.Some(.Static), "Static"), (.Some(.Ai), "AI")]
+
+/// Which components the Components view lists.
+@derive(Copy, Eq, Show)
+enum ComponentFilter { All, Outdated, WithCves, NotAssessed }
+
+const COMPONENT_FILTERS: [(ComponentFilter, str); 4] = [(.All, "All"), (.Outdated, "Outdated"), (.WithCves, "CVEs"), (.NotAssessed, "Pending")]
+
+fn ComponentFilter.keeps(c: ComponentFilter, f: vigia.Finding) -> bool {
+    match c {
+        .All => true
+        .Outdated => f.component.is_outdated()
+        .WithCves => !f.vulnerabilities.is_empty()
+        .NotAssessed => f.awaits_analysis() || f.superseded()
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Page { Findings, Settings }
+
+@derive(Eq, Show)
+enum Selection {
+    Component(str)
+    Check(str)
+    /// An accepted risk, by what it names.
+    Ignored { component: str, finding: str }
+    Run(i64)
+}
+
+/// Key of the selection's row, unique in the window.
+fn Selection.key(s: Selection) -> str {
+    match s {
+        .Component(key) => "row:$key"
+        .Check(id) => "check:$id"
+        .Ignored { component, finding } => "ignored:$component $finding"
+        .Run(id) => "run:$id"
+    }
+}
+
+@derive(Eq, Show)
+enum Connection { Connecting, Online, Offline(str) }
+
+@derive(Copy, Eq, Show)
+enum Tone { Info, Error }
+
+@derive(Eq, Show)
+struct Banner { text: str, tone: Tone }
+
+/// A run in progress, followed through the service's events.
+@derive(Eq, Show)
+struct RunView {
+    id: i64 = 0
+    planned: u64 = 0
+    deferred: u64 = 0
+    done: u64 = 0
+    failed: u64 = 0
+    current: Vec<str> = []
+    message: str = ""
+}
+
+/// A risk being accepted (a vulnerability) or something being ignored (a check, a
+/// component's verdict), waiting for the reason.
+@derive(Eq, Show)
+struct Accepting {
+    /// Component key, or `builtin` for a built-in check.
+    component: str
+    /// Vulnerability id, check id or `CURRENT_VERDICT`.
+    finding: str
+}
+
+/// A part of the settings, with a page of its own.
+@derive(Copy, Eq, Show)
+enum Section { Preferences, Shortcuts, Analysis, Runs, Sources, About }
+
+/// As the side panel lists them: this app, the analysis, vigia itself.
+const SECTIONS: [Section; 6] = [.Preferences, .Shortcuts, .Analysis, .Runs, .Sources, .About]
+
+/// Whether it starts a group in the side panel.
+fn Section.opens_group(s: Section) -> bool { s is .Analysis | .About }
+
+fn Section.title(s: Section) -> str {
+    match s {
+        .Preferences => "Preferences"
+        .Shortcuts => "Shortcuts"
+        .Analysis => "AI analysis"
+        .Runs => "Runs"
+        .Sources => "Sources"
+        .About => "About"
+    }
+}
+
+fn Section.about(s: Section) -> str {
+    match s {
+        .Preferences => "How this app looks and behaves"
+        .Shortcuts => "Everything the keyboard can do"
+        .Analysis => "Who analyzes your software, and how"
+        .Runs => "When vigia analyzes, and how much at a time"
+        .Sources => "What vigia looks at on this Mac"
+        .About => "This version and where it keeps things"
+    }
+}
+
+/// A setting whose options can be shown.
+@derive(Copy, Eq, Show)
+enum Menu { Interface, Scheme, Provider, Model, Effort, Language }
+
+/// The models of one provider.
+@derive(Eq, Show)
+enum Models { Unasked, Loading, Ready(Vec<vigia.ModelInfo>), Failed(str) }
+
+/// The model and effort a provider had when the draft switched to another.
+@derive(Eq, Show)
+struct Left { model: str, effort: Option<str> }
+
+/// Text the user types.
+@derive(Copy, Eq, Show)
+enum Field { Search, Reason, SettingsSearch, ModelSearch, Model, Time, Language }
+
+/// Something shown over the rest at a place of the window.
+@derive(Eq, Show)
+struct Anchor { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+/// What the pointer rests on, and what that says about it.
+@derive(Eq, Show)
+struct Tip { key: str, words: str, at: Anchor, shown: bool = false }
+
+/// What has to happen outside the state.
+enum Deed {
+    Ask(Request)
+    Copy(str)
+    Open(str)
+    SavePrefs
+    /// The menus are named again, in the language spoken.
+    NameMenus
+    /// A macOS notification, while the app is in the background.
+    Notify { id: i64, title: str, body: str }
+    /// The keyboard goes to a field.
+    Focus(Field)
+    /// The keyboard leaves whatever has it.
+    Unfocus
+    /// The titlebar was pressed where there is nothing: the window follows the pointer.
+    Titlebar(u32)
+    /// The list scrolls until the selected row is in sight.
+    Reveal(str)
+    Later { ms: u64, msg: Msg }
+}
+
+/// When each change of the local time zone starts, in nanoseconds, and its offset in seconds.
+@derive(Eq, Show)
+struct Zone { changes: Vec<(i64, i64)> = [] }
+
+struct State {
+    speech: Speech
+    theme: Theme
+    metrics: Metrics
+    /// What time it is, for everything that tells how long ago something was.
+    now: std.time.Timestamp
+    zone: Zone = Zone {}
+    /// Languages of the system, best first.
+    system_languages: Vec<str> = []
+    system_dark: bool = false
+    /// What is drawn comes from a fixture, and nothing leaves the window.
+    fixture: bool = false
+    /// Whether there is somebody to ask.
+    connected: bool = false
+    /// A text field has the keyboard, so letters are not commands.
+    typing: bool = false
+    /// The window is in front.
+    focused: bool = true
+    deeds: Vec<Deed> = []
+
+    connection: Connection = .Connecting
+    health: Option<vigia.Health> = .None
+    data: Option<vigia.FindingsResponse> = .None
+    /// Recent runs, newest first.
+    runs: Vec<vigia.RunSummary> = []
+    tab: Tab = .Overview
+    filter: ComponentFilter = .All
+    /// Only findings of one origin; `None` shows them all.
+    origin: Option<Origin> = .None
+    selected: Option<Selection> = .None
+    detail: Option<vigia.ComponentDetail> = .None
+    detail_loading: bool = false
+    search: str = ""
+    run: Option<RunView> = .None
+    cancelling: bool = false
+    banner: Option<Banner> = .None
+    /// Counts what is shown for a moment, so that the end of one does not take away the next.
+    banner_turn: u64 = 0
+    /// Element whose text was just copied.
+    copied: Option<str> = .None
+    copied_turn: u64 = 0
+    accepting: Option<Accepting> = .None
+    reason: str = ""
+    page: Page = .Findings
+    section: Section = .Preferences
+    settings_search: str = ""
+    /// Setting whose options are open, where, and the option the keyboard is on.
+    menu: Option<Menu> = .None
+    menu_at: Anchor = Anchor {}
+    menu_row: u64 = 0
+    /// The option has to come into sight, once the menu is drawn.
+    menu_moved: bool = false
+    model_search: str = ""
+    /// Settings as the service last sent them.
+    settings: Option<vigia.SettingsResponse> = .None
+    /// Why the settings could not be read, until the next attempt.
+    settings_error: Option<str> = .None
+    /// Edited copy; saved on demand.
+    draft: Option<vigia.Settings> = .None
+    /// What each provider offers, in the order of `PROVIDERS`.
+    models: [Models; 3] = [.Unasked, .Unasked, .Unasked]
+    /// The model is being typed instead of chosen from the list.
+    custom_model: bool = false
+    model_edit: str = ""
+    left: [Option<Left>; 3] = [.None, .None, .None]
+    key_edit: ui.TextField = ui.TextField {}
+    /// An API key is being saved or forgotten.
+    key_busy: bool = false
+    time_edit: str = ""
+    saving: bool = false
+    /// Check whose fix is being applied.
+    fixing: Option<str> = .None
+    rechecking: bool = false
+    /// An accepted risk is being taken back.
+    restoring: bool = false
+    prefs: Prefs = Prefs {}
+    /// Check whose fix waits for confirmation.
+    confirming: Option<str> = .None
+    /// Row whose context menu is open, where, and the item the keyboard is on.
+    context: Option<Selection> = .None
+    context_at: Anchor = Anchor {}
+    context_row: Option<u64> = .None
+    shortcuts_open: bool = false
+    /// The analysis language is free text rather than one of the presets.
+    custom_language: bool = false
+    language_edit: str = ""
+    /// Text marked to be copied.
+    marked: Option<Marked> = .None
+    tip: Option<Tip> = .None
+    tip_turn: u64 = 0
+}

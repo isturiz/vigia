@@ -1,0 +1,51 @@
+/// The providers vigia can analyze with, chosen by the settings on every call.
+namespace vigia
+
+/// How long a list of models is reused: asking takes seconds, and clients ask every time the
+/// settings open.
+const LIST_FRESH: u64 = 600 * SECOND
+
+/// A list of models and when it was made.
+struct FreshList {
+    at: u64
+    models: Vec<ModelInfo>
+}
+
+/// The providers of this machine, with API keys in the keychain.
+pub layer Analyst.Live(tooling: Tooling, work_dir: str, opencode_dir: str): Analyst
+    needs { System, Halt, std.Log, Cleanup, LocalHttp, http.Client, Keychain } {
+    let lists: Shared<Mutex<Map<str, FreshList>>> = Shared.new_mutex<Map<str, FreshList>>(Map.new())
+
+    fn analyze(job: Job, config: AgentConfig) -> Analysis fails { Failure } {
+        match config.provider {
+            .Claude => claude_analyze(job, config, tooling, work_dir)?
+            .Anthropic => anthropic_analyze(job, config)?
+            .Opencode => opencode_analyze(job, config, tooling, OpencodeDirs { work: work_dir.clone(), config: opencode_dir.clone() })?
+        }
+    }
+
+    fn providers(config: AgentConfig) -> Vec<ProviderStatus> {
+        let (claude, anthropic, opencode) = all { claude_status(config, tooling), anthropic_status(), opencode_status(config, tooling) }
+        [claude, anthropic, opencode]
+    }
+
+    fn models(provider: Provider, config: AgentConfig, refresh: bool) -> Vec<ModelInfo> fails { AnalyzeError } {
+        let kept = Shared.with_mutex(lists, { mut m => m.lookup(wire(provider)) })
+        if kept is .Some(list) { if !refresh && std.sys.Clock.now() - list.at < LIST_FRESH { return list.models.clone() } }
+        let models = match provider {
+            .Claude => claude_models(config, tooling, work_dir)?
+            .Anthropic => anthropic_models()?
+            .Opencode => opencode_models(config, tooling, OpencodeDirs { work: work_dir.clone(), config: opencode_dir.clone() })?
+        }
+        let list = FreshList { at: std.sys.Clock.now(), models: models.clone() }
+        Shared.with_mutex(lists, { mut m => m.insert(wire(provider), list.clone()) })
+        models
+    }
+
+    fn set_api_key(provider: Provider, key: Option<Secret>) fails { AnalyzeError } {
+        if !(provider is .Anthropic) { fail AnalyzeError.Process("${provider.name()} takes no API key") }
+        anthropic_set_key(key)?
+        // Another key may reach other models.
+        Shared.with_mutex(lists, { mut m => { let _ = m.remove(wire(provider)) } })
+    }
+}

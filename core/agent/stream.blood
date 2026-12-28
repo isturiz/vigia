@@ -1,0 +1,215 @@
+/// Anthropic's Messages API as a stream: server-sent events that build up one message.
+/// Content blocks stay as JSON because they go back to the API exactly as they came.
+namespace vigia
+
+@derive(Eq, Show)
+pub enum StreamError {
+    /// The API gave up halfway through (`overloaded_error`, …).
+    Api { kind: str, message: str }
+    Malformed(str)
+}
+
+/// A content block that is still arriving.
+struct Block {
+    /// As it was announced.
+    start: std.json.Value
+    /// Text that came later, by field.
+    more: Vec<(str, str)> = []
+    citations: Vec<std.json.Value> = []
+    /// Tool inputs arrive as pieces of JSON text.
+    input: str = ""
+}
+
+/// The block with everything that came for it.
+priv fn Block.whole(b: Block) -> std.json.Value {
+    let .Object { keys, values } = b.start else { return b.start.clone() }
+    let members: Vec<(str, std.json.Value)> = []
+    let listed: Vec<std.json.Value> = b.citations.clone()
+    for i in 0..keys.len() {
+        if lookup(b.more, keys[i]).is_some() || (keys[i] == "input" && !b.input.is_empty()) { continue }
+        if keys[i] == "citations" && !listed.is_empty() {
+            // What was announced goes first.
+            let first: Vec<std.json.Value> = []
+            for j in 0..values[i].len() { if (try values[i].at(j)) is .Ok(c) { first.push(c.clone()) } }
+            for c in listed { first.push(c.clone()) }
+            listed = first
+            continue
+        }
+        members.push((keys[i].clone(), values[i].clone()))
+    }
+    for m in b.more { members.push((m.0.clone(), .Str("${json_str(b.start, "/${m.0}") ?? ""}${m.1}"))) }
+    if !listed.is_empty() { members.push(("citations", json_list(move listed))) }
+    // Cut short by `max_tokens`, it may not parse; the stop reason says so later.
+    if !b.input.is_empty() { members.push(("input", std.json.Value.parse(b.input) ?? .Null)) }
+    json_object(members)
+}
+
+/// Reads events out of the bytes of a response, however they are split.
+pub struct StreamReader {
+    pending: std.bytes.Bytes
+    blocks: Vec<Block>
+    /// The model that answered: the requested one, or a fallback.
+    model: str = ""
+    stop_reason: Option<str> = .None
+    refusal: Option<str> = .None
+    container: Option<str> = .None
+    /// Later counts replace earlier ones: they are running totals.
+    counts: Map<str, std.json.Value>
+    finished: bool = false
+}
+
+pub fn StreamReader.new() -> StreamReader { StreamReader { pending: std.bytes.Bytes.new(), blocks: [], counts: Map.new() } }
+
+pub fn StreamReader.feed(mut r: StreamReader, bytes: [u8]) fails { StreamError } {
+    r.pending.push_bytes(bytes)
+    // A line only counts once it is whole: a chunk may end inside a character.
+    let from: u64 = 0
+    loop {
+        let all = r.pending.view_of()
+        let end = std.bytes.find_byte(all, from, all.len(), '\n')
+        if end == all.len() { break }
+        let line = std.text.from_utf8_lossy(all[from..end])
+        from = end + 1
+        // The event's name is repeated in its data.
+        let data = line.strip_prefix("data:") ?? continue
+        let event = try { std.json.Value.parse(data.trim())? } catch { e => fail .Malformed("bad event: ${json_problem(e)}") }
+        r.apply(event)?
+    }
+    r.pending.consume(from)
+}
+
+priv fn StreamReader.count(mut r: StreamReader, usage: Option<std.json.Value>) {
+    if usage is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { if !values[i].is_null() { r.counts.insert(keys[i].clone(), values[i].clone()) } }
+    }
+}
+
+priv fn StreamReader.apply(mut r: StreamReader, event: std.json.Value) fails { StreamError } {
+    let index = json_count(event, "/index")
+    match json_str(event, "/type") ?? "" {
+        "message_start" => {
+            r.model = json_str(event, "/message/model") ?? ""
+            r.container = json_str(event, "/message/container/id")
+            r.count(json_at(event, "/message/usage"))
+        }
+        "content_block_start" => {
+            if index != r.blocks.len() { fail .Malformed("content out of order") }
+            let start = json_at(event, "/content_block") ?? .Null
+            if json_str(start, "/type") == .Some("fallback") && json_str(start, "/to/model") is .Some(model) { r.model = model.clone() }
+            r.blocks.push(Block { start })
+        }
+        "content_block_delta" => {
+            if index >= r.blocks.len() { fail .Malformed("delta without a block") }
+            let delta = json_at(event, "/delta") ?? .Null
+            let kind = json_str(delta, "/type") ?? ""
+            match kind {
+                "text_delta" | "thinking_delta" | "signature_delta" => {
+                    let field = kind.strip_suffix("_delta") ?? ""
+                    let piece = json_str(delta, "/$field") ?? ""
+                    r.blocks[index].append(field, piece)
+                }
+                "citations_delta" => if json_at(delta, "/citation") is .Some(citation) { r.blocks[index].citations.push(citation.clone()) }
+                "input_json_delta" => r.blocks[index].input.push(json_str(delta, "/partial_json") ?? "")
+                // Something new: what matters of it comes some other way.
+                _ => {}
+            }
+        }
+        "message_delta" => {
+            r.stop_reason = json_str(event, "/delta/stop_reason")
+            r.refusal = json_str(event, "/delta/stop_details/category")
+            if json_str(event, "/delta/container/id") is .Some(id) { r.container = .Some(id.clone()) }
+            r.count(json_at(event, "/usage"))
+        }
+        "message_stop" => r.finished = true
+        "error" => fail .Api { kind: json_str(event, "/error/type") ?? "", message: json_str(event, "/error/message") ?? "" }
+        // `ping`, and whatever comes later.
+        _ => {}
+    }
+}
+
+priv fn Block.append(mut b: Block, field: str, piece: str) {
+    for i in 0..b.more.len() {
+        if b.more[i].0 == field {
+            b.more[i].1.push(piece)
+            return
+        }
+    }
+    b.more.push((field.clone(), piece.clone()))
+}
+
+/// A whole response.
+@derive(Eq)
+pub struct Message {
+    /// The model that answered: the requested one, or a fallback.
+    pub model: str
+    pub content: Vec<std.json.Value>
+    pub stop_reason: Option<str>
+    /// Policy area of a refusal.
+    pub refusal: Option<str>
+    pub container: Option<str>
+    pub usage: Usage
+    /// Whether it got to its end.
+    pub finished: bool
+}
+
+/// The message so far.
+pub fn StreamReader.message(r: StreamReader) -> Message {
+    Message {
+        model: r.model.clone(), content: r.blocks.map { b => b.whole() }, stop_reason: r.stop_reason.clone(), refusal: r.refusal.clone(),
+        container: r.container.clone(), usage: r.usage(), finished: r.finished,
+    }
+}
+
+priv fn tokens(counts: std.json.Value) -> Usage {
+    Usage {
+        input: json_count(counts, "/input_tokens"), cache_read: json_count(counts, "/cache_read_input_tokens"),
+        cache_write: json_count(counts, "/cache_creation_input_tokens"), output: json_count(counts, "/output_tokens"),
+    }
+}
+
+priv fn StreamReader.usage(r: StreamReader) -> Usage {
+    let members: Vec<(str, std.json.Value)> = []
+    r.counts.for_each { key, value => members.push((key.clone(), value.clone())) }
+    let totals = json_object(members)
+    let used = Usage {}
+    // With a fallback the totals are only those of the model that answered; each attempt is
+    // billed and listed on its own.
+    let attempts = json_at(totals, "/iterations") ?? .Null
+    if attempts.is_array() && attempts.len() > 0 {
+        for i in 0..attempts.len() { used.add(tokens(attempts.at(i) ?? .Null)) }
+    } else { used = tokens(totals) }
+    used.web_searches = json_count(totals, "/server_tool_use/web_search_requests")
+    used
+}
+
+pub fn Message.text(m: Message) -> str {
+    let out = ""
+    for block in m.content { if json_str(block, "/type") == .Some("text") { out.push(json_str(block, "/text") ?? "") } }
+    out
+}
+
+/// Calls to the tools vigia defines.
+pub fn Message.tool_calls(m: Message) -> Vec<std.json.Value> { m.replay().filter { b => json_str(b, "/type") == .Some("tool_use") } }
+
+/// The content to send back to go on with the conversation: everything, unless a fallback
+/// took over halfway. Then what the first model left unfinished is dropped, as the API
+/// requires.
+pub fn Message.replay(m: Message) -> Vec<std.json.Value> {
+    let handover: u64 = 0
+    let answered: Set<str> = Set.new()
+    for i in 0..m.content.len() {
+        if json_str(m.content[i], "/type") == .Some("fallback") { handover = i }
+        if json_str(m.content[i], "/tool_use_id") is .Some(id) { let _ = answered.insert(id.clone()) }
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..m.content.len() {
+        let block = m.content[i]
+        let keep = i >= handover || match json_str(block, "/type") ?? "" {
+            "thinking" | "redacted_thinking" | "connector_text" | "tool_use" => false
+            "server_tool_use" => answered.contains(json_str(block, "/id") ?? "")
+            _ => true
+        }
+        if keep { out.push(block.clone()) }
+    }
+    out
+}

@@ -1,0 +1,238 @@
+/// `config.toml`: user settings, the watchlist and accepted risks.
+///
+/// The file is read again whenever it is needed, so edits apply without restarting the
+/// server. Changes keep the user's comments and layout.
+namespace vigia
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Config {
+    pub agent: AgentConfig = AgentConfig {}
+    pub schedule: ScheduleConfig = ScheduleConfig {}
+    pub sources: SourcesConfig = SourcesConfig {}
+    pub checks: ChecksConfig = ChecksConfig {}
+    pub watch: Vec<WatchEntry> = []
+    pub accept: Vec<AcceptEntry> = []
+}
+
+/// What is wrong with the configuration or with a change to it, ready to show.
+@derive(Eq, Show)
+pub struct ConfigError { pub message: str }
+
+priv fn invalid(message: str) -> ConfigError { ConfigError { message: message.clone() } }
+
+/// The editable sections.
+pub fn Config.settings(c: Config) -> Settings {
+    Settings { agent: c.agent.clone(), schedule: c.schedule.clone(), sources: c.sources.clone(), checks: c.checks.clone() }
+}
+
+/// Parses and validates a configuration. Unknown keys are refused, so a typo is never
+/// ignored.
+pub fn Config.parse(text: str, path: str) -> Config fails { ConfigError } {
+    let value = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail invalid("invalid $path: line $line, column $col: $msg")
+    }
+    // The JSON codec already knows defaults, renames and unknown keys.
+    let config = try { std.json.decode<Config>(toml.encode_json(value, false))? } catch {
+        std.json.Bad { field, expected, .. } => fail invalid(if field is .Some(name) {
+            "invalid $path: `$name` is unknown or not a valid value (expected $expected)"
+        } else {
+            "invalid $path: expected $expected"
+        })
+    }
+    validate_settings(config.settings())?
+    for entry in config.watch { validate_watch(entry)? }
+    config
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => ""
+        std.sys.IoError { kind, .. } => fail invalid("cannot read $path: ${describe(kind)}")
+        std.Malformed { .. } => fail invalid("cannot read $path: it is not UTF-8")
+    }
+}
+
+/// Loads the configuration; a missing file means defaults.
+pub fn Config.load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } { Config.parse(read(path)?, path)? }
+
+/// A short value without control characters.
+priv fn is_token(value: str) -> bool {
+    if value.is_empty() || value.len() > 100 { return false }
+    for i in 0..value.len() { if value.byte(i) < 32 || value.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn has_space(text: str) -> bool { text.split_whitespace().len() != 1 || text.trim() != text }
+
+pub fn validate_settings(settings: Settings) fails { ConfigError } {
+    let agent = settings.agent
+    if settings.schedule.hour_minute().is_none() { fail invalid("schedule time must be HH:MM, got \"${settings.schedule.time}\"") }
+    if agent.concurrency == 0 || agent.concurrency > 8 { fail invalid("agent.concurrency must be between 1 and 8") }
+    if agent.max_per_run > 200 { fail invalid("agent.max_per_run must be at most 200") }
+    if agent.timeout_minutes == 0 || agent.timeout_minutes > 120 { fail invalid("agent.timeout_minutes must be between 1 and 120") }
+    if !is_token(agent.model) || has_space(agent.model) { fail invalid("agent.model must be a model alias or ID without spaces") }
+    if agent.provider.expected_model(agent.model) is .Some(expected) { fail invalid("agent.model \"${agent.model}\" must be $expected") }
+    if agent.effort is .Some(effort) {
+        if !is_token(effort) || has_space(effort) { fail invalid("agent.effort must be one of the model's effort levels, e.g. high") }
+    }
+    if !is_token(agent.language.trim()) { fail invalid("agent.language must be a language code or name") }
+    if !is_token(agent.claude.trim()) { fail invalid("agent.claude must name the claude binary") }
+    if !is_token(agent.opencode.trim()) { fail invalid("agent.opencode must name the opencode binary") }
+}
+
+pub fn validate_watch(entry: WatchEntry) fails { ConfigError } {
+    if has_space(entry.name) { fail invalid("watch name \"${entry.name}\" must be a non-empty word") }
+    if entry.command.is_empty() { fail invalid("watch \"${entry.name}\" needs a command") }
+    if entry.regex is .Some(pattern) {
+        if (try regex.Matcher.compile(pattern, regex.CompileOptions {})) is .Err(_) {
+            fail invalid("watch \"${entry.name}\" has an invalid regex: $pattern")
+        }
+    }
+}
+
+/// One change to the configuration file.
+pub enum ConfigChange {
+    /// Writes the editable sections.
+    Settings(Settings)
+    AddWatch(WatchEntry)
+    RemoveWatch(str)
+    AddAccept(AcceptEntry)
+    RemoveAccept { component: str, finding: str }
+}
+
+/// The user's configuration file.
+pub shareable service ConfigFile {
+    fn path() -> str
+    /// What it says now; a missing file means defaults.
+    fn load() -> Config fails { ConfigError }
+    /// Applies a change. Returns whether there was something to change.
+    fn apply(change: ConfigChange) -> bool fails { ConfigError }
+}
+
+pub layer ConfigFile.At(path: str): ConfigFile needs { std.sys.Fs } {
+    // Requests are handled concurrently, and two edits interleaving would drop one of them.
+    let lock: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+
+    fn path() -> str { path.clone() }
+    fn load() -> Config fails { ConfigError } { Config.load(path)? }
+    fn apply(change: ConfigChange) -> bool fails { ConfigError } {
+        let done = Shared.with_mutex(lock, { mut edits =>
+            edits += 1
+            try edit(path, change)
+        })
+        done?
+    }
+}
+
+/// Reads the file, applies the change to its text and replaces it. It refuses to write
+/// something that could not be loaded back.
+priv fn edit(path: str, change: ConfigChange) -> bool needs { std.sys.Fs } fails { ConfigError } {
+    let before = read(path)?
+    let config = Config.parse(before, path)?
+    let .Some(after) = changed(before, config, change)? else { return false }
+    if after == before { return true }
+    let _ = Config.parse(after, path)?
+    try {
+        let dir = std.path.parent(path) ?? ""
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        // Write through symlinks (dotfiles) instead of replacing them.
+        let target = if std.sys.Fs.exists(path)? { std.path.resolve(path)? } else { path.clone() }
+        std.sys.Fs.write(target, std.bytes.of_str(after))?
+    } catch { std.sys.IoError { kind, .. } => fail invalid("cannot write $path: ${describe(kind)}") }
+    true
+}
+
+/// The text of the file after `change`, or `None` when it names something that is not there.
+priv fn changed(text: str, config: Config, change: ConfigChange) -> Option<str> fails { ConfigError } {
+    match change {
+        .Settings(wanted) => {
+            validate_settings(wanted)?
+            .Some(with_settings(text, config.settings(), wanted)?)
+        }
+        .AddWatch(entry) => {
+            validate_watch(entry)?
+            for w in config.watch { if w.name == entry.name { fail invalid("watch \"${entry.name}\" already exists") } }
+            .Some(appended(text, "watch", std.json.Value.parse(std.json.encode(entry)) ?? .Null))
+        }
+        .RemoveWatch(name) => {
+            let at = config.watch.find_index({ w => w.name == name })
+            if at is .Some(i) { .Some(edited(text, [.Del { path: "watch[$i]", if_exists: false }])?) } else { .None }
+        }
+        .AddAccept(entry) => {
+            if entry.reason.trim().is_empty() { fail invalid("an accepted risk needs a reason") }
+            let base = text.clone()
+            // An ignored verdict replaces the component's previous one, which no longer
+            // applies. From the end, so the positions of the others hold.
+            for i in 0..config.accept.len() {
+                let at = config.accept.len() - 1 - i
+                let old = config.accept[at]
+                if old.component != entry.component { continue }
+                if entry.is_verdict() && old.is_verdict() { base = edited(base, [.Del { path: "accept[$at]", if_exists: false }])? }
+                else if old.finding == entry.finding { fail invalid("${entry.component} ${entry.finding} is already accepted") }
+            }
+            .Some(appended(base, "accept", std.json.Value.parse(std.json.encode(entry)) ?? .Null))
+        }
+        .RemoveAccept { component, finding } => {
+            let at = config.accept.find_index({ a => a.component == component && a.finding == finding })
+            if at is .Some(i) { .Some(edited(text, [.Del { path: "accept[$i]", if_exists: false }])?) } else { .None }
+        }
+    }
+}
+
+priv fn edited(text: str, ops: Vec<toml.EditOp>) -> str fails { ConfigError } {
+    try { toml.edit(text, ops)? } catch {
+        toml.EditError.NotFound(path) => fail invalid("the configuration has no $path")
+        toml.EditError.Conflict { path, msg } => fail invalid("cannot change $path: $msg")
+        toml.EditError.Parse(e) => fail invalid("line ${e.line}: ${e.msg}")
+    }
+}
+
+/// Adds a table to an array of tables, at the end of the file.
+priv fn appended(text: str, name: str, entry: std.json.Value) -> str {
+    let out = text.clone()
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    if !out.is_empty() { out.push("\n") }
+    out.push("[[$name]]\n")
+    if entry is .Object { keys, values } {
+        for i in 0..keys.len() { out.push("${keys[i]} = ${toml_value(values[i])}\n") }
+    }
+    out
+}
+
+/// A setting as TOML writes it.
+priv fn toml_value(value: std.json.Value) -> str {
+    match value {
+        .Str(text) => toml.format_toml_string(text)
+        .List(items) => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(toml_value(items[i])) }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        _ => value.encode()
+    }
+}
+
+/// Writes the settings that changed. A default stays out of the file unless the file already
+/// has the key, and an optional one that is no longer set is removed.
+priv fn with_settings(text: str, now: Settings, wanted: Settings) -> str fails { ConfigError } {
+    let document = std.json.Value.parse(toml.encode_json(toml.parse(text) ?? toml.Value.Table([]), false)) ?? .Null
+    let old = std.json.Value.parse(std.json.encode(now)) ?? .Null
+    let new = std.json.Value.parse(std.json.encode(wanted)) ?? .Null
+    let out = text.clone()
+    let .Object { keys: sections, values: tables } = new else { return out }
+    for s in 0..sections.len() {
+        let .Object { keys, values } = tables[s] else { continue }
+        for k in 0..keys.len() {
+            let pointer = "/${sections[s]}/${keys[k]}"
+            if json_at(old, pointer) == .Some(values[k].clone()) { continue }
+            let path = "${sections[s]}.${keys[k]}"
+            if values[k].is_null() {
+                if json_at(document, pointer).is_some() { out = edited(out, [.Del { path, if_exists: true }])? }
+                continue
+            }
+            out = edited(out, [.Set { path, raw_value: toml_value(values[k]), as_string: false }])?
+        }
+    }
+    out
+}

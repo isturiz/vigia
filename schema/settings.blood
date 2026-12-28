@@ -1,0 +1,206 @@
+/// User settings: the sections of `config.toml` that clients may read and edit, plus the
+/// watchlist and accepted risks.
+namespace vigia
+
+/// Languages offered for the analysis text: code, native name, English name.
+pub const LANGUAGES: [(str, str, str); 6] = [
+    ("en", "English", "English"),
+    ("es", "Español", "Spanish"),
+    ("pt", "Português", "Portuguese"),
+    ("fr", "Français", "French"),
+    ("de", "Deutsch", "German"),
+    ("it", "Italiano", "Italian"),
+]
+
+/// English name of a language code, for the prompt; unknown values pass through.
+pub fn language_name(code: str) -> str {
+    for l in LANGUAGES { if l.0 == code { return l.2.clone() } }
+    code.clone()
+}
+
+/// The language as its speakers write it; unknown values pass through.
+pub fn language_native(code: str) -> str {
+    for l in LANGUAGES { if l.0 == code { return l.1.clone() } }
+    code.clone()
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AgentConfig {
+    /// Run the agent at all. With `false`, vigia only collects, scans and checks.
+    pub enabled: bool = true
+    pub provider: Provider = .Claude
+    /// Claude Code binary.
+    pub claude: str = "claude"
+    /// OpenCode binary.
+    pub opencode: str = "opencode"
+    /// Model alias or id, as the provider names it.
+    pub model: str = "opus"
+    /// One of the levels the model accepts, or the model's own default.
+    pub effort: Option<str> = .None
+    /// Language of the analysis text: a code from `LANGUAGES` or a language name.
+    pub language: str = "en"
+    /// Components analyzed per run; the rest wait for later runs.
+    pub max_per_run: u64 = 12
+    /// Agent processes running at the same time.
+    pub concurrency: u64 = 2
+    pub timeout_minutes: u64 = 15
+}
+
+/// Switches to `provider` with `model`, or its default one. The effort belongs to the
+/// model, so it goes back to the model's default.
+pub fn AgentConfig.use_provider(mut c: AgentConfig, provider: Provider, model: Option<str>) {
+    c.provider = provider
+    c.model = model.clone() ?? provider.default_model() ?? ""
+    c.effort = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ScheduleConfig {
+    pub enabled: bool = true
+    /// Local time of the daily run, `HH:MM`.
+    pub time: str = "09:30"
+}
+
+/// The hour and the minute of the daily run, or `None` when `time` is not `HH:MM`.
+pub fn ScheduleConfig.hour_minute(s: ScheduleConfig) -> Option<(u64, u64)> {
+    let parts = s.time.split(":")
+    if parts.len() != 2 { return .None }
+    let hour = std.num.parse_u64(parts[0]) ?? 24
+    let minute = std.num.parse_u64(parts[1]) ?? 60
+    if hour < 24 && minute < 60 { .Some((hour, minute)) } else { .None }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct SourcesConfig {
+    pub homebrew: bool = true
+    pub npm: bool = true
+    pub pnpm: bool = true
+    pub bun: bool = true
+    pub uv: bool = true
+    pub pipx: bool = true
+    pub cargo: bool = true
+    pub apps: bool = true
+    /// Include Apple's own apps (`com.apple.*`), which macOS updates itself.
+    pub apps_include_apple: bool = false
+    pub app_dirs: Vec<str> = ["/Applications", "~/Applications"]
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ChecksConfig {
+    /// Evaluate vigia's built-in baseline checks.
+    pub builtin: bool = true
+    /// Login shell whose environment env checks read. Defaults to `$SHELL`.
+    pub shell: Option<str> = .None
+}
+
+/// The editable sections of `config.toml`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Settings {
+    pub agent: AgentConfig = AgentConfig {}
+    pub schedule: ScheduleConfig = ScheduleConfig {}
+    pub sources: SourcesConfig = SourcesConfig {}
+    pub checks: ChecksConfig = ChecksConfig {}
+}
+
+/// Component the user asked vigia to track by hand.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct WatchEntry {
+    pub name: str
+    /// Command that prints the version, e.g. `["nvim", "--version"]`.
+    pub command: Vec<str>
+    /// Regex whose first capture group (or whole match) is the version.
+    @std.Json(omit_empty: true) pub regex: Option<str> = .None
+    /// OSV ecosystem name (`npm`, `PyPI`, `crates.io`) when the package lives in one.
+    @std.Json(omit_empty: true) pub ecosystem: Option<str> = .None
+    @std.Json(omit_empty: true) pub repository: Option<str> = .None
+    @std.Json(omit_empty: true) pub homepage: Option<str> = .None
+}
+
+/// What clients send as `finding` to ignore a component's current verdict; the server
+/// records which verdict, version and vulnerabilities that was.
+pub const CURRENT_VERDICT: str = "verdict"
+
+/// Risk the user accepted: the finding is hidden from verdicts and notices.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AcceptEntry {
+    /// Component key, e.g. `brew:libyaml`.
+    pub component: str
+    /// Vulnerability id, check id, or an ignored verdict (`verdict:watch@9.1`).
+    pub finding: str
+    pub reason: str
+    /// For a verdict: the vulnerabilities known when it was ignored. A new one brings the
+    /// component back.
+    @std.Json(omit_empty: true) pub known: Vec<str> = []
+}
+
+/// Ignores the verdict of `a`, given the open vulnerabilities scanners report.
+pub fn AcceptEntry.of_verdict(a: Assessment, open: [Vulnerability], reason: str) -> AcceptEntry {
+    let known = a.relevant_vulnerabilities(open)
+    known.sort()
+    known.dedup()
+    AcceptEntry { component: a.component.clone(), finding: verdict_finding(a), reason: reason.clone(), known }
+}
+
+/// Whether the entry is about a verdict rather than a vulnerability or a check.
+pub fn AcceptEntry.is_verdict(entry: AcceptEntry) -> bool { names_verdict(entry.finding) }
+
+pub fn names_verdict(finding: str) -> bool { finding.starts_with("verdict:") }
+
+priv fn verdict_finding(a: Assessment) -> str { "verdict:${wire(a.verdict)}@${a.version}" }
+
+/// Whether this entry ignores the verdict of `a`. Another version, another verdict or a
+/// vulnerability that was not known then ends it.
+pub fn AcceptEntry.covers(entry: AcceptEntry, a: Assessment, open: [Vulnerability]) -> bool {
+    if entry.component != a.component || entry.finding != verdict_finding(a) { return false }
+    for id in a.relevant_vulnerabilities(open) { if !entry.known.contains(id) { return false } }
+    true
+}
+
+/// Whether an accepted risk names this vulnerability, by its id or an alias.
+pub fn AcceptEntry.accepts(entry: AcceptEntry, v: Vulnerability) -> bool {
+    entry.finding == v.id || v.aliases.contains(entry.finding)
+}
+
+/// Vulnerabilities that count towards a verdict: those the scanners report open and those
+/// the analysis did not rule out.
+pub fn Assessment.relevant_vulnerabilities(a: Assessment, open: [Vulnerability]) -> Vec<str> {
+    let ruled_out: Vec<str> = []
+    for v in a.vulnerabilities { if v.applies is .No { ruled_out.push(v.id.clone()) } }
+    let ids: Vec<str> = []
+    for v in open { if !ruled_out.contains(v.id) { ids.push(v.id.clone()) } }
+    for v in a.vulnerabilities { if !ruled_out.contains(v.id) { ids.push(v.id.clone()) } }
+    ids
+}
+
+/// What an accepted risk is about, when vigia still knows it.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum IgnoredSubject {
+    /// A configuration check that is no longer evaluated.
+    Check { check: ConfigCheck }
+    /// A vulnerability scanners still report.
+    Vulnerability { vulnerability: Vulnerability }
+    /// The component's current verdict.
+    Verdict
+}
+
+/// An accepted risk with what it hides.
+@derive(Eq, Show, std.Json)
+pub struct Ignored {
+    pub entry: AcceptEntry
+    /// `None` when the entry hides nothing any more: the component or the check is gone,
+    /// or the verdict changed.
+    pub subject: Option<IgnoredSubject>
+}
+
+test "the daily time is HH:MM" {
+    assert ScheduleConfig {}.hour_minute() == .Some((9, 30))
+    for bad in ["", "9", "24:00", "10:60", "a:b", "1:2:3"] { assert ScheduleConfig { time: bad.clone() }.hour_minute() == .None }
+}

@@ -1,0 +1,222 @@
+/// Inventory sources. Each one runs read-only commands (or reads files) and turns the
+/// output into components. Parsing lives in pure functions; a failing source is reported
+/// and the run goes on.
+///
+/// Catalogues are used as they are, never refreshed, so vigia prefers no package manager
+/// over another.
+namespace vigia
+
+/// A component and the files its manager says it installed.
+@derive(Eq, Show)
+pub struct Listed {
+    pub component: Component
+    /// What is of use by itself: the app or the executables, not their completions or
+    /// manuals. Empty when the manager does not say.
+    pub files: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Collected {
+    pub components: Vec<Component>
+    /// `source: message` for every source that failed.
+    pub errors: Vec<str>
+}
+
+/// Why a source gave nothing.
+@derive(Eq, Show)
+pub enum SourceError {
+    Exec(ExecError)
+    Command(str)
+    Parse(str)
+}
+
+pub fn SourceError.message(e: SourceError) -> str {
+    match e {
+        .Exec(inner) => inner.message()
+        .Command(message) => message.clone()
+        .Parse(message) => "cannot parse output: $message"
+    }
+}
+
+/// A new component with the least that is known about it.
+pub fn new_component(source: str, name: str, version: str, ecosystem: Ecosystem) -> Component {
+    Component {
+        source: source.clone(), name: name.clone(), ecosystem, version: version.clone(), latest_version: .None,
+        description: .None, homepage: .None, repository: .None, requested: true, location: .None, attributes: Map.new(),
+    }
+}
+
+/// Whether something is there; a symlink to nothing is not. What cannot be told (no
+/// permission to look) counts as there: only a certain absence is worth reporting.
+pub fn on_disk(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        std.sys.IoError { kind: .NotDir, .. } => false
+        std.sys.IoError { .. } => true
+    }
+}
+
+/// The component, marked as missing when none of its files is there.
+///
+/// Casks, `cargo install` and the pnpm and bun globals are listed from the manager's own
+/// records. Deleting the files some other way (an app dragged to the Trash, a cleaner)
+/// leaves the record behind: the manager goes on offering upgrades for something that is not
+/// there. npm, uv, pipx and Homebrew formulae are listed from the installed files
+/// themselves, so they cannot go out of date like this.
+pub fn Listed.verified(l: Listed, home: str) -> Component needs { std.sys.Fs } {
+    let c = l.component.clone()
+    if l.files.is_empty() { return c }
+    for file in l.files { if on_disk(file) { return c } }
+    set_attribute(mut c, MISSING, tilde(l.files[0], home))
+    c
+}
+
+/// Adds a fact, keeping them sorted by name: they are stored and shown in that order.
+pub fn set_attribute(mut c: Component, name: str, value: str) {
+    let _ = c.attributes.remove(name)
+    let names = c.attributes.keys()
+    names.push(name.clone())
+    names.sort()
+    let sorted: Map<str, str> = Map.new()
+    for n in names { sorted.insert(n.clone(), if n == name { value.clone() } else { c.attributes.lookup(n) ?? "" }) }
+    c.attributes = sorted
+}
+
+/// Records newer versions reported by a package manager.
+priv fn set_latest(mut components: Vec<Component>, latest: Map<str, str>) {
+    for c in mut components {
+        if latest.lookup(c.name) is .Some(version) { if version != c.version { c.latest_version = .Some(version) } }
+    }
+}
+
+/// What the package managers answered, by question: `npm`, `npm outdated`, `manual:node`…
+/// One that was not asked, because it is off or not installed, is not here.
+pub struct Answers { pub said: Map<str, Result<Ended, ExecError>> }
+
+/// What a command printed, whatever its exit code; an error when it printed nothing.
+pub fn Answers.output(a: Answers, question: str) -> Option<str> fails { SourceError } {
+    match a.said.lookup(question)? {
+        .Ok(ended) => if ended.stdout.trim().is_empty() { fail SourceError.Command(ended.failure()) } else { .Some(ended.stdout) }
+        .Err(e) => fail SourceError.Exec(e)
+    }
+}
+
+/// What a command printed, when it ended well.
+pub fn Answers.success(a: Answers, question: str) -> Option<str> fails { SourceError } {
+    match a.said.lookup(question)? {
+        .Ok(ended) => if ended.success() { .Some(ended.stdout) } else { fail SourceError.Command(ended.failure()) }
+        .Err(e) => fail SourceError.Exec(e)
+    }
+}
+
+/// How long a package manager may take to answer.
+const ASK_SECONDS: u64 = 60
+const BREW_SECONDS: u64 = 120
+const VERSION_SECONDS: u64 = 20
+
+/// Every question the settings call for, with the command that asks it.
+priv fn questions(config: Config, tooling: Tooling) -> Vec<(str, Exec)> needs { std.sys.Fs } {
+    let on = config.sources
+    let wanted: Vec<(bool, str, str, Vec<str>)> = [
+        (on.npm, "npm", "npm", ["ls", "--global", "--json", "--depth=0"]),
+        (on.npm, "npm outdated", "npm", ["outdated", "--global", "--json"]),
+        (on.pnpm, "pnpm", "pnpm", ["ls", "--global", "--json", "--depth=0"]),
+        (on.pnpm, "pnpm outdated", "pnpm", ["outdated", "--global", "--format", "json"]),
+        (on.bun, "bun", "bun", ["pm", "ls", "--global"]),
+        (on.uv, "uv", "uv", ["tool", "list"]),
+        (on.uv, "uv outdated", "uv", ["tool", "list", "--outdated"]),
+        (on.pipx, "pipx", "pipx", ["list", "--json"]),
+        (on.cargo, "cargo", "cargo", ["install", "--list"]),
+    ]
+    let out: Vec<(str, Exec)> = []
+    // What is not installed is skipped, not reported.
+    if on.homebrew {
+        if (try brew_exec(tooling, ["info", "--json=v2", "--installed"], BREW_SECONDS)) is .Ok(e) { out.push(("brew", e)) }
+        if (try brew_exec(tooling, ["outdated", "--json=v2", "--greedy"], BREW_SECONDS)) is .Ok(e) { out.push(("brew outdated", e)) }
+    }
+    for w in wanted {
+        if !w.0 { continue }
+        if (try tooling.exec(w.2, w.3, ASK_SECONDS)) is .Ok(e) { out.push((w.1.clone(), e)) }
+    }
+    for entry in config.watch {
+        let args = entry.command.slice(1, entry.command.len())
+        if (try tooling.exec(entry.command[0], args, VERSION_SECONDS)) is .Ok(e) { out.push(("manual:${entry.name}", e)) }
+    }
+    out
+}
+
+/// Collects every enabled source. All the commands run at the same time.
+pub fn collect(config: Config, tooling: Tooling) -> Collected needs { System, Halt, std.Log } fails { ExecError } {
+    let asked = questions(config, tooling)
+    let replies = run_all(asked.map { q => q.1.clone() })
+    if Halt.requested() { fail ExecError.Halted }
+    let answers = Answers { said: Map.new() }
+    for i in 0..asked.len() { answers.said.insert(asked[i].0.clone(), replies[i].clone()) }
+
+    let out = Collected { components: [], errors: [] }
+    let cask_apps: Vec<str> = []
+    let read = try read_homebrew(answers)
+    match read {
+        .Ok(found) => {
+            for l in found.components { out.components.push(l.verified(tooling.home)) }
+            cask_apps = found.app_paths.clone()
+        }
+        .Err(e) => out.failed("brew", e)
+    }
+    for source in ["npm", "pnpm", "bun", "uv", "pipx", "cargo"] {
+        let read = try read_source(source, answers, tooling)
+        match read {
+            .Ok(found) => for c in found { out.components.push(c.clone()) }
+            .Err(e) => out.failed(source, e)
+        }
+    }
+    if config.sources.apps {
+        let dirs = config.sources.app_dirs.map { d => expand_home(d, tooling.home) }
+        for app in collect_apps(dirs, config.sources.apps_include_apple, cask_apps) { out.components.push(app.clone()) }
+    }
+    for entry in config.watch {
+        let read = try read_watched(entry, answers, tooling)
+        match read {
+            .Ok(found) => if found is .Some(c) { out.components.push(c.clone()) }
+            .Err(e) => out.failed("manual:${entry.name}", e)
+        }
+    }
+    for c in mut out.components { inspect_bundle(mut c, tooling.home) }
+
+    // Two sources can report the same key (e.g. a cask and its app); keep the first.
+    let seen: Set<str> = Set.new()
+    out.components.retain { c => seen.insert(c.key()) }
+    out.components.sort_by_key { c => c.key() }
+    out
+}
+
+priv fn Collected.failed(mut c: Collected, source: str, e: SourceError) needs { std.Log } {
+    std.Log.warn("$source failed: ${e.message()}")
+    c.errors.push("$source: ${e.message()}")
+}
+
+/// The components of one package manager, or none when it was not asked.
+pub fn read_source(source: str, answers: Answers, tooling: Tooling) -> Vec<Component> needs { std.sys.Fs, std.Log } fails { SourceError } {
+    let listed: Vec<Listed> = match source {
+        "npm" => parse_npm(answers.output("npm")? ?? return [])?
+        "pnpm" => parse_pnpm(answers.output("pnpm")? ?? return [])?
+        "bun" => read_bun(answers)?
+        "uv" => parse_uv(answers.success("uv")? ?? return [])
+        "pipx" => parse_pipx(answers.output("pipx")? ?? return [])?
+        _ => {
+            let said = answers.success("cargo")? ?? return []
+            let root = cargo_root(tooling)
+            parse_cargo(said, root, std.sys.Fs.read_text(std.path.join(root, ".crates.toml")) ?? "")
+        }
+    }
+    let out = listed.map { l => l.verified(tooling.home) }
+    // Newer versions are a bonus: without them (offline, registry down) the inventory
+    // still stands. Nothing outdated prints nothing.
+    if (try answers.output("$source outdated")) is .Ok(newer) {
+        if newer is .Some(said) { set_latest(mut out, if source == "uv" { parse_uv_outdated(said) } else { parse_outdated(said) }) }
+    }
+    out
+}

@@ -1,0 +1,226 @@
+/// The API client against scripted answers.
+namespace vigia
+
+const KEY: str = "sk-ant-api03-for-these-tests-only"
+const CAPABLE: str = r#"{"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","max_tokens":128000,"retires_at":null,"allowed_fallback_models":["claude-opus-4-8"],
+    "capabilities":{"code_execution":{"supported":true},"server_tools":{"supported":true,"web_search":{"supported":true}},
+    "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"xhigh":null,"max":{"supported":true}},
+    "thinking":{"supported":true,"types":{"adaptive":{"supported":true}}}}}"#
+const OLD: str = r#"{"id":"claude-haiku-4-5","display_name":"Claude Haiku 4.5","max_tokens":32000,"retires_at":"2027-01-22T00:00:00Z","capabilities":{"server_tools":{"web_search":{"supported":true}},"effort":{"supported":false}}}"#
+
+/// Answers each `POST /v1/messages` with the next of `replies`; the rest goes to the stub.
+layer Scripted(replies: Vec<(u16, str)>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let next: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.ends_with("/v1/messages") {
+            let at = Shared.with_mutex(next, { mut n => { n += 1; n - 1 } })
+            let reply = replies.get_cloned(at) ?? (500, "nothing left in the script")
+            let headers = http.ClientHeaders.new()
+            headers.set("retry-after", "0") ?? ()
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: reply.0, headers, body: std.bytes.of_str(reply.1) }))
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn block_start(index: u64, block: str) -> str { "data: {\"type\":\"content_block_start\",\"index\":$index,\"content_block\":$block}\n\n" }
+
+/// A streamed message with these blocks, costing 100 tokens in and 10 out.
+priv fn streamed(stop_reason: str, blocks: Vec<str>) -> (u16, str) {
+    let out = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n"
+    for i in 0..blocks.len() { out.push("${block_start(i, blocks[i])}data: {\"type\":\"content_block_stop\",\"index\":$i}\n\n") }
+    out.push("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop_reason\",\"stop_details\":{\"category\":\"cyber\"},\"container\":{\"id\":\"cont_1\"}},\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"server_tool_use\":{\"web_search_requests\":1}}}\n\n")
+    out.push("data: {\"type\":\"message_stop\"}\n\n")
+    (200, out)
+}
+
+priv fn reported(input: str) -> str { "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"report_assessment\",\"input\":$input}" }
+
+priv fn serve_models() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/v1/models/claude-opus-5-5", 200, CAPABLE)
+    http.ClientStubCtrl.on_get("/v1/models/claude-haiku-4-5", 200, OLD)
+    http.ClientStubCtrl.on(.Get, .Target("/v1/models?limit=100"), 200, "{\"data\":[$CAPABLE,{\"id\":\"blind\",\"capabilities\":null}],\"has_more\":true,\"last_id\":\"blind\"}")
+    http.ClientStubCtrl.on(.Get, .Target("/v1/models?limit=100&after_id=blind"), 200, "{\"data\":[$OLD],\"has_more\":false,\"last_id\":\"x\"}")
+}
+
+/// The bodies of the messages that were sent.
+priv fn sent_bodies() -> Vec<std.json.Value> needs { http.ClientStubCtrl } fails { std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    for r in http.ClientStubCtrl.requests() { if r.body is .Json(text) { out.push(std.json.Value.parse(text)?) } }
+    out
+}
+
+priv fn api_config(model: str, effort: Option<str>) -> AgentConfig { AgentConfig { provider: .Anthropic, model: model.clone(), effort: effort.clone() } }
+
+test "a pause is resumed and a bad report goes back" {
+    let good = std.json.encode(sample_output("brew:ffmpeg", .Clean))
+    let search = r#"{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"ffmpeg"}}"#
+    let replies = [
+        streamed("pause_turn", [search.clone()]), streamed("tool_use", [reported(good.replace("\"clean\"", "\"fine\""))]),
+        streamed("end_turn", ["{\"type\":\"text\",\"text\":\"All done.\"}"]), streamed("tool_use", [reported(good)]),
+    ]
+    provide { System, Halt.Never, std.Log.Null, Keychain.Memory, http.Client.Stub(.empty()) } {
+        serve_models()
+        Keychain.set(.Anthropic, Secret.new(KEY))?
+        let a = provide { Scripted(replies.to_vec()) } { anthropic_analyze(sample_job("brew:ffmpeg", "9.1"), api_config("claude-opus-5-5", .Some("high")))? }
+        assert a.output.component == "brew:ffmpeg" && a.model == .Some("claude-opus-5-5")
+        assert a.usage == .Some(Usage { input: 400, output: 40, web_searches: 4 })
+        let bodies = sent_bodies()?
+        let first = bodies[0]
+        assert json_str(first, "/thinking/type") == .Some("adaptive") && json_str(first, "/output_config/effort") == .Some("high") && json_str(first, "/fallbacks") == .Some("default")
+        assert json_count(first, "/max_tokens") == 64_000 && json_str(first, "/tools/0/type") == .Some("web_search_20260318") && json_str(first, "/tools/2/name") == .Some("report_assessment")
+        assert json_at(first, "/container") == .None && json_str(bodies[1], "/container") == .Some("cont_1")
+        let input = json_str(first, "/messages/0/content") ?? ""
+        let system = json_str(first, "/system/0/text") ?? ""
+        assert input.contains("brew:ffmpeg") && !input.contains("## Verdicts") && system.contains("## Verdicts") && !system.contains("ffmpeg")
+        // Every request adds to the one before: the API checks the history.
+        for i in 1..bodies.len() {
+            let before = json_at(bodies[i - 1], "/messages") ?? .Null
+            let after = json_at(bodies[i], "/messages") ?? .Null
+            for m in 0..before.len() { assert before.at(m)? == after.at(m)? }
+            assert json_str(after, "/${before.len()}/role") == .Some("assistant")
+        }
+        // A pause resumes without a user message.
+        assert (json_at(bodies[1], "/messages") ?? .Null).len() == 2 && (json_at(bodies[1], "/messages/1/content/0") ?? .Null).encode() == search
+        assert json_str(bodies[2], "/messages/3/content/0/type") == .Some("tool_result") && json_str(bodies[2], "/messages/3/content/0/tool_use_id") == .Some("toolu_1")
+        assert (json_str(bodies[2], "/messages/3/content/0/content") ?? "").contains("does not match the schema")
+        assert json_str(bodies[3], "/messages/5/content/0/text") == .Some(REMINDER)
+        for r in http.ClientStubCtrl.requests() { assert r.headers.get("x-api-key") == .Some(KEY) && r.headers.get("anthropic-beta") == .Some(FALLBACK_BETA) }
+    }
+}
+
+test "older models get a request they accept" {
+    provide { System, Halt.Never, std.Log.Null, Keychain.Memory, http.Client.Stub(.empty()) } {
+        serve_models()
+        Keychain.set(.Anthropic, Secret.new(KEY))?
+        let job = sample_job("brew:ffmpeg", "9.1")
+        provide { Scripted([streamed("tool_use", [reported(std.json.encode(sample_output("brew:ffmpeg", .Clean)))])]) } {
+            let _ = anthropic_analyze(job, api_config("claude-haiku-4-5", .None))?
+            let body = sent_bodies()?[0].clone()
+            for absent in ["/thinking", "/output_config", "/fallbacks", "/tools/1/response_inclusion"] { assert json_at(body, absent) == .None }
+            assert json_count(body, "/max_tokens") == 32_000 && json_str(body, "/tools/0/type") == .Some("web_search_20250305") && json_str(body, "/tools/1/type") == .Some("web_fetch_20250910")
+            // What the model does not support is said before spending anything.
+            for row in [("claude-haiku-4-5", "high", "cannot be chosen"), ("claude-opus-5-5", "xhigh", "only low, medium, high, max")] {
+                if (try anthropic_analyze(job, api_config(row.0, .Some(row.1.clone())))) is .Err(e) { assert e.error.message().contains(row.2) && e.usage == .None } else { assert false }
+            }
+            assert sent_bodies()?.len() == 1
+        }
+    }
+}
+
+test "failures say why and what they used" {
+    let junk = streamed("end_turn", ["{\"type\":\"text\",\"text\":\"I would rather not.\"}"])
+    let overloaded: (u16, str) = (200, "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")
+    let cases: Vec<(Vec<(u16, str)>, str, u64)> = [
+        ([streamed("refusal", [])], "declined the request (cyber)", 110), ([streamed("max_tokens", [])], "cut short (max_tokens)", 110),
+        ([junk.clone(), junk.clone(), junk.clone()], "I would rather not.", 330), ([overloaded], "overloaded_error: Overloaded", 0),
+        ([(400, "{\"error\":{\"message\":\"web search is not enabled\"}}")], "web search is not enabled", 0), ([(200, "data: {\"type\":\"ping\"}\n\n")], "closed the connection", 0),
+        ([(503, "a"), (503, "b"), (503, "last")], "503", 0),
+    ]
+    for c in cases {
+        provide { System, Halt.Never, std.Log.Null, Keychain.Memory, http.Client.Stub(.empty()) } {
+            serve_models()
+            Keychain.set(.Anthropic, Secret.new(KEY))?
+            provide { Scripted(c.0) } {
+                if (try anthropic_analyze(sample_job("brew:ffmpeg", "9.1"), api_config("claude-opus-5-5", .None))) is .Err(e) {
+                    assert e.error.message().contains(c.1) && (e.usage ?? Usage {}).total() == c.2
+                } else { assert false }
+            }
+        }
+    }
+}
+
+test "a busy API is tried again" {
+    provide { System, Halt.Never, std.Log.Null, Keychain.Memory, http.Client.Stub(.empty()) } {
+        serve_models()
+        Keychain.set(.Anthropic, Secret.new(KEY))?
+        provide { Scripted([(429, "{}"), streamed("tool_use", [reported(std.json.encode(sample_output("brew:ffmpeg", .Clean)))])]) } {
+            assert (try anthropic_analyze(sample_job("brew:ffmpeg", "9.1"), api_config("claude-opus-5-5", .None))).is_ok() && sent_bodies()?.len() == 2
+        }
+    }
+}
+
+test "every page of models that can search is listed" {
+    provide { System, Halt.Never, std.Log.Null, Keychain.Memory, http.Client.Stub(.empty()) } {
+        serve_models()
+        if (try anthropic_models()) is .Err(e) { assert e.message().contains("vigia api-key set") } else { assert false }
+        Keychain.set(.Anthropic, Secret.new(KEY))?
+        let models = anthropic_models()?
+        assert models.len() == 2 && models[0].name == "Claude Opus 5.5" && models[0].efforts == ["low", "medium", "high", "max"]
+        assert models[1].description == "Retires on 2027-01-22" && models[1].efforts.is_empty()
+    }
+}
+
+test "only a key the API accepts is saved" {
+    provide { System, Halt.Never, std.Log.Null, Keychain.Memory, http.Client.Stub(.empty()) } {
+        assert anthropic_status().signed_in == .Some(false)
+        http.ClientStubCtrl.on(.Get, .Target("/v1/models?limit=1"), 401, "{}")
+        if (try anthropic_set_key(.Some(Secret.new(KEY)))) is .Err(e) { assert e.message() == "Anthropic rejected the API key" } else { assert false }
+        assert (try anthropic_set_key(.Some(Secret.new("oops")))).is_err() && http.ClientStubCtrl.request_count() == 1
+        assert anthropic_status().signed_in == .Some(false)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Target("/v1/models?limit=1"), 200, "{\"data\":[]}")
+        anthropic_set_key(.Some(Secret.new(KEY)))?
+        assert anthropic_status().signed_in == .Some(true)
+        anthropic_set_key(.None)?
+        assert anthropic_status().signed_in == .Some(false)
+    }
+}
+
+test "the message is the same whatever the chunks" {
+    let stream = std.bytes.of_str("""
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-opus-5-5","content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":3000,"output_tokens":1}}}
+        data: {"type":"ping"}
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig=="}}
+        data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search"}}
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"query\\":"}}
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\\"ffmpeg ñ\\"}"}}
+        data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}}
+        data: {"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}}
+        data: {"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"Vers"}}
+        data: {"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"ión"}}
+        data: {"type":"content_block_delta","index":3,"delta":{"type":"citations_delta","citation":{"url":"https://x"}}}
+        data: {"type":"content_block_stop","index":3}
+        data: {"type":"message_delta","delta":{"stop_reason":"pause_turn","container":{"id":"cont_1"}},"usage":{"input_tokens":1500,"output_tokens":420,"cache_read_input_tokens":null,"server_tool_use":{"web_search_requests":2}}}
+        data: {"type":"message_stop"}
+
+        """)
+    for size in [1u64, 7, 64, stream.len()] {
+        let reader = StreamReader.new()
+        let at: u64 = 0
+        while at < stream.len() {
+            let to = std.num.min(at + size, stream.len())
+            reader.feed(stream.view_of()[at..to])?
+            at = to
+        }
+        let m = reader.message()
+        assert m.finished && m.model == "claude-opus-5-5" && m.stop_reason == .Some("pause_turn") && m.container == .Some("cont_1")
+        assert json_str(m.content[0], "/signature") == .Some("sig==") && json_str(m.content[1], "/input/query") == .Some("ffmpeg ñ")
+        assert m.text() == "Versión" && json_str(m.content[3], "/citations/0/url") == .Some("https://x") && m.replay().len() == 4
+        assert m.usage == Usage { input: 1500, cache_write: 3000, output: 420, web_searches: 2 }
+    }
+}
+
+test "a fallback is named, billed and replayed right" {
+    let reader = StreamReader.new()
+    reader.feed(std.bytes.of_str("data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n"))?
+    let blocks = [
+        r#"{"type":"thinking","thinking":""}"#, r#"{"type":"text","text":"Looking"}"#, r#"{"type":"server_tool_use","id":"done","name":"web_search"}"#,
+        r#"{"type":"web_search_tool_result","tool_use_id":"done","content":[]}"#, r#"{"type":"server_tool_use","id":"unfinished","name":"web_search"}"#,
+        r#"{"type":"tool_use","id":"old","name":"report_assessment"}"#, r#"{"type":"fallback","to":{"model":"claude-opus-4-8"}}"#, r#"{"type":"tool_use","id":"new","name":"report_assessment"}"#,
+    ]
+    for i in 0..blocks.len() { reader.feed(std.bytes.of_str(block_start(i, blocks[i])))? }
+    reader.feed(std.bytes.of_str(r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":412,"output_tokens":264,"iterations":[{"input_tokens":535,"output_tokens":20},{"input_tokens":412,"output_tokens":264}]}}"#))?
+    reader.feed(std.bytes.of_str("\n"))?
+    let m = reader.message()
+    assert !m.finished && m.model == "claude-opus-4-8" && m.usage.input == 947 && m.usage.output == 284
+    assert m.replay().map { b => json_str(b, "/type") ?? "" } == ["text", "server_tool_use", "web_search_tool_result", "fallback", "tool_use"]
+    assert m.tool_calls().map { b => json_str(b, "/id") ?? "" } == ["new"]
+    for bad in ["data: {nope}\n", "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n"] {
+        let r = StreamReader.new()
+        assert (try r.feed(std.bytes.of_str(bad))) is .Err(.Malformed(_))
+    }
+}

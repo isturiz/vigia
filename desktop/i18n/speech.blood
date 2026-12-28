@@ -1,0 +1,135 @@
+/// The language of the interface. The key of a message is its text in English:
+/// `s.t("Start here")`, `s.f("Upgrade {name}", [("name", name)])`. The catalogs next to this
+/// file have the translations.
+namespace vigia.desktop
+
+/// The languages there are, as `(id, name)`.
+const SPOKEN: [(str, str); 2] = [("en", "English"), ("es", "Español")]
+
+/// A language with its messages.
+struct Speech {
+    language: str
+    messages: Map<str, str>
+}
+
+fn Speech.of(language: str) -> Speech {
+    let messages: Map<str, str> = Map.new()
+    for (key, text) in EN { messages.insert(key.clone(), text.clone()) }
+    if language == "es" { for (key, text) in ES { messages.insert(key.clone(), text.clone()) } }
+    Speech { language: if language == "es" { "es" } else { "en" }, messages: move messages }
+}
+
+/// The language chosen or, without one, the first of the system that there is a catalog for.
+fn negotiate(chosen: Option<str>, system: Vec<str>) -> str {
+    if chosen is .Some(id) { for (known, _) in SPOKEN { if known == id { return id.clone() } } }
+    for preferred in system {
+        let base = (try { preferred.split_once("-")?.before } catch { NotFound {} => preferred.clone() }).lower()
+        for (known, _) in SPOKEN { if known == base { return base.clone() } }
+    }
+    "en"
+}
+
+/// The words of a message as they are said. Without a translation, the key without its note.
+fn Speech.t(s: Speech, key: str) -> str {
+    if s.messages.lookup(key) is .Some(text) { return text.clone() }
+    if key.ends_with("]") {
+        let at = key.rfind(" [") catch { NotFound {} => return key.clone() }
+        return key[0..at].clone()
+    }
+    key.clone()
+}
+
+/// A message with its `{names}` filled in.
+fn Speech.f(s: Speech, key: str, args: [(str, str)]) -> str { fill(s.t(key), args) }
+
+/// A message about `count` things.
+fn Speech.n(s: Speech, base: str, count: u64) -> str {
+    s.f(if count == 1 { "$base.one" } else { "$base.other" }, [("count", "$count")])
+}
+
+fn fill(template: str, args: [(str, str)]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < template.len() {
+        let open = template.find_from("{", at) catch { NotFound {} => break }
+        let close = template.find_from("}", open) catch { NotFound {} => break }
+        out.push(template[at..open].clone())
+        let name = template[open + 1..close].clone()
+        let value: Option<str> = .None
+        for (n, v) in args { if n == name { value = .Some(v.clone()) } }
+        out.push(value ?? template[open..close + 1].clone())
+        at = close + 1
+    }
+    out.push(template[at..template.len()].clone())
+    out
+}
+
+/// A text of the engine with something of this Mac in it (a path, the name of a package), in
+/// the language of the interface. What no template recognizes stays as it is.
+fn Speech.told(s: Speech, words: str) -> str {
+    if s.language == "en" { return words.clone() }
+    if s.messages.lookup(words) is .Some(text) { return text.clone() }
+    for template in ENGINE {
+        if parse(template, words) is .Some(found) { return s.f(template, found) }
+    }
+    words.clone()
+}
+
+/// What each name of `template` is in `words`, if it was written with it.
+fn parse(template: str, words: str) -> Option<Vec<(str, str)>> {
+    let found: Vec<(str, str)> = []
+    let waiting: Option<str> = .None
+    // Where the template and the words were read up to.
+    let at: u64 = 0
+    let read: u64 = 0
+    while at < template.len() {
+        let open = template.find_from("{", at) catch { NotFound {} => template.len() }
+        let text = template[at..open].clone()
+        if text != "" {
+            let begins = if waiting is .Some(name) {
+                let begins = words.find_from(text, read) catch { NotFound {} => return .None }
+                found.push((name.clone(), words[read..begins].clone()))
+                begins
+            } else {
+                if !words[read..words.len()].clone().starts_with(text) { return .None }
+                read
+            }
+            waiting = .None
+            read = begins + text.len()
+        }
+        if open == template.len() { break }
+        let close = template.find_from("}", open) catch { NotFound {} => return .None }
+        waiting = .Some(template[open + 1..close].clone())
+        at = close + 1
+    }
+    if waiting is .Some(name) {
+        found.push((name.clone(), words[read..words.len()].clone()))
+    } else if read != words.len() {
+        return .None
+    }
+    .Some(found)
+}
+
+/// What the engine writes with something of this Mac in it. The most specific go first.
+const ENGINE: [str; 20] = [
+    "What {manager} has on record about {name} is right"
+    "{manager} still lists {name}, which is gone"
+    "Nothing is left at `{path}`, so it was deleted without {manager}, which goes on offering upgrades for it. If you do not want it back, clear the record with `{command}` (Homebrew refuses without `--force` because the app is missing). If you only moved it, ignore this check."
+    "Nothing is left at `{path}`, so it was deleted without {manager}, which goes on offering upgrades for it. If you do not want it back, install it again and then remove it with `{command}`, which fails while its binaries are missing. If you only moved it, ignore this check."
+    "Nothing is left at `{path}`, so it was deleted without {manager}, which goes on offering upgrades for it. If you do not want it back, clear the record with `{command}`. If you only moved it, ignore this check."
+    "macOS blocked reading {path}; grant Full Disk Access to the vigia binary to evaluate it"
+    "{path} resolves outside the home directory"
+    "{path} is larger than 1 MiB"
+    "cannot resolve {path}"
+    "contains {value}"
+    "{version} in {manager}, the app has updated itself since"
+    "{version}, the app has updated itself since"
+    "OpenCode {version} is too old: vigia needs version {oldest} or later (`opencode upgrade`)"
+    "{program} not found; install {name}"
+    "found {count} components; scanning for known vulnerabilities"
+    "{count} input"
+    "{count} cached"
+    "{count} cache writes"
+    "{count} output"
+    "{count} searches"
+]

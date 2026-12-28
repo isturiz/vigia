@@ -1,0 +1,655 @@
+/// What the user can do, and what the views list.
+namespace vigia.desktop
+
+/// How long a banner stays up, in milliseconds.
+const BANNER_FOR: u64 = 8000
+/// How long an element says that it was copied.
+const COPIED_FOR: u64 = 1600
+/// Key of the button that copies the selection for an AI chat.
+const CHAT: str = "chat"
+/// What the app says when the service is not there.
+const NOT_RUNNING: str = "The vigia service is not running."
+
+/// Whether actions reach the service. A scene has nobody to ask, but it looks like the
+/// connected app unless it shows the service stopped.
+fn State.can_act(s: State) -> bool { s.connected || (s.fixture && s.connection is .Online) }
+
+fn State.ask(mut s: State, move request: Request) { if s.connected { s.deeds.push(.Ask(move request)) } }
+
+fn State.refresh(mut s: State) { s.ask(.Refresh) }
+
+fn State.t(s: State, key: str) -> str { s.speech.t(key) }
+fn State.f(s: State, key: str, args: [(str, str)]) -> str { s.speech.f(key, args) }
+fn State.n(s: State, base: str, count: u64) -> str { s.speech.n(base, count) }
+fn State.told(s: State, words: str) -> str { s.speech.told(words) }
+
+fn State.notify(mut s: State, text: str, tone: Tone) {
+    s.banner_turn += 1
+    s.banner = .Some(Banner { text: text.clone(), tone })
+    s.deeds.push(.Later { ms: BANNER_FOR, msg: .BannerOver(s.banner_turn) })
+}
+
+/// Copies `words` and lets the element `key` say so for a moment.
+fn State.copy_words(mut s: State, key: str, words: str) {
+    s.copied_turn += 1
+    s.copied = .Some(key.clone())
+    s.deeds.push(.Copy(words.clone()))
+    s.deeds.push(.Later { ms: COPIED_FOR, msg: .CopiedOver(s.copied_turn) })
+}
+
+fn State.just_copied(s: State, key: str) -> bool { if s.copied is .Some(k) { k == key } else { false } }
+
+/// Copies what is selected as text for an AI chat, which is any the user likes: vigia only
+/// fills the clipboard.
+fn State.chat_about(mut s: State, selection: Selection) {
+    if s.brief(selection) is .Some(words) { s.copy_brief(CHAT, words) }
+}
+
+/// The same for one vulnerability of a component; `key` is the element pressed.
+fn State.chat_about_vulnerability(mut s: State, key: str, component: str, id: str) {
+    let .Some(f) = s.finding(component) else { return }
+    if vigia.brief_vulnerability(f, id) is .Some(text) { s.copy_brief(key, text) }
+}
+
+priv fn State.copy_brief(mut s: State, key: str, words: str) {
+    s.context = .None
+    s.copy_words(key, words)
+    let said = s.t("Copied. Paste it in Claude or any other AI chat, and add your question.")
+    s.notify(said, .Info)
+}
+
+/// What vigia knows about a selection, as text for an AI chat. A past run and an ignored
+/// risk that no longer applies have nothing to ask about.
+priv fn State.brief(s: State, selection: Selection) -> Option<str> {
+    if s.component_of(selection) is .Some(key) {
+        return if s.finding(key) is .Some(f) { .Some(vigia.brief_component(f)) } else { .None }
+    }
+    match selection {
+        .Check(id) => if s.check(id) is .Some(c) { .Some(vigia.brief_check(c)) } else { .None }
+        .Ignored { component, finding } => if s.ignored_entry(component, finding) is .Some(i) {
+            if i.subject is .Some(.Check(check)) { .Some(vigia.brief_ignored_check(check)) } else { .None }
+        } else { .None }
+        _ => .None
+    }
+}
+
+fn State.finding(s: State, key: str) -> Option<vigia.Finding> {
+    if s.data is .Some(d) { for f in d.findings { if f.key == key { return .Some(f.clone()) } } }
+    .None
+}
+
+fn State.check(s: State, id: str) -> Option<vigia.CheckResult> {
+    if s.data is .Some(d) { for c in d.checks { if c.check.id == id { return .Some(c.clone()) } } }
+    .None
+}
+
+fn State.ignored_entry(s: State, component: str, finding: str) -> Option<vigia.Ignored> {
+    if s.data is .Some(d) {
+        for i in d.ignored { if i.entry.component == component && i.entry.finding == finding { return .Some(i.clone()) } }
+    }
+    .None
+}
+
+fn State.past_run(s: State, id: i64) -> Option<vigia.RunSummary> {
+    for r in s.runs { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+// --- Navigation ----------------------------------------------------------------------------
+
+/// Shows a view. What was selected stays when the view lists it; otherwise its first row
+/// takes over, so the detail never shows something out of sight.
+fn State.select_tab(mut s: State, tab: Tab) {
+    s.page = .Findings
+    s.marked = .None
+    s.tab = tab
+    s.keep_selection_in_sight()
+}
+
+/// Shows the page of a run, as far as the history knows about it already.
+fn State.follow_run(mut s: State, id: i64) {
+    s.select_tab(.Runs)
+    if s.past_run(id).is_some() { s.select(.Run(id)) }
+}
+
+/// What npm installed globally, besides what comes with Node.
+fn State.global_node_packages(s: State) -> Vec<str> {
+    let names: Vec<str> = []
+    if s.data is .Some(d) {
+        for f in d.findings {
+            if f.component.source == "npm" && f.component.name != "npm" && f.component.name != "corepack" { names.push(f.component.name.clone()) }
+        }
+    }
+    names
+}
+
+/// What a component is called, when it is known.
+fn State.name_of(s: State, key: str) -> str { if s.finding(key) is .Some(f) { f.component.display_name() } else { key.clone() } }
+
+/// Shows something that needs attention among the rest of what does, whatever was being
+/// filtered.
+fn State.open_in_attention(mut s: State, about: Selection) {
+    s.search = ""
+    s.origin = .None
+    s.select_tab(.Attention)
+    s.select(about)
+}
+
+fn State.filter_origin(mut s: State, origin: Option<Origin>) {
+    s.origin = origin
+    s.keep_selection_in_sight()
+}
+
+fn State.filter_components(mut s: State, filter: ComponentFilter) {
+    s.filter = filter
+    s.keep_selection_in_sight()
+}
+
+/// What a row stands for.
+fn State.selection_of(s: State, row: Row) -> Selection {
+    if row is .Run(i) { return .Run(s.runs[i].id) }
+    let .Some(d) = s.data else { return .Run(0) }
+    match row {
+        .Finding(i) => .Component(d.findings[i].key.clone())
+        .Check(i) => .Check(d.checks[i].check.id.clone())
+        .Ignored(i) => .Ignored { component: d.ignored[i].entry.component.clone(), finding: d.ignored[i].entry.finding.clone() }
+        .Run(_) => .Run(0)
+    }
+}
+
+fn State.visible(s: State) -> Vec<Selection> {
+    let rows: Vec<Selection> = []
+    for g in s.groups() { for row in g.rows { rows.push(s.selection_of(row)) } }
+    rows
+}
+
+priv fn position(rows: Vec<Selection>, of: Option<Selection>) -> Option<u64> {
+    if of is .Some(wanted) { for i in 0..rows.len() { if rows[i] == wanted { return .Some(i) } } }
+    .None
+}
+
+fn State.keep_selection_in_sight(mut s: State) {
+    let rows = s.visible()
+    if position(rows, s.selected).is_some() { return }
+    if rows.is_empty() { s.deselect() } else { s.select(rows[0]) }
+}
+
+/// Selects the row after the selected one (or the one before the last), for when the
+/// selected one is about to leave the list.
+fn State.select_neighbour(mut s: State) {
+    let rows = s.visible()
+    let .Some(at) = position(rows, s.selected) else { return }
+    if at + 1 < rows.len() { s.select(rows[at + 1]) } else if at > 0 { s.select(rows[at - 1]) } else { s.deselect() }
+}
+
+priv fn State.deselect(mut s: State) {
+    s.selected = .None
+    s.accepting = .None
+    s.detail = .None
+    s.detail_loading = false
+}
+
+fn State.select(mut s: State, selection: Selection) {
+    if s.selected is .Some(now) { if now == selection { return } }
+    s.accepting = .None
+    s.marked = .None
+    s.detail = .None
+    s.detail_loading = false
+    if s.component_of(selection) is .Some(key) {
+        s.detail_loading = s.connected
+        s.ask(.Detail(key.clone()))
+    }
+    s.selected = .Some(selection.clone())
+}
+
+/// The component whose page a selection shows. A check has a page of its own; a verdict or
+/// a vulnerability is part of its component's.
+fn State.component_of(s: State, selection: Selection) -> Option<str> {
+    match selection {
+        .Component(key) => .Some(key.clone())
+        .Ignored { component, finding } => if s.ignored_entry(component, finding) is .Some(i) {
+            if i.subject is .Some(.Verdict) | .Some(.Vulnerability(_)) { .Some(component.clone()) } else { .None }
+        } else { .None }
+        _ => .None
+    }
+}
+
+/// The component whose page is on show.
+fn State.shown_component(s: State) -> Option<str> { if s.selected is .Some(it) { s.component_of(it) } else { .None } }
+
+/// Puts the keyboard in the filter of the list, or in the search of the settings.
+fn State.focus_search(mut s: State) {
+    if s.page is .Settings {
+        s.close_menus()
+        s.deeds.push(.Focus(.SettingsSearch))
+        return
+    }
+    if s.tab is .Overview | .Runs { s.select_tab(.Components) }
+    s.deeds.push(.Focus(.Search))
+}
+
+/// Closes the innermost thing open.
+fn State.dismiss(mut s: State) {
+    if s.marked.is_some() { s.marked = .None }
+    else if s.shortcuts_open { s.shortcuts_open = false }
+    else if s.confirming.is_some() { s.confirming = .None }
+    else if s.context.is_some() { s.context = .None }
+    else if s.accepting.is_some() { s.accepting = .None }
+    else if s.menu.is_some() { s.close_menus() }
+    else if s.page is .Settings && s.settings_search != "" { s.settings_search = "" }
+    else if s.page is .Settings && !s.typing { s.close_settings() }
+    else if s.page is .Findings && s.search != "" { s.search = "" }
+    else if s.typing { s.deeds.push(.Unfocus) }
+}
+
+/// Rows of the current view, in groups, in display order. The search field filters every
+/// view but Runs; the origin filter, those with findings.
+fn State.groups(s: State) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    let .Some(d) = s.data else {
+        if s.tab is .Runs { s.add_runs(mut groups) }
+        return groups
+    }
+    match s.tab {
+        .Overview => {}
+        .Attention => {
+            by_verdict(d, s.filtered_findings(s.attention()), false, mut groups)
+            by_concern(d, s.filtered_checks(s.failing_checks()), mut groups)
+        }
+        .Fixed => {
+            by_verdict(d, s.filtered_findings(s.fixed_components()), true, mut groups)
+            by_concern(d, s.filtered_checks(s.fixed_checks()), mut groups)
+        }
+        .Ignored => by_subject(d, s.filtered_ignored(), mut groups)
+        .Components => by_source(d, s.components(), mut groups)
+        .Configuration => by_concern(d, s.filtered_checks(s.all_checks()), mut groups)
+        .Runs => s.add_runs(mut groups)
+    }
+    groups
+}
+
+priv fn State.add_runs(s: State, mut groups: Vec<Group>) {
+    if s.runs.is_empty() { return }
+    let rows: Vec<Row> = []
+    for i in 0..s.runs.len() { rows.push(.Run(i)) }
+    groups.push(Group { title: "Recent runs", rows: move rows })
+}
+
+/// Moves the selection through the list.
+fn State.move_selection(mut s: State, down: bool) {
+    let rows = s.visible()
+    if rows.is_empty() { return }
+    let last = rows.len() - 1
+    let next = match position(rows, s.selected) {
+        .Some(at) => if down { std.num.min<u64>(at + 1, last) } else if at > 0 { at - 1 } else { 0 }
+        .None => if down { 0 } else { last }
+    }
+    s.select(rows[next])
+    s.deeds.push(.Reveal(rows[next].key()))
+}
+
+priv fn State.query(s: State) -> str { s.search.trim().lower() }
+
+priv fn State.shows_origin(s: State, origin: Origin) -> bool { if s.origin is .Some(wanted) { wanted == origin } else { true } }
+
+priv fn State.matches_finding(s: State, f: vigia.Finding) -> bool {
+    let query = s.query()
+    query == "" || f.key.lower().contains(query) || (if f.component.description is .Some(d) { d.lower().contains(query) } else { false })
+}
+
+priv fn State.filtered_findings(s: State, found: Vec<u64>) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    if s.data is .Some(d) {
+        for i in found { if s.shows_origin(origin_of_finding(d.findings[i])) && s.matches_finding(d.findings[i]) { kept.push(i) } }
+    }
+    kept
+}
+
+priv fn State.filtered_ignored(s: State) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    let query = s.query()
+    let .Some(d) = s.data else { return kept }
+    for at in 0..d.ignored.len() {
+        let i = d.ignored[at]
+        if !s.shows_origin(origin_of_ignored(i)) { continue }
+        let problem = if i.subject is .Some(.Check(check)) { check.problem.clone() } else { "" }
+        let e = i.entry
+        if e.component.lower().contains(query) || e.finding.lower().contains(query) || e.reason.lower().contains(query) || problem.lower().contains(query) { kept.push(at) }
+    }
+    kept
+}
+
+priv fn State.filtered_checks(s: State, checks: Vec<u64>) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    let query = s.query()
+    let .Some(d) = s.data else { return kept }
+    for i in checks {
+        let c = d.checks[i]
+        if !s.shows_origin(origin_of_check(c.check.origin)) { continue }
+        if query == "" || c.check.id.lower().contains(query) || c.check.title.lower().contains(query) || s.headline(c.check, c.status).lower().contains(query) { kept.push(i) }
+    }
+    kept
+}
+
+// --- What needs attention ------------------------------------------------------------------
+
+/// Sorts places by what `less` says of two of them.
+priv fn sorted(move places: Vec<u64>, less: |u64, u64| -> bool) -> Vec<u64> {
+    // Insertion: the lists are short and it keeps the order of what is equal.
+    for i in 1..places.len() {
+        let at = i
+        while at > 0 && less(places[at], places[at - 1]) {
+            let moved = places[at]
+            places[at] = places[at - 1]
+            places[at - 1] = moved
+            at -= 1
+        }
+    }
+    places
+}
+
+priv fn all_places(n: u64) -> Vec<u64> {
+    let places: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { places.push(i) }
+    places
+}
+
+priv fn urgency(f: vigia.Finding) -> (u64, u64) {
+    if f.assessment is .Some(a) { if f.is_current() { return (a.verdict.rank(), 9 - risk_rank(a.risk)) } }
+    (3, 0)
+}
+
+fn risk_rank(r: vigia.Risk) -> u64 {
+    match r { .None => 0, .Low => 1, .Medium => 2, .High => 3, .Critical => 4 }
+}
+
+/// Actionable findings the user did not ignore, most urgent first.
+fn State.attention(s: State) -> Vec<u64> {
+    let .Some(d) = s.data else { return [] }
+    let found: Vec<u64> = []
+    for i in 0..d.findings.len() { if d.findings[i].needs_attention() { found.push(i) } }
+    sorted(move found, |a, b| {
+        let (x, y) = (urgency(d.findings[a]), urgency(d.findings[b]))
+        x < y || (x == y && d.findings[a].key < d.findings[b].key)
+    })
+}
+
+/// Failing checks, riskiest first. Checks that could not be evaluated are listed under
+/// Checks, not here: there is nothing to act on.
+fn State.failing_checks(s: State) -> Vec<u64> {
+    let .Some(d) = s.data else { return [] }
+    let found: Vec<u64> = []
+    for i in 0..d.checks.len() { if d.checks[i].status is .Fail { found.push(i) } }
+    sorted(move found, |a, b| {
+        let (x, y) = (risk_rank(d.checks[a].check.severity), risk_rank(d.checks[b].check.severity))
+        x > y || (x == y && d.checks[a].check.title < d.checks[b].check.title)
+    })
+}
+
+/// Everything that needs attention: the Attention view, the window's title.
+fn State.attention_count(s: State) -> u64 { s.attention().len() + s.failing_checks().len() }
+
+priv fn fixed_at(f: vigia.Finding) -> str { if f.fixed is .Some(a) { a.assessed_at.clone() } else { "" } }
+priv fn resolved_at(c: vigia.CheckResult) -> str { if c.resolved is .Some(r) { r.at.clone() } else { "" } }
+
+/// Components upgraded past a version that called for action, the latest first.
+fn State.fixed_components(s: State) -> Vec<u64> {
+    let .Some(d) = s.data else { return [] }
+    let found: Vec<u64> = []
+    for i in 0..d.findings.len() { if d.findings[i].fixed.is_some() { found.push(i) } }
+    sorted(move found, |a, b| {
+        let (x, y) = (fixed_at(d.findings[a]), fixed_at(d.findings[b]))
+        x > y || (x == y && d.findings[a].key < d.findings[b].key)
+    })
+}
+
+/// Checks that pass after having failed, the latest first.
+fn State.fixed_checks(s: State) -> Vec<u64> {
+    let .Some(d) = s.data else { return [] }
+    let found: Vec<u64> = []
+    for i in 0..d.checks.len() { if d.checks[i].resolved.is_some() { found.push(i) } }
+    sorted(move found, |a, b| {
+        let (x, y) = (resolved_at(d.checks[a]), resolved_at(d.checks[b]))
+        x > y || (x == y && d.checks[a].check.title < d.checks[b].check.title)
+    })
+}
+
+/// Components whose verdict is about the version installed now.
+fn State.analyzed_count(s: State) -> u64 {
+    let n: u64 = 0
+    if s.data is .Some(d) { for f in d.findings { if f.verdict().is_some() { n += 1 } } }
+    n
+}
+
+/// How many rows a view has before any filter; `None` for the run history.
+fn State.count(s: State, tab: Tab) -> Option<u64> {
+    let .Some(d) = s.data else { return .None }
+    match tab {
+        .Attention => .Some(s.attention_count())
+        .Fixed => .Some(s.fixed_components().len() + s.fixed_checks().len())
+        .Ignored => .Some(d.ignored.len())
+        .Components => .Some(d.findings.len())
+        .Configuration => .Some(d.checks.len())
+        .Overview | .Runs => .None
+    }
+}
+
+priv fn status_rank(c: vigia.CheckStatus) -> u64 { match c { .Fail => 0, .Unknown => 1, .Pass => 2 } }
+
+fn State.all_checks(s: State) -> Vec<u64> {
+    let .Some(d) = s.data else { return [] }
+    sorted(all_places(d.checks.len()), |a, b| {
+        let p = (status_rank(d.checks[a].status), 9 - risk_rank(d.checks[a].check.severity))
+        let q = (status_rank(d.checks[b].status), 9 - risk_rank(d.checks[b].check.severity))
+        p < q || (p == q && d.checks[a].check.title < d.checks[b].check.title)
+    })
+}
+
+/// Components that pass the search and the filter, most urgent first.
+fn State.components(s: State) -> Vec<u64> {
+    let .Some(d) = s.data else { return [] }
+    let found: Vec<u64> = []
+    for i in 0..d.findings.len() { if s.filter.keeps(d.findings[i]) && s.matches_finding(d.findings[i]) { found.push(i) } }
+    sorted(move found, |a, b| {
+        let (x, y) = (urgency(d.findings[a]).0, urgency(d.findings[b]).0)
+        x < y || (x == y && d.findings[a].key < d.findings[b].key)
+    })
+}
+
+// --- Groups --------------------------------------------------------------------------------
+
+const CONCERNS: [vigia.Concern; 8] = [.Vulnerabilities, .Regressions, .Privacy, .SupplyChain, .Updates, .Network, .Records, .Other]
+
+/// Checks under one group per concern, in concern order.
+priv fn by_concern(d: vigia.FindingsResponse, checks: Vec<u64>, mut groups: Vec<Group>) {
+    for concern in CONCERNS {
+        let rows: Vec<Row> = []
+        for i in checks { if d.checks[i].check.category.concern() == concern { rows.push(.Check(i)) } }
+        if !rows.is_empty() { groups.push(Group { title: concern.title(), rows: move rows }) }
+    }
+}
+
+/// Components under one group per concern of their assessment, or of the one that was fixed.
+priv fn by_verdict(d: vigia.FindingsResponse, findings: Vec<u64>, fixed: bool, mut groups: Vec<Group>) {
+    let wanted: [vigia.Concern; 2] = [.Vulnerabilities, .Regressions]
+    for concern in wanted {
+        let rows: Vec<Row> = []
+        for i in findings {
+            let f = d.findings[i]
+            let verdict: Option<vigia.Verdict> = if !fixed { f.verdict() } else if f.fixed is .Some(a) { .Some(a.verdict) } else { .None }
+            if verdict is .Some(v) { if v.concern() == concern { rows.push(.Finding(i)) } }
+        }
+        if !rows.is_empty() { groups.push(Group { title: concern.title(), rows: move rows }) }
+    }
+}
+
+/// Accepted risks by what they hide; the ones that hide nothing go last.
+priv fn by_subject(d: vigia.FindingsResponse, ignored: Vec<u64>, mut groups: Vec<Group>) {
+    for group in ["Components", "Vulnerabilities", "Checks", "No longer apply"] {
+        let rows: Vec<Row> = []
+        for i in ignored {
+            let title = match d.ignored[i].subject {
+                .Some(.Verdict) => "Components"
+                .Some(.Vulnerability(_)) => "Vulnerabilities"
+                .Some(.Check(_)) => "Checks"
+                .None => "No longer apply"
+            }
+            if title == group { rows.push(.Ignored(i)) }
+        }
+        if !rows.is_empty() { groups.push(Group { title: group.clone(), rows: move rows }) }
+    }
+}
+
+/// The inventory sources and what a group of them is called, in the order the Components
+/// view shows them.
+const SOURCES: [(str, str); 10] = [
+    ("brew", "Homebrew formulae"), ("cask", "Homebrew casks"), ("app", "Applications"), ("npm", "npm"), ("pnpm", "pnpm")
+    ("bun", "Bun"), ("uv", "uv tools"), ("pipx", "pipx"), ("cargo", "Cargo"), ("manual", "Watched by hand")
+]
+
+priv fn has_title(source: str) -> bool {
+    for (name, _) in SOURCES { if name == source { return true } }
+    false
+}
+
+/// Components under one group per source, keeping their order within a group.
+priv fn by_source(d: vigia.FindingsResponse, findings: Vec<u64>, mut groups: Vec<Group>) {
+    for (source, title) in SOURCES {
+        let rows: Vec<Row> = []
+        for i in findings { if d.findings[i].component.source == source { rows.push(.Finding(i)) } }
+        if !rows.is_empty() { groups.push(Group { title: title.clone(), rows: move rows }) }
+    }
+    // A source newer than this app, under its own name.
+    let others: Vec<str> = []
+    for i in findings {
+        let source = d.findings[i].component.source.clone()
+        if !has_title(source) && !others.contains(source) { others.push(move source) }
+    }
+    others.sort()
+    for source in others {
+        let rows: Vec<Row> = []
+        for i in findings { if d.findings[i].component.source == source { rows.push(.Finding(i)) } }
+        groups.push(Group { title: source.clone(), rows: move rows })
+    }
+}
+
+// --- Runs ----------------------------------------------------------------------------------
+
+fn State.running(s: State) -> bool { s.run.is_some() || (if s.health is .Some(h) { h.active_run.is_some() } else { false }) }
+
+/// Id of the run in progress, once the service has given it one.
+fn State.active_run_id(s: State) -> Option<i64> {
+    if s.run is .Some(r) { if r.id != 0 { return .Some(r.id) } }
+    if s.health is .Some(h) { h.active_run } else { .None }
+}
+
+/// The language the first analyses take from the interface. None when they stay in the one
+/// vigia comes with, or when the user has seen the settings and left them so.
+fn State.first_language(s: State) -> Option<str> {
+    if s.speech.language != "en" && s.settings.is_none() { .Some(s.speech.language.clone()) } else { .None }
+}
+
+fn State.start_first_run(mut s: State) {
+    match s.first_language() {
+        .Some(language) => s.begin_run(.FirstRun(language))
+        .None => s.start_run(vigia.RunRequest {})
+    }
+}
+
+fn State.start_run(mut s: State, move request: vigia.RunRequest) { s.begin_run(.Run(move request)) }
+
+priv fn State.begin_run(mut s: State, move request: Request) {
+    if s.running() || (!s.connected && !s.fixture) { return }
+    s.run = .Some(RunView { message: "starting" })
+    s.ask(move request)
+}
+
+fn State.cancel_run(mut s: State) {
+    let .Some(id) = s.active_run_id() else { return }
+    if s.cancelling { return }
+    s.cancelling = true
+    if s.run is .Some(run) { s.run = .Some(RunView { message: "stopping", ..run.clone() }) }
+    s.ask(.Cancel(id))
+}
+
+fn State.reanalyze(mut s: State, key: str) {
+    s.context = .None
+    s.start_run(vigia.RunRequest { only: [key.clone()], force: true })
+}
+
+// --- Accepting risks and ignoring checks ---------------------------------------------------
+
+fn State.begin_accept(mut s: State, component: str, finding: str) {
+    s.context = .None
+    s.reason = ""
+    s.accepting = .Some(Accepting { component: component.clone(), finding: finding.clone() })
+    s.deeds.push(.Focus(.Reason))
+}
+
+/// Ignore a check: it stops being evaluated, with the reason on record.
+fn State.begin_ignore(mut s: State, id: str) {
+    let .Some(c) = s.check(id) else { return }
+    let component = if c.check.origin is .Agent { component } { component.clone() } else { "builtin" }
+    s.begin_accept(component, id)
+}
+
+/// Ignore a component's verdict until its version, verdict or vulnerabilities change.
+fn State.begin_ignore_verdict(mut s: State, component: str) { s.begin_accept(component, vigia.CURRENT_VERDICT) }
+
+fn State.is_accepting(s: State, component: str, finding: str) -> bool {
+    if s.accepting is .Some(a) { a.component == component && a.finding == finding } else { false }
+}
+
+/// Takes an accepted risk back.
+fn State.stop_ignoring(mut s: State, component: str, finding: str) {
+    s.context = .None
+    if s.restoring { return }
+    s.restoring = s.connected
+    s.ask(.Unaccept { component: component.clone(), finding: finding.clone() })
+}
+
+/// Fills the reason in with a common one, ready to send or to edit.
+fn State.suggest_reason(mut s: State, reason: str) {
+    s.reason = reason.clone()
+    s.deeds.push(.Focus(.Reason))
+}
+
+fn State.confirm_accept(mut s: State) {
+    let .Some(a) = s.accepting.clone() else { return }
+    let reason = s.reason.trim()
+    if reason == "" {
+        let said = s.t("Write a reason first: it is what you will read later.")
+        s.notify(said, .Error)
+        return
+    }
+    s.ask(.Accept(vigia.AcceptEntry { component: a.component, finding: a.finding, reason }))
+    s.accepting = .None
+}
+
+// --- Fixes ---------------------------------------------------------------------------------
+
+/// Applies a fix, after confirmation when the preference asks for it.
+fn State.request_fix(mut s: State, id: str) {
+    s.context = .None
+    if s.prefs.confirm_fixes { s.confirming = .Some(id.clone()) } else { s.apply_fix(id) }
+}
+
+fn State.confirm_fix(mut s: State) {
+    if s.confirming.clone() is .Some(id) {
+        s.confirming = .None
+        s.apply_fix(id)
+    }
+}
+
+priv fn State.apply_fix(mut s: State, id: str) {
+    if s.fixing.is_some() { return }
+    s.fixing = .Some(id.clone())
+    s.ask(.Fix(id.clone()))
+}
+
+fn State.recheck(mut s: State) {
+    s.context = .None
+    if s.rechecking { return }
+    s.rechecking = s.connected
+    s.ask(.RefreshChecks)
+}

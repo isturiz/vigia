@@ -1,0 +1,166 @@
+/// How to upgrade a component the way it was installed.
+namespace vigia
+
+/// What gets the new version of something, from the way it was installed here.
+@derive(Eq, Show)
+pub enum UpgradeWay {
+    /// Running a command.
+    Command(str)
+    /// The App Store.
+    AppStore
+    /// The app itself, which looks for updates.
+    InApp
+    /// A macOS update.
+    MacOs
+}
+
+/// The command, when there is one to run.
+pub fn UpgradeWay.command(w: UpgradeWay) -> Option<str> { if w is .Command(line) { .Some(line.clone()) } else { .None } }
+
+/// How to upgrade it, to `target` when the way it was installed lets choose. `None` when
+/// there is nothing newer or no way is known.
+///
+/// `target` comes from the analysis, which reads pages anyone can write, and the result is
+/// for the user to run: only something shaped like a version gets in.
+pub fn Component.upgrade_way(c: Component, target: Option<str>) -> Option<UpgradeWay> {
+    if c.is_missing() { return .None }
+    if c.attributes.lookup(INSTALLED_BY) is .Some(by) {
+        let name = c.attributes.lookup(INSTALLED_AS)?
+        return c.managed(by, name, target.clone()?)
+    }
+    if c.source == "app" {
+        if target.is_none() { return .None }
+        if c.attributes.lookup("distribution") == .Some("app-store") { return .Some(.AppStore) }
+        return if c.attributes.lookup("updater") == .Some("sparkle") { .Some(.InApp) } else { .None }
+    }
+    // Homebrew refuses to install what it disabled, new versions included.
+    if !c.is_outdated() || c.attributes.contains(DISABLED) { return .None }
+    let line = package_command(c.source, c.name)?
+    // It also refuses to upgrade what is pinned.
+    .Some(.Command(if c.attributes.contains("pinned") { "brew unpin ${c.name} && $line" } else { line }))
+}
+
+priv fn Component.managed(c: Component, by: str, name: str, target: str) -> Option<UpgradeWay> {
+    if by == "macos" { return .Some(.MacOs) }
+    let to = safe_version(target)?
+    if !is_name(name) { return .None }
+    let line = match by {
+        "fnm" => "fnm install $to && fnm default $to"
+        "nvm" => if safe_version(c.version) is .Some(now) {
+            "nvm install --reinstall-packages-from=$now $to && nvm alias default $to"
+        } else {
+            "nvm install $to && nvm alias default $to"
+        }
+        "volta" => "volta install $name@$to"
+        "mise" => "mise use --global --pin $name@$to"
+        "asdf" => "asdf install $name $to && asdf set -u $name $to"
+        "bob" => "bob use $to"
+        // A channel moves on its own; a version stays where it is.
+        "rustup" => if std.text.is_ascii_digit(name.byte(0)) { "rustup toolchain install $to && rustup default $to" } else { "rustup update $name" }
+        "rustup-self" => "rustup self update"
+        "claude" => "claude update"
+        "opencode" => "opencode upgrade"
+        "bun-self" => "bun upgrade"
+        "deno" => "deno upgrade"
+        "uv-self" => "uv self update"
+        _ => package_command(by, name)?
+    }
+    .Some(.Command(line))
+}
+
+/// What installed it, by its name, for what is watched by hand.
+pub fn Component.installed_by(c: Component) -> Option<str> {
+    let by = c.attributes.lookup(INSTALLED_BY)?
+    .Some(match by {
+        "volta" => "Volta"
+        "rustup-self" => "rustup"
+        "claude" | "opencode" | "bun-self" | "deno" | "uv-self" => "Its own installer"
+        "brew" | "cask" => "Homebrew"
+        "bun" => "Bun"
+        "macos" => "macOS"
+        _ => by.clone()
+    })
+}
+
+/// Whether what npm installed globally stays behind when this is upgraded: each version of
+/// Node has its own. nvm moves them and Volta keeps them apart.
+pub fn Component.leaves_global_packages(c: Component) -> bool {
+    let by = c.attributes.lookup(INSTALLED_BY) ?? ""
+    let named = c.attributes.lookup(INSTALLED_AS) ?? ""
+    (by == "fnm" || by == "mise" || by == "asdf") && (named == "node" || named == "nodejs")
+}
+
+/// The command that upgrades a package to the latest version its manager offers.
+priv fn package_command(manager: str, name: str) -> Option<str> {
+    if !is_name(name) { return .None }
+    match manager {
+        "brew" => .Some("brew upgrade $name")
+        "cask" => .Some("brew upgrade --cask $name")
+        "npm" => .Some("npm install --global $name@latest")
+        "pnpm" => .Some("pnpm add --global $name@latest")
+        "bun" => .Some("bun add --global $name@latest")
+        "uv" => .Some("uv tool upgrade $name")
+        "pipx" => .Some("pipx upgrade $name")
+        "cargo" => .Some("cargo install --locked $name")
+        _ => .None
+    }
+}
+
+/// `text` as a version to put in a command, without its `v`.
+priv fn safe_version(text: str) -> Option<str> {
+    let bare = if text.starts_with("v") { "${text[1..]}" } else { text.clone() }
+    if bare.is_empty() || bare.len() > 64 || !std.text.is_ascii_digit(bare.byte(0)) { return .None }
+    for i in 0..bare.len() {
+        let c = bare.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '+' || c == '_') { return .None }
+    }
+    .Some(bare)
+}
+
+/// Whether a shell takes `name` as one plain word that is not an option.
+priv fn is_name(name: str) -> bool {
+    if name.is_empty() || !(std.text.is_ascii_alnum(name.byte(0)) || name.byte(0) == '@') { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '@' || c == '/' || c == '.' || c == '-' || c == '+' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn sample(source: str, name: str, version: str, latest: Option<str>) -> Component {
+    Component {
+        source: source.clone(), name: name.clone(), ecosystem: .Other, version: version.clone(), latest_version: latest.clone(),
+        description: .None, homepage: .None, repository: .None, requested: true, location: .None, attributes: Map.new(),
+    }
+}
+
+priv fn command_of(c: Component, target: Option<str>) -> str { (c.upgrade_way(target) ?? .InApp).command() ?? "" }
+
+test "a package is upgraded with its own manager" {
+    assert command_of(sample("brew", "ffmpeg", "9.0", .Some("9.1")), .None) == "brew upgrade ffmpeg"
+    assert command_of(sample("npm", "@scope/x", "1", .Some("2")), .None) == "npm install --global @scope/x@latest"
+    assert sample("brew", "ffmpeg", "9.1", .Some("9.1")).upgrade_way(.None) == .None
+    let pinned = sample("brew", "node", "1", .Some("2"))
+    pinned.attributes.insert("pinned", "true")
+    assert command_of(pinned, .None) == "brew unpin node && brew upgrade node"
+    pinned.attributes.insert(DISABLED.clone(), "true")
+    assert pinned.upgrade_way(.None) == .None
+}
+
+test "a version from the analysis cannot smuggle a command" {
+    let node = sample("manual", "node", "v24.1.0", .None)
+    node.attributes.insert(INSTALLED_BY.clone(), "nvm")
+    node.attributes.insert(INSTALLED_AS.clone(), "node")
+    assert command_of(node, .Some("v24.2.0")) == "nvm install --reinstall-packages-from=24.1.0 24.2.0 && nvm alias default 24.2.0"
+    for bad in ["24; rm -rf ~", "$(id)", "latest", "", "-24", "24 25"] { assert node.upgrade_way(.Some(bad.clone())) == .None }
+    assert sample("brew", "--force", "1", .Some("2")).upgrade_way(.None) == .None
+}
+
+test "apps say who updates them" {
+    let app = sample("app", "com.example", "1", .None)
+    assert app.upgrade_way(.Some("2")) == .None
+    app.attributes.insert("updater", "sparkle")
+    assert app.upgrade_way(.Some("2")) == .Some(.InApp) && app.upgrade_way(.None) == .None
+    app.attributes.insert("distribution", "app-store")
+    assert app.upgrade_way(.Some("2")) == .Some(.AppStore)
+}

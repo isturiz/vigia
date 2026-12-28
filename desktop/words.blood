@@ -1,0 +1,177 @@
+/// What the engine says, in the language of the interface. The AI writes in the language of
+/// the analysis, so what comes from it stays as it is.
+namespace vigia.desktop
+
+/// A text of a check: vigia wrote it when the check is its own.
+fn State.told_check(s: State, check: vigia.ConfigCheck, words: str) -> str { if check.origin is .Builtin { s.told(words) } else { words.clone() } }
+
+/// What a check says in a status: the safe state, or the problem when it fails.
+fn State.headline(s: State, check: vigia.ConfigCheck, status: vigia.CheckStatus) -> str { s.told_check(check, check.headline(status)) }
+
+/// What a check wants to find.
+fn State.expected(s: State, expect: vigia.Expectation) -> str {
+    let values: Vec<str> = []
+    for v in expect.values { values.push(s.t(v)) }
+    let any = std.text.join(values, s.t(" or "))
+    let words = match expect.matcher {
+        .Exact => any
+        .Contains => s.f("Contains {values}", [("values", any)])
+        .Present => s.t("Any value")
+    }
+    if !expect.pass_if_missing { words } else if words == "" { s.t("Not set") } else { s.f("{words}, or not set", [("words", words)]) }
+}
+
+/// The key of a level of risk.
+fn risk_words(r: vigia.Risk) -> str {
+    match r {
+        .None => "no risk"
+        .Low => "low risk"
+        .Medium => "medium risk"
+        .High => "high risk"
+        .Critical => "critical risk"
+    }
+}
+
+/// Where the tokens of an analysis went.
+fn State.breakdown(s: State, usage: vigia.Usage) -> str {
+    let parts: Vec<str> = []
+    for part in usage.breakdown().split(", ") { parts.push(s.told(part)) }
+    std.text.join(parts, ", ")
+}
+
+priv fn State.ready_state(s: State, words: str) -> str { s.t(if words == "Installed" { "Installed [provider]" } else { words }) }
+
+/// That a provider works, and its version.
+fn State.ready_words(s: State, status: vigia.ProviderStatus) -> str {
+    let words = status.ready()
+    let pair = words.split_once(" · ") catch { NotFound {} => return s.ready_state(words) }
+    "${s.ready_state(pair.before)} · ${pair.after}"
+}
+
+/// A level of effort: the usual ones have a name, any other is its own.
+fn State.effort_words(s: State, level: str) -> str {
+    match level {
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => s.t("$level [effort]")
+        _ => level.clone()
+    }
+}
+
+/// What made an analysis: the model, its effort and who ran it.
+fn State.made_with(s: State, a: vigia.Assessment) -> str {
+    let provider: Option<str> = if a.provider is .Some(p) { .Some(p.name()) } else { .None }
+    match (a.effort, provider) {
+        (.Some(e), .Some(p)) => s.f("{model} ({effort} effort) via {provider}", [("model", a.model.clone()), ("effort", s.effort_words(e)), ("provider", p)])
+        (.Some(e), .None) => s.f("{model} ({effort} effort)", [("model", a.model.clone()), ("effort", s.effort_words(e))])
+        (.None, .Some(p)) => s.f("{model} via {provider}", [("model", a.model.clone()), ("provider", p)])
+        (.None, .None) => a.model.clone()
+    }
+}
+
+/// When a check was fixed, and by whom.
+fn State.resolution(s: State, r: vigia.Resolution) -> str {
+    let when = capitalize(s.ago(r.at))
+    match r.by {
+        .Some(.Vigia) => s.f("{when} with vigia", [("when", when)])
+        .Some(.Elsewhere) => s.f("{when} outside vigia", [("when", when)])
+        .None => when
+    }
+}
+
+/// What a check read. The value of a setting stays as it is written.
+fn State.observed(s: State, c: vigia.CheckResult) -> str {
+    if c.status is .Pass && !c.observed.contains(" ") { c.observed.clone() } else { capitalize(s.told(c.observed)) }
+}
+
+/// Starts a sentence, except with a name that has its own capitals (macOS).
+fn capitalize(words: str) -> str {
+    let first = words.split_whitespace()
+    if first.is_empty() { return words.clone() }
+    // Lowercasing changes a capital, wherever it is.
+    let head = std.text.decode_char(first[0], 0)
+    let rest = first[0][head.len..first[0].len()].clone()
+    if rest.lower() != rest { return words.clone() }
+    "${words[0..head.len].clone().upper()}${words[head.len..words.len()]}"
+}
+
+/// The title of a menu item as the window writes it: "Stop Run…" is "Stop run".
+fn State.in_sentence(s: State, title: str) -> str {
+    let plain = title.replace("…", "")
+    // Only English writes its menus with capitals.
+    if s.speech.language != "en" { return plain }
+    let pair = plain.split_once(" ") catch { NotFound {} => return plain }
+    "${pair.before} ${pair.after.lower()}"
+}
+
+/// The text without the backticks around code, for a line that only gives an idea.
+fn without_ticks(words: str) -> str {
+    let out = ""
+    for piece in inline_code(words) { out.push(piece.text) }
+    out
+}
+
+/// A stretch of text, which may be code.
+@derive(Eq, Show)
+struct Piece { text: str, code: bool = false }
+
+/// Tells apart what is between backticks. One without a pair stays as it is.
+fn inline_code(words: str) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let plain = ""
+    let at: u64 = 0
+    while at < words.len() {
+        let open = words.find_from("`", at) catch { NotFound {} => break }
+        let close = words.find_from("`", open + 1) catch { NotFound {} => break }
+        if close == open + 1 { break }
+        plain.push(words[at..open])
+        if plain != "" { pieces.push(Piece { text: plain.clone() }) }
+        plain = ""
+        pieces.push(Piece { text: words[open + 1..close].clone(), code: true })
+        at = close + 1
+    }
+    plain.push(words[at..words.len()])
+    if plain != "" { pieces.push(Piece { text: move plain }) }
+    pieces
+}
+
+// --- Time ----------------------------------------------------------------------------------
+
+priv fn instant(at: str) -> Option<std.time.Timestamp> { (try std.time.parse_rfc3339(at)).ok() }
+
+fn State.ago(s: State, at: str) -> str {
+    let then = instant(at) ?? s.now
+    let seconds = (s.now.ns - then.ns).div_floor(1_000_000_000)
+    if seconds < 60 { s.t("just now") }
+    else if seconds < 3600 { s.f("{count}m ago", [("count", "${seconds / 60}")]) }
+    else if seconds < 86_400 { s.f("{count}h ago", [("count", "${seconds / 3600}")]) }
+    else { s.f("{count}d ago", [("count", "${seconds / 86_400}")]) }
+}
+
+/// The day of the week and the time on this Mac.
+fn State.local(s: State, at: str) -> str {
+    let Some(then) = instant(at) else { return at.clone() }
+    let offset: i64 = 0
+    for (since, seconds) in s.zone.changes { if then.ns >= since { offset = seconds } }
+    let t = std.time.utc(std.time.Timestamp { ns: then.ns + offset * 1_000_000_000 })
+    "${s.t(std.time.format_civil(t, "%a"))} ${std.time.format_civil(t, "%H:%M")}"
+}
+
+/// How long something took.
+fn State.took(s: State, from_: str, to: str) -> str {
+    let (a, b) = (instant(from_) ?? s.now, instant(to) ?? s.now)
+    let seconds = std.num.max<i64>((b.ns - a.ns) / 1_000_000_000, 0)
+    if seconds < 60 { "$seconds s" } else { "${seconds / 60} min ${seconds % 60} s" }
+}
+
+/// The changes of the local time between a year ago and a month from now.
+fn local_zone(now: std.time.Timestamp) -> Zone needs { std.sys.Clock } {
+    let day: i64 = 86_400_000_000_000
+    let changes: Vec<(i64, i64)> = []
+    for d in 0..396u64 {
+        let at = std.time.Timestamp { ns: now.ns + (d.to_i64() - 366) * day }
+        let t = std.time.local(at) ?? std.time.utc(at)
+        let there = std.time.days_from_civil(t.date) * 86_400 + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64()
+        let offset = there - at.ns.div_floor(1_000_000_000)
+        if changes.is_empty() || changes[changes.len() - 1].1 != offset { changes.push((if d == 0 { std.i64.MIN } else { at.ns }, offset)) }
+    }
+    Zone { changes: move changes }
+}

@@ -1,0 +1,319 @@
+/// Any model OpenCode is connected to, through its CLI and the accounts it already has.
+/// vigia never reads those credentials.
+///
+/// Every command runs a private OpenCode server (`--standalone`) whose configuration is only
+/// [[vigia.opencode_config]]: none of the user's plugins, MCP servers, skills, instructions
+/// or project files, and an agent that may search the web and read public pages. The
+/// sessions are deleted afterwards.
+///
+/// OpenCode has no structured output, so the schema is part of the prompt, and an answer
+/// that does not match it goes back once to be corrected.
+namespace vigia
+
+/// The options vigia uses appeared with OpenCode 2.
+const OLDEST_OPENCODE: u64 = 2
+const HOW_TO_ANSWER: str = "Your last message must be one JSON object that matches this JSON Schema, and nothing else: no code fence and no words around it."
+
+/// Waiting for the catalog: OpenCode answers with what it remembers and then asks every
+/// vendor, so the first list is not the final one.
+const CATALOG_SECONDS: u64 = 20
+const CATALOG_AT_LEAST: u64 = 4_000_000_000
+const CATALOG_QUIET: u64 = 1_500_000_000
+
+/// Where OpenCode runs. Both directories are empty: it describes the one it runs in to the
+/// model, and the other takes the place of `~/.config/opencode`.
+@derive(Eq, Show)
+pub struct OpencodeDirs {
+    pub work: str
+    pub config: str
+}
+
+/// vigia's whole OpenCode configuration. The last rule that matches wins.
+pub fn opencode_config() -> str {
+    let rules: Vec<std.json.Value> = [opencode_rule("*", "*", "deny"), opencode_rule("websearch", "*", "allow"), opencode_rule("webfetch", "https://*", "allow")]
+    // OpenCode fetches pages from this machine: a hostile page must not be able to send it
+    // to the local network.
+    for host in ["localhost*", "*.local", "*.local/*", "*.local:*", "127.*", "0.*", "10.*", "169.254.*", "172.1?.*", "172.2?.*", "172.3?.*", "192.168.*", "[*", "*@*"] {
+        rules.push(opencode_rule("webfetch", "https://$host", "deny"))
+    }
+    let agent = json_object([
+        ("mode", json_text("primary")), ("description", json_text("Security analysis for vigia")),
+        ("system", json_text("You are a security analyst. Follow the instructions in the user's message.")), ("permissions", json_list(move rules)),
+    ])
+    json_object([
+        ("update", json_text("disable")), ("share", json_text("disabled")), ("snapshots", .Bool(false)), ("default_agent", json_text("vigia")),
+        ("agents", json_object([("vigia", agent)])),
+    ]).encode()
+}
+
+priv fn opencode_rule(action: str, resource: str, effect: str) -> std.json.Value {
+    json_object([("action", json_text(action)), ("resource", json_text(resource)), ("effect", json_text(effect))])
+}
+
+/// A process that sees vigia's configuration instead of the user's.
+priv fn opencode_exec(config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs, args: Vec<str>, seconds: u64) -> Exec needs { std.sys.Fs } fails { AnalyzeError } {
+    let command = try { tooling.exec(config.opencode, args, seconds)? } catch { _ => fail AnalyzeError.Process("${config.opencode} not found; install OpenCode") }
+    command.env = .Some(tooling.environment(tooling.env, [
+        ("OPENCODE_CONFIG_DIR", dirs.config.clone()), ("OPENCODE_CONFIG_CONTENT", opencode_config()), ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
+        ("OPENCODE_DISABLE_CLAUDE_CODE", "1"), ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
+    ]))
+    command.cwd = dirs.work.clone()
+    command
+}
+
+/// Hex digits nobody can guess.
+priv fn random_token() -> str needs { std.sys.Random } fails { AnalyzeError } {
+    let bytes = try { std.sys.Random.bytes(32)? } catch { _ => fail AnalyzeError.Process("no randomness") }
+    let hash = std.crypto.Sha256.new()
+    hash.update(bytes)
+    "${std.enc.hex_32(hash.finish())[..40]}"
+}
+
+pub fn opencode_analyze(job: Job, config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs) -> Analysis needs { System, Halt, std.Log, Cleanup } fails { Failure } {
+    // An id of vigia's choosing, so that the session can be deleted however the analysis
+    // ends: done, out of time or cancelled.
+    let session = try {
+        make_work_dir(dirs.work)?
+        make_work_dir(dirs.config)?
+        "ses_vigia${random_token()?}"
+    } catch { e => fail Failure { error: e } }
+    let model = config.model.trim()
+    if config.effort is .Some(effort) { model.push("#$effort") }
+    // Naming the session spares the model call that would do it.
+    let args: Vec<str> = ["run", "--standalone", "--format", "json", "--archived", "--agent", "vigia", "--model", model, "--title", "vigia: ${job.item.key}", "--session", session.clone()]
+    let deadline = std.sys.Clock.now() + config.timeout_minutes * 60 * SECOND
+    let used = Usage {}
+    let prompt = "$PROMPT\n$HOW_TO_ANSWER\n<schema>\n$OUTPUT_SCHEMA\n</schema>\n\n${agent_input(job, config.language)}"
+    let corrected = false
+    let result = loop {
+        let left = if deadline > std.sys.Clock.now() { (deadline - std.sys.Clock.now()) / SECOND + 1 } else { 1 }
+        let said = Transcript {}
+        let answer = try {
+            let command = opencode_exec(config, tooling, dirs, args, left)?
+            said.follow(command, prompt)?
+        }
+        used.add(said.usage)
+        if answer is .Err(e) {
+            if e is .Output(why) {
+                if !corrected {
+                    std.Log.debug("${job.item.key}: answer sent back: $why")
+                    corrected = true
+                    prompt = "That is not a valid answer: $why\n\n$HOW_TO_ANSWER Send the whole object again, corrected."
+                    continue
+                }
+            }
+        }
+        break answer
+    }
+    // Killed halfway, its private server takes a moment to notice.
+    if (try opencode_exec(config, tooling, dirs, ["session", "delete", "--standalone", session], 30)) is .Ok(delete) { Cleanup.later(delete, if result.is_ok() { 0 } else { 4 }) }
+    let usage: Option<Usage> = if used.is_empty() { .None } else { .Some(used) }
+    match result {
+        .Ok(output) => Analysis { output: output.clone(), model: .None, usage }
+        .Err(e) => fail Failure { error: e.clone(), usage }
+    }
+}
+
+/// What `opencode run --format json` printed, one event per line.
+struct Transcript {
+    /// The last message with text; earlier ones are remarks between tool calls.
+    message: str = ""
+    text: str = ""
+    usage: Usage = Usage {}
+    error: Option<str> = .None
+}
+
+/// Runs the command to its end, reading every line as it comes: what it used before running
+/// out of time is not lost.
+priv fn Transcript.follow(mut t: Transcript, command: Exec, prompt: str) -> AgentOutput needs { System, Halt } fails { AnalyzeError } {
+    let ended = try {
+        let session = Session.open(command)?
+        let read = try t.listen(mut session, prompt)
+        if read is .Err(e) {
+            session.kill()
+            fail e.clone()
+        }
+        session.end()?
+    } catch { e => fail AnalyzeError.Process(e.message()) }
+    if t.error is .Some(message) { fail AnalyzeError.Agent(message.clone()) }
+    if !ended.success() { fail AnalyzeError.Process(ended.failure()) }
+    parse_answer(t.text)?
+}
+
+priv fn Transcript.listen(mut t: Transcript, mut session: Session, prompt: str) needs { System, Halt } fails { ExecError } {
+    session.send(prompt)?
+    session.finish_input()
+    while session.line()? is .Some(line) { t.read(line) }
+}
+
+pub fn Transcript.read(mut t: Transcript, line: str) {
+    let event = std.json.Value.parse(line) ?? .Null
+    let part = event.get("part") ?? .Null
+    match json_str(event, "/type") ?? "" {
+        "text" => {
+            let message = json_str(part, "/messageID") ?? ""
+            if message != t.message {
+                t.message = message
+                t.text = ""
+            }
+            t.text.push(json_str(part, "/text") ?? "")
+        }
+        "step_finish" => {
+            let cost: Option<f64> = if part.get_view("cost") is .Some(v) { v.as_f64() } else { .None }
+            t.usage.add(Usage {
+                input: json_count(part, "/tokens/input"), cache_read: json_count(part, "/tokens/cache/read"), cache_write: json_count(part, "/tokens/cache/write"),
+                output: json_count(part, "/tokens/output") + json_count(part, "/tokens/reasoning"),
+                // Zero means a subscription, a free model or an unknown price.
+                cost_usd: if (cost ?? 0.0) > 0.0 { cost } else { .None },
+            })
+        }
+        "tool_use" => if json_str(part, "/tool") == .Some("websearch") { t.usage.web_searches += 1 }
+        "error" => {
+            let message = json_str(event, "/error/message") ?? "unknown error"
+            t.error = .Some(if message.contains("Web Search") { "OpenCode has no web search provider: ask it to search the web once and choose one" } else { head(message) })
+        }
+        _ => {}
+    }
+}
+
+pub fn opencode_status(config: AgentConfig, tooling: Tooling) -> ProviderStatus needs { System, Halt } {
+    let status = ProviderStatus.new(.Opencode)
+    let command = try { tooling.exec(config.opencode, ["--version"], 20)? } catch {
+        _ => {
+            status.error = .Some("${config.opencode} not found; install OpenCode")
+            return status
+        }
+    }
+    status.binary = .Some(command.program.clone())
+    if (try command.run()) is .Ok(ended) {
+        let words = ended.stdout.split_whitespace()
+        if !words.is_empty() {
+            let last = words[words.len() - 1].clone()
+            status.version = .Some(last.strip_prefix("v") ?? last)
+        }
+    }
+    let major = (try std.num.parse_u64((status.version ?? "").split(".")[0])).ok()
+    status.error = if major is .Some(m) {
+        if m >= OLDEST_OPENCODE { .None } else { .Some("OpenCode ${status.version ?? ""} is too old: vigia needs version $OLDEST_OPENCODE or later (`opencode upgrade`)") }
+    } else { .Some("could not read the version of OpenCode") }
+    status
+}
+
+/// Asks a program of this machine over plain HTTP.
+pub shareable service LocalHttp {
+    /// The body of a successful answer, or `None`.
+    fn get(url: str, user: str, password: str) -> Option<str>
+}
+
+pub layer LocalHttp.Live: LocalHttp needs { System, Network } {
+    fn get(url: str, user: str, password: str) -> Option<str> {
+        let config = http.ClientReactorConfig.default()
+        config.allow_http = true
+        config.allow_private_ips = true
+        provide { http.Client.Reactor(config) } {
+            let token = std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)
+            (try {
+                let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 5_000 }).with_header("Authorization", "Basic $token")?
+                http.Client.execute(request)?.filter_status_ok()?.text()?
+            }).ok()
+        }
+    }
+}
+
+/// The models of every account OpenCode has, with their effort levels (OpenCode calls them
+/// variants), which its `models` command leaves out.
+pub fn opencode_models(config: AgentConfig, tooling: Tooling, dirs: OpencodeDirs) -> Vec<ModelInfo> needs { System, Halt, LocalHttp } fails { AnalyzeError } {
+    make_work_dir(dirs.work)?
+    make_work_dir(dirs.config)?
+    let password = random_token()?
+    let command = opencode_exec(config, tooling, dirs, ["serve", "--stdio", "--port", "0"], CATALOG_SECONDS)?
+    if command.env is .Some(env) {
+        let with_password = env.clone()
+        with_password.push("OPENCODE_PASSWORD=$password")
+        command.env = .Some(with_password)
+    }
+    let models = try {
+        // It serves until its stdin closes, which ending the session does.
+        let server = Session.open(command)?
+        let listed = try catalog(mut server, password)
+        server.kill()
+        listed?
+    } catch {
+        ExecError.TimedOut { .. } => fail AnalyzeError.Process("OpenCode did not list its models")
+        e => fail AnalyzeError.Process(e.message())
+    }
+    if models.is_empty() { fail AnalyzeError.Process("OpenCode has no models: connect an account with `opencode auth login`") }
+    models
+}
+
+/// Polls the catalog until it stops changing.
+priv fn catalog(mut server: Session, password: str) -> Vec<ModelInfo> needs { System, Halt, LocalHttp } fails { ExecError } {
+    let started = std.sys.Clock.now()
+    let ready = std.json.Value.parse(server.line()? ?? "") ?? .Null
+    let url = json_str(ready, "/url") ?? fail ExecError.Io("OpenCode did not start")
+    let models: Vec<ModelInfo> = []
+    let first: Option<u64> = .None
+    let changed = started
+    loop {
+        if Halt.requested() { fail ExecError.Halted }
+        if LocalHttp.get("$url/api/model", "opencode", password) is .Some(body) {
+            let latest = parse_catalog(body)
+            if latest != models {
+                models = latest
+                changed = std.sys.Clock.now()
+            }
+            if !models.is_empty() && first.is_none() { first = .Some(std.sys.Clock.now()) }
+        }
+        let now = std.sys.Clock.now()
+        let seen = if first is .Some(at) { now - at >= CATALOG_AT_LEAST } else { false }
+        // Short of the limit, so that what there is gets returned.
+        if (seen && now - changed >= CATALOG_QUIET) || now - started + 2 * SECOND >= CATALOG_SECONDS * SECOND { return models }
+        pause(250_000_000)
+    }
+}
+
+@derive(std.Json)
+struct Catalog { data: Vec<CatalogModel> }
+
+@derive(std.Json)
+struct CatalogModel {
+    id: str
+    @std.Json(rename: "providerID") vendor: str
+    name: str
+    enabled: bool = true
+    status: str = ""
+    capabilities: CatalogAbilities
+    variants: Vec<CatalogVariant> = []
+}
+
+@derive(std.Json)
+struct CatalogAbilities { tools: bool }
+
+@derive(std.Json)
+struct CatalogVariant { id: str }
+
+/// The models that can do the job (it takes tools), grouped by vendor and in OpenCode's
+/// order, newest first, within each one.
+pub fn parse_catalog(body: str) -> Vec<ModelInfo> {
+    let listed = std.json.decode<Catalog>(body) ?? Catalog { data: [] }
+    listed.data.retain { m => m.enabled && m.capabilities.tools && m.status != "deprecated" }
+    listed.data.sort_by_key { m => m.vendor.clone() }
+    listed.data.map { m => ModelInfo { id: "${m.vendor}/${m.id}", name: m.name.clone(), description: vendor_name(m.vendor), efforts: m.variants.map { v => v.id.clone() } } }
+}
+
+/// OpenCode lists its models with the id of who offers them. The ones not here show their
+/// id, which says enough.
+priv fn vendor_name(id: str) -> str {
+    match id {
+        "anthropic" => "Anthropic"
+        "deepseek" => "DeepSeek"
+        "github-copilot" => "GitHub Copilot"
+        "google" => "Google"
+        "groq" => "Groq"
+        "openai" => "OpenAI"
+        "opencode" => "OpenCode"
+        "openrouter" => "OpenRouter"
+        "xai" => "xAI"
+        _ => id.clone()
+    }
+}

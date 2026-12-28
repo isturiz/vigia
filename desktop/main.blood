@@ -1,0 +1,66 @@
+/// `vigia-desktop`: the window. With `--scene`, a picture of it with made-up data.
+namespace vigia.desktop
+
+const USAGE: str = "usage: vigia-desktop [--scene NAME --out FILE.png [--size WxH] [--language en|es] [--dark]]\n       vigia-desktop --out FILE.png    what the service has now, without a window\n       vigia-desktop --scenes\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, vigia.Wire, std.tasks.PoolTasks, ui.WindowHost, Bridge, Alarm, ui.desktop.DesktopSys, ui.desktop.Host.Live, Bell.Window, std.os.Libc } {
+        let args: Vec<str> = []
+        loop { args.push((std.sys.Env.arg(args.len()) ?? break).clone()) }
+        if args.is_empty() { return run(.None) }
+        if args.contains("--scenes") {
+            for name in SCENES { let _ = try std.sys.Stdio.write_out("$name\n") }
+            return 0
+        }
+        let (name, out) = (after(args, "--scene"), after(args, "--out"))
+        if name == "" && out != "" { return run(.Some(out)) }
+        if name == "" || out == "" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let size = after(args, "--size")
+        let (w, h) = (1180.0f32, 760.0f32)
+        if (try size.split_once("x")) is .Ok(pair) {
+            w = (std.text.parse_u64(pair.before) ?? 1180).to_f32()
+            h = (std.text.parse_u64(pair.after) ?? 760).to_f32()
+        }
+        let language = after(args, "--language")
+        let Some(s) = scene(name, if language == "" { "en" } else { language }, args.contains("--dark")) else {
+            std.sys.Stdio.eprintln("there is no scene called $name")
+            return 2
+        }
+        if picture(move s, out, w, h) { 0 } else { 1 }
+    }
+}
+
+priv fn after(args: Vec<str>, name: str) -> str {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() } }
+    ""
+}
+
+/// Draws the window without showing it and saves what it looks like.
+priv fn picture(move s: State, path: str, w: f32, h: f32) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.open(w, h, "vigia", if s.theme.dark { .Dark } else { .Light }, .Headless {})
+    defer sh.close()
+    if !sh.is_open() { return false }
+    s.metrics = Metrics.of(sh)
+    let scene = ui.Scene.open<Msg>(4096, w, h)
+    scene.prefer(.Instant)
+    let kind = scene.step_host(s, mut sh)
+    for _ in 0..3 {
+        scene.invalidate()
+        kind = scene.step_host(s, mut sh)
+    }
+    let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), kind, false)
+    sh.screenshot(path)
+}
+
+/// The window itself, on the service of this user.
+priv fn run(picture: Option<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, vigia.Wire, std.tasks.Tasks, std.os.Libc, Desk, Bell } {
+    let Some(home) = set("HOME") else {
+        std.sys.Stdio.eprintln("vigia-desktop: HOME is not set")
+        return 1
+    }
+    let Some(socket) = default_socket() else { return 1 }
+    run_window(home, socket, picture)
+}

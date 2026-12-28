@@ -1,0 +1,33 @@
+/// The bridge to macOS (`mac/bridge_mac.m`), behind a service so that scenes and tests do
+/// without it.
+namespace vigia.desktop
+
+/// Wakes the window, from any thread.
+shareable extern service Alarm { fn wake() = "vigia_mac_wake" }
+
+/// For the thread of the window only.
+extern service Bridge {
+    fn start() -> i32 = "vigia_mac_start"
+    fn drain() = "vigia_mac_drain"
+    fn menu_add(menu: [u8], title: [u8], key: u32, mods: u32, command: i32) = "vigia_mac_menu_add"
+    fn menu_clear() = "vigia_mac_menu_clear"
+    fn menu_name(from_title: [u8], to: [u8]) = "vigia_mac_menu_name"
+    fn take_command() -> i32 = "vigia_mac_take_command"
+    fn dark() -> i32 = "vigia_mac_dark"
+    fn languages(mut out: [u8]) -> u64 = "vigia_mac_languages"
+    fn saved_size(name: [u8]) -> u64 = "vigia_mac_saved_size"
+    fn remember_frame(name: [u8]) -> i32 = "vigia_mac_remember_frame"
+    fn front() = "vigia_mac_front"
+    fn titlebar(clicks: u32) = "vigia_mac_titlebar"
+}
+
+/// The languages the user prefers, best first.
+fn system_languages() -> Vec<str> needs { Bridge } {
+    let raw = std.bytes.Bytes.zeroed(1024)
+    let out: [u8] = raw.slice_mut(0, 1024)
+    let len = std.num.min<u64>(Bridge.languages(mut out), 1024)
+    let all = std.text.from_utf8_lossy(raw.view_of()[0..len])
+    let languages: Vec<str> = []
+    for l in all.split(",") { if l != "" { languages.push(l.clone()) } }
+    languages
+}

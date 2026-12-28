@@ -1,0 +1,93 @@
+/// Work done apart, with scripts in the place of the other process.
+namespace vigia
+
+/// What each script starts with: it takes the order.
+const TAKE: str = "read -r order"
+
+priv fn told_line(told: Told) -> str { std.json.encode(told) }
+
+test "an analysis that traps fails alone" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept, Cleanup.Never } {
+        let dir = std.test.TempDir.with_prefix("apart")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        let (paths, tooling) = machine(home, ["crash", "fine"])?
+        no_vulnerabilities()
+        store_migrate()?
+        let analysis = Analysis { output: sample_output("bun:fine", .Clean), model: .Some("m"), usage: .Some(Usage { input: 5 }) }
+        std.sys.write_text("$home/answer", "${told_line(.Analyzed { analysis })}\n${told_line(.Done)}\n")?
+        stand_in("$home/vigia", "$TAKE\ncase \"$$order\" in *bun:crash*) kill -TRAP $$$$ ;; esac\ncat $home/answer\nread -r rest")?
+        provide { ConfigFile.At(paths.config_file), Halt.WithRun, Analyst.Scripted } {
+            provide { Analyst.Apart("$home/vigia") } {
+                let id = start_run(.Manual, RunOptions {})?
+                if Runs.next(SECOND) is .Some(order) { execute(order, paths, tooling) }
+                let run = store_run(id)? ?? store_create_run(.Manual, "")?
+                assert run.status is .Partial && run.analyzed == 1 && run.failed == 1 && run.usage.input == 5
+                assert run.errors.len() == 1 && run.errors[0].starts_with("bun:crash: internal error: it stopped halfway (killed by signal)")
+                assert Runs.active() == .None && store_history("bun:fine", 1)?.len() == 1
+            }
+        }
+    }
+}
+
+test "a run that traps is closed and the next one starts" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, Runs.Live, Events.Kept, Cleanup.Never } {
+        let dir = std.test.TempDir.with_prefix("apart")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        let (paths, _) = machine(home, [])?
+        store_migrate()?
+        let progress = told_line(.Happened { event: .RunProgress { run_id: 1, message: "half way" } })
+        std.sys.write_text("$home/said", "$progress\nnot for me\n")?
+        stand_in("$home/vigia", "$TAKE\ncat $home/said\nexit 101")?
+        provide { ConfigFile.At(paths.config_file), Halt.WithRun } {
+            let id = start_run(.Manual, RunOptions {})?
+            if Runs.next(SECOND) is .Some(order) { execute_apart(order, paths, "$home/vigia") }
+            let run = store_run(id)? ?? store_create_run(.Manual, "")?
+            assert run.status is .Failed && run.finished_at.is_some() && run.errors == ["internal error: it stopped halfway (exit 101); the log of the service says where"]
+            assert EventLog.seen()[0] == "half way" && EventLog.seen().contains("finished failed") && Runs.active() == .None
+            assert claim_notices(paths)?[0].items[0].message.starts_with("failed: internal error")
+            // A program that is not there does not leave the place taken either.
+            let next = start_run(.Manual, RunOptions {})?
+            if Runs.next(SECOND) is .Some(order) { execute_apart(order, paths, "$home/nothing") }
+            assert (store_run(next)? ?? run).errors == ["$home/nothing not found"] && Runs.active() == .None
+        }
+    }
+}
+
+test "who is asked to stop has a moment to say how it ended" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, Runs.Live, Events.Kept, Cleanup.Never } {
+        let dir = std.test.TempDir.with_prefix("apart")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        let (paths, _) = machine(home, [])?
+        store_migrate()?
+        provide { ConfigFile.At(paths.config_file), Halt.WithRun } {
+            let id = start_run(.Manual, RunOptions {})?
+            let last = store_run(id)? ?? store_create_run(.Manual, "")?
+            last.status = .Cancelled
+            std.sys.write_text("$home/said", "${told_line(.Happened { event: .RunFinished { run_id: id, status: .Cancelled, summary: last } })}\n${told_line(.Done)}\n")?
+            // It only ends when told, and once its input closes.
+            stand_in("$home/vigia", "$TAKE\nread -r wish\n[ \"$$wish\" = cancel ] && cat $home/said\nread -r rest\necho gone > $home/gone")?
+            assert Runs.cancel(.None) == .Some(id)
+            let started = std.sys.Clock.now()
+            if Runs.next(SECOND) is .Some(order) { execute_apart(order, paths, "$home/vigia") }
+            assert std.sys.Clock.now() - started < 5 * SECOND && std.sys.Fs.exists("$home/gone")?
+            assert EventLog.seen() == ["finished cancelled"] && Runs.active() == .None
+        }
+    }
+}
+
+test "what crosses between processes arrives as it was" {
+    let job = sample_job("brew:a", "1")
+    job.previous = .Some(sample_assessment(job, .Watch, "2026-12-23T10:00:00Z"))
+    let order = std.json.decode<Order>(std.json.encode(Order.Analyze { job: job.clone(), config: AgentConfig { effort: .Some("low") } }))?
+    let same = if order is .Analyze { job: back, config } { back == job && config == AgentConfig { effort: .Some("low") } } else { false }
+    assert same
+    for error in [AnalyzeError.Process("a"), .Agent("b"), .Output("c \"d\"\n")] {
+        let failure = Failure { error: error.clone(), usage: .Some(Usage { output: 3 }) }
+        assert std.json.decode<Failure>(std.json.encode(failure))? == failure && !std.json.encode(failure).contains("\n")
+    }
+    let command = Exec { program: "/bin/x", args: ["a"], env: .Some(["A=1"]), cwd: "/", stdin: .Some("in"), seconds: 3 }
+    assert std.json.decode<Exec>(std.json.encode(command))? == command
+}

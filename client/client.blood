@@ -1,0 +1,229 @@
+/// Typed client for the vigia server. It depends on the schema only, never on the engine.
+///
+/// Each call opens a fresh HTTP/1.1 connection on the Unix socket: requests are rare and
+/// local, so pooling buys nothing. Every call has a time limit, so a server that stops
+/// answering surfaces as an error instead of a hang.
+namespace vigia
+
+/// Why a call failed, ready to show.
+@derive(Eq, Show)
+pub enum ClientError {
+    /// The server is not there: no socket, or it went away halfway.
+    Unavailable(str)
+    /// The server answered with an error.
+    Api { status: u16, message: str }
+    /// It answered something else than expected.
+    Invalid(str)
+    Timeout(u64)
+}
+
+pub fn ClientError.message(e: ClientError) -> str {
+    match e {
+        .Unavailable(why) => "vigia server is not running ($why)"
+        .Api { message, .. } => message.clone()
+        .Invalid(why) => "invalid response: $why"
+        .Timeout(seconds) => "the vigia server did not answer within ${seconds}s"
+    }
+}
+
+/// Limit for quick reads and writes, in seconds.
+const QUICK: u64 = 30
+/// Limit for calls that run commands on the machine: fixes, check evaluation, the
+/// providers' status and models, planning a dry run.
+const SLOW: u64 = 180
+/// The server sends a keep-alive every 15 s; this much silence means it is gone.
+const EVENTS_IDLE: u64 = 45
+/// The largest answer to read. [[http]] stops at 8 MiB unless told otherwise, and the
+/// history of every component can be more than that.
+const LARGEST: u64 = 1 << 30
+
+/// The service, reached through its socket.
+@derive(Eq, Show)
+pub struct Client {
+    pub socket: str
+    /// Limit of quick calls, in seconds.
+    pub quick: u64 = QUICK
+    /// Limit of calls that run commands, in seconds.
+    pub slow: u64 = SLOW
+}
+
+/// What a client needs of the machine.
+pub bundle Wire = { std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Clock.Live }
+
+/// Percent-encodes a path segment; `/`, `:` and `@` stay (component keys use them).
+priv fn encode_path(value: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(value) {
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '/' || c == ':' || c == '@' || c == '+' {
+            out.push_byte(c)
+        } else {
+            out.push("%")
+            for shift in [4u8, 0] {
+                let digit = (c >> shift) & 15
+                out.push_byte(if digit < 10 { digit + '0' } else { digit - 10 + 'A' })
+            }
+        }
+    }
+    out
+}
+
+/// Percent-encodes a query value: like a path segment, except that `+` would read as a
+/// space.
+priv fn encode_query(value: str) -> str { encode_path(value).replace("+", "%2B") }
+
+priv fn failure(e: http.ClientError, seconds: u64) -> ClientError {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .Timeout(seconds)
+            _ => .Unavailable("$kind")
+        }
+        .Response { kind, .. } => .Invalid("$kind")
+    }
+}
+
+/// Opens a connection and sends the request.
+priv fn Client.open(c: Client, method: http.Method, path: str, body: Option<str>, timeout: http.ClientTimeout, seconds: u64) -> http.HttpStream
+    needs { Wire, http.Tls } fails { ClientError } {
+    let fd = try {
+        let fd = std.sys.Unix.connect(c.socket)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        fd
+    } catch { std.sys.IoError { kind, .. } => fail ClientError.Unavailable("socket ${c.socket}: ${reason(kind)}") }
+    let request = http.ClientRequest.new(method, "http://vigia$path").with_timeout(timeout)
+    if body is .Some(text) { request = request.with_json_body(text) }
+    try { http.HttpStream.open_fd(move fd, request, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: if timeout.total_ms > 0 { .Some(LARGEST) } else { .None } })? } catch { e => fail failure(e, seconds) }
+}
+
+priv fn reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "it does not exist"
+        .Denied | .NotPermitted => "permission denied"
+        _ => "nobody answers"
+    }
+}
+
+/// The body of a successful answer.
+priv fn Client.call(c: Client, method: http.Method, path: str, body: Option<str>, seconds: u64) -> str needs { Wire } fails { ClientError } {
+    let ms = seconds * 1000
+    provide { http.TlsNone } {
+        let stream = c.open(method, path, body, http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }, seconds)?
+        defer stream.close()
+        let status = stream.status()
+        let text = try { stream.read_all_text()? } catch { e => fail failure(e, seconds) }
+        if status < 200 || status >= 300 {
+            fail ClientError.Api { status, message: if (try std.json.decode<ErrorBody>(text)) is .Ok(e) { e.error.clone() } else { text } }
+        }
+        text
+    }
+}
+
+priv fn Client.ask<T: std.Json>(c: Client, method: http.Method, path: str, body: Option<str>, seconds: u64) -> T needs { Wire } fails { ClientError } {
+    let text = c.call(method, path, body, seconds)?
+    try { std.json.decode<T>(text)? } catch { e => fail ClientError.Invalid(json_problem(e)) }
+}
+
+priv fn Client.get<T: std.Json>(c: Client, path: str) -> T needs { Wire } fails { ClientError } { c.ask<T>(.Get, path, .None, c.quick)? }
+
+pub fn Client.health(c: Client) -> Health needs { Wire } fails { ClientError } { c.get<Health>("/health")? }
+pub fn Client.inventory(c: Client) -> Vec<InventoryItem> needs { Wire } fails { ClientError } { c.get<InventoryResponse>("/inventory")?.items }
+pub fn Client.findings(c: Client) -> FindingsResponse needs { Wire } fails { ClientError } { c.get<FindingsResponse>("/findings")? }
+pub fn Client.component(c: Client, key: str) -> ComponentDetail needs { Wire } fails { ClientError } { c.get<ComponentDetail>("/components/${encode_path(key)}")? }
+
+pub fn Client.start_run(c: Client, request: RunRequest) -> RunResponse needs { Wire } fails { ClientError } {
+    // A dry run collects the inventory before answering.
+    c.ask<RunResponse>(.Post, "/runs", .Some(std.json.encode(request)), if request.dry_run { c.slow } else { c.quick })?
+}
+
+/// The most recent runs, newest first.
+pub fn Client.runs(c: Client, limit: u64) -> Vec<RunSummary> needs { Wire } fails { ClientError } { c.get<RunsResponse>("/runs?limit=$limit")?.runs }
+
+/// Stops a run in progress; finished analyses stay.
+pub fn Client.cancel_run(c: Client, id: i64) -> i64 needs { Wire } fails { ClientError } {
+    c.ask<CancelResponse>(.Post, "/runs/$id/cancel", .Some("{}"), c.quick)?.run_id
+}
+
+pub fn Client.report_markdown(c: Client) -> str needs { Wire } fails { ClientError } { c.call(.Get, "/report?format=markdown", .None, c.quick)? }
+
+pub fn Client.claim_notices(c: Client) -> Vec<Notice> needs { Wire } fails { ClientError } {
+    c.ask<NoticeClaimResponse>(.Post, "/notice/claim", .Some("{}"), c.quick)?.notices
+}
+
+pub fn Client.watch_list(c: Client) -> Vec<WatchEntry> needs { Wire } fails { ClientError } { c.get<WatchList>("/watch")?.entries }
+pub fn Client.add_watch(c: Client, entry: WatchEntry) needs { Wire } fails { ClientError } {
+    let _ = c.call(.Post, "/watch", .Some(std.json.encode(entry)), c.quick)?
+}
+pub fn Client.remove_watch(c: Client, name: str) needs { Wire } fails { ClientError } {
+    let _ = c.call(.Delete, "/watch/${encode_path(name)}", .None, c.quick)?
+}
+
+pub fn Client.accepted(c: Client) -> Vec<AcceptEntry> needs { Wire } fails { ClientError } { c.get<AcceptList>("/accept")?.entries }
+pub fn Client.accept(c: Client, entry: AcceptEntry) needs { Wire } fails { ClientError } {
+    let _ = c.call(.Post, "/accept", .Some(std.json.encode(entry)), c.quick)?
+}
+
+/// Takes an accepted risk back; a check is evaluated again before this returns.
+pub fn Client.unaccept(c: Client, component: str, finding: str) needs { Wire } fails { ClientError } {
+    let _ = c.call(.Delete, "/accept?component=${encode_query(component)}&finding=${encode_query(finding)}", .None, c.slow)?
+}
+
+/// Includes the providers' status, read by running their programs.
+pub fn Client.settings(c: Client) -> SettingsResponse needs { Wire } fails { ClientError } { c.ask<SettingsResponse>(.Get, "/settings", .None, c.slow)? }
+pub fn Client.update_settings(c: Client, settings: Settings) -> SettingsResponse needs { Wire } fails { ClientError } {
+    c.ask<SettingsResponse>(.Put, "/settings", .Some(std.json.encode(settings)), c.slow)?
+}
+
+/// The models a provider offers. `refresh` asks it again instead of showing a recent list.
+pub fn Client.models(c: Client, provider: Provider, refresh: bool) -> Vec<ModelInfo> needs { Wire } fails { ClientError } {
+    c.ask<ModelsResponse>(.Get, "/models?provider=${wire(provider)}&refresh=$refresh", .None, c.slow)?.models
+}
+
+/// Saves a provider's API key once the provider accepts it.
+pub fn Client.save_api_key(c: Client, provider: Provider, key: Secret) -> ProviderStatus needs { Wire } fails { ClientError } {
+    c.ask<ProviderStatus>(.Put, "/api-key", .Some(std.json.encode(ApiKeyRequest { provider, key: key.clone() })), c.slow)?
+}
+pub fn Client.forget_api_key(c: Client, provider: Provider) -> ProviderStatus needs { Wire } fails { ClientError } {
+    c.ask<ProviderStatus>(.Delete, "/api-key?provider=${wire(provider)}", .None, c.slow)?
+}
+
+/// Evaluates every configuration check again (no AI).
+pub fn Client.refresh_checks(c: Client) -> Vec<CheckResult> needs { Wire } fails { ClientError } {
+    c.ask<ChecksResponse>(.Post, "/checks/refresh", .Some("{}"), c.slow)?.checks
+}
+
+/// Applies a check's fix and evaluates it again.
+pub fn Client.apply_fix(c: Client, id: str) -> FixResponse needs { Wire } fails { ClientError } {
+    c.ask<FixResponse>(.Post, "/checks/fix", .Some(std.json.encode(FixRequest { id: id.clone() })), c.slow)?
+}
+
+/// Follows what the server does. `each` is called with `None` once it listens, so nothing
+/// that starts after that is missed, and then with every event; it answers whether to go on.
+/// It returns when `each` answers no, and fails when the server goes away.
+pub fn Client.follow(c: Client, each: (Option<Event>) -> bool) needs { Wire } fails { ClientError } {
+    provide { http.TlsNone } {
+        let timeout = http.ClientTimeout { connect_ms: c.quick * 1000, headers_ms: c.quick * 1000, total_ms: 0, idle_ms: EVENTS_IDLE * 1000 }
+        let stream = c.open(.Get, "/events", .None, timeout, c.quick)?
+        defer stream.close()
+        if stream.status() != 200 { fail ClientError.Api { status: stream.status(), message: "the server does not send events" } }
+        if !each(.None) { return }
+        let parser = http.SseParser.new()
+        loop {
+            let next = try { stream.next_sse(mut parser)? } catch { e => fail failure(e, EVENTS_IDLE) }
+            let .Some(raw) = next else { fail ClientError.Unavailable("it closed the event stream") }
+            // An event from a newer server is not for this client.
+            let event = std.json.decode<Event>(raw.data) ?? continue
+            if !each(.Some(event)) { return }
+        }
+    }
+}
+
+test "component keys stay readable in paths" {
+    assert encode_path("npm:@scope/pkg") == "npm:@scope/pkg" && encode_path("a b%ñ") == "a%20b%25%C3%B1" && encode_query("c++") == "c%2B%2B"
+}
+
+test "a server that is not there says so" {
+    provide { Wire } {
+        let c = Client { socket: "/nowhere/vigia.sock" }
+        assert (try c.health()) == .Err(ClientError.Unavailable("socket /nowhere/vigia.sock: it does not exist"))
+    }
+}

@@ -1,0 +1,343 @@
+/// What each command does.
+namespace vigia.cli
+
+/// Prints a text as it is.
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }
+priv fn say_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+/// A failed call as the user reads it, with a hint when the server is down.
+pub fn explained(e: vigia.ClientError) -> Failed {
+    if e is .Unavailable(_) { failed("${e.message()}\nStart it with `vigia service install` (background service) or `vigia serve` (foreground).") } else { failed(e.message()) }
+}
+
+pub fn dispatch(command: Command) needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+    let .Some(paths) = vigia.Paths.from_env() else { fail failed("HOME is not set") }
+    let client = vigia.Client { socket: paths.socket.clone() }
+    let s = Style.detect()
+    match command {
+        .Serve { no_scheduler } => serve(paths, !no_scheduler)?
+        .Service { action } => match action {
+            .Install => service_install(paths, client)?
+            .Uninstall => service_uninstall(paths)?
+            .Status => service_status(paths, client)?
+            .Logs { lines } => service_logs(paths, lines)?
+        }
+        .Doctor => doctor(paths, client, s)?
+        .Desktop => open_desktop()?
+        .AgentSchema => say_line(vigia.OUTPUT_SCHEMA)?
+        _ => try { ask(command, client, s)? } catch {
+            vigia.ClientError.Unavailable(why) => fail explained(.Unavailable(why))
+            vigia.ClientError.Api { status, message } => fail explained(.Api { status, message })
+            vigia.ClientError.Invalid(why) => fail explained(.Invalid(why))
+            vigia.ClientError.Timeout(seconds) => fail explained(.Timeout(seconds))
+            _ => ?
+        }
+    }
+}
+
+/// The commands that only talk to the server.
+priv fn ask(command: Command, client: vigia.Client, s: Style) needs { std.sys.Host } fails { Failed, vigia.ClientError, std.sys.IoError } {
+    match command {
+        .Run { only, force, dry_run, max, detach } =>
+            run(client, vigia.RunRequest { only: only.clone(), force, dry_run, max: max.clone() }, detach, s)?
+        .Cancel => {
+            let id = client.health()?.active_run ?? fail failed("no run is in progress")
+            say_line("Run #${client.cancel_run(id)?} canceled; what it analyzed so far stays.")?
+        }
+        .Runs { limit } => say(runs(client.runs(limit)?, s))?
+        .Status { all } => say(status(client.health()?, client.findings()?, all, s))?
+        .Show { key } => say(component(client.component(key)?, s))?
+        .Brief { name, vulnerability } => {
+            let text = vigia.brief_for(client.findings()?, name, vulnerability) ?? fail failed(if vulnerability is .Some(id) {
+                "$name has no vulnerability $id; see `vigia show $name`"
+            } else { "no component or check $name; `vigia status` and `vigia inventory` list them" })
+            say(text)?
+        }
+        .Inventory { source } => say(inventory(client.inventory()?, source, s))?
+        .Report { json } => if json { say_line(std.json.encode_pretty(client.findings()?))? } else { say(client.report_markdown()?)? }
+        .Watch { action } => watch(client, action, s)?
+        .Accept { action } => accept(client, action)?
+        .Notice { claim } => notice(client, claim, s)?
+        .Fix { id, yes } => fix(client, id, yes, s)?
+        .Recheck => {
+            let checks = client.refresh_checks()?
+            say_line("${checks.len()} checks evaluated, ${checks.filter { c => c.status is .Fail }.len()} failing. See `vigia status`.")?
+        }
+        .Settings { action } => change_settings(client, action, s)?
+        .Models { provider, refresh } => {
+            let mine = client.settings()?.settings.agent
+            let asked = if provider is .Some(p) { p.provider() } else { mine.provider }
+            let current: Option<str> = if asked == mine.provider { .Some(mine.model.clone()) } else { .None }
+            say(models(asked, client.models(asked, refresh)?, current, s))?
+        }
+        .ApiKey { action } => api_key(client, action, s)?
+        _ => {}
+    }
+}
+
+priv fn log_level() -> std.log.Level needs { std.sys.Env } {
+    match std.sys.Env.var("VIGIA_LOG") ?? "info" {
+        "trace" => .Trace
+        "debug" => .Debug
+        "warn" => .Warn
+        "error" => .Error
+        _ => .Info
+    }
+}
+
+/// This program on disk.
+priv fn self_program() -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let own = std.sys.Process.self_path()?
+    std.path.resolve(own) ?? own
+}
+
+/// Does what the service asked this process for: see [[vigia.APART]].
+pub fn apart() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+    let .Some(paths) = vigia.Paths.from_env() else { fail failed("HOME is not set") }
+    let tooling = vigia.Tooling.detect(paths.home)
+    let program = self_program()?
+    provide { std.Log.Null, log.Stderr(log.Stderr.Config { min_level: log_level() }), http.DnsLookup } { vigia.work_apart(paths, tooling, program) }
+}
+
+/// Runs the service in the foreground.
+priv fn serve(paths: vigia.Paths, scheduler: bool) needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+    let level = log_level()
+    let program = self_program()?
+    let tooling = vigia.Tooling.detect(paths.home)
+    // Before any thread, so that all of them leave the signals to the watcher.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    provide { std.Log.Null, log.Stderr(log.Stderr.Config { min_level: level }), http.DnsLookup, vigia.Zone.Local } {
+        try { vigia.serve(paths, tooling, program, vigia.ServerOptions { scheduler }, signals)? } catch { vigia.ServeError { message } => fail failed(message) }
+    }
+}
+
+priv fn run(client: vigia.Client, request: vigia.RunRequest, detach: bool, s: Style) needs { std.sys.Host } fails { Failed, vigia.ClientError, std.sys.IoError } {
+    if request.dry_run {
+        say(plan(client.start_run(request)?, s))?
+        return
+    }
+    if detach {
+        say_line(s.bold("Run #${start(client, request)?} started"))?
+        say_line("Follow it with `vigia runs`; stop it with `vigia cancel`.")?
+        return
+    }
+    // Follow first so no event of the new run is missed.
+    let id: Option<i64> = .None
+    let refused: Option<Failed> = .None
+    let finished = false
+    let followed = try client.follow({ news =>
+        let .Some(e) = news else {
+            match (try start(client, request)) {
+                .Ok(started) => {
+                    id = .Some(started)
+                    say_line("${s.bold("Run #$started started")}\n${s.dim("Ctrl-C stops following (the run goes on); `vigia cancel` stops the run.")}") ?? ()
+                }
+                .Err(why) => refused = .Some(why.clone())
+            }
+            return refused.is_none()
+        }
+        if id != .Some(e.run_id()) { return true }
+        if event(e, s) is .Some(line) { say_line(line) ?? () }
+        finished = e is .RunFinished { .. }
+        !finished
+    })
+    if refused is .Some(e) { fail e.clone() }
+    if followed is .Err(e) {
+        if id is .Some(started) { fail failed("the server closed the event stream before run #$started finished") }
+        fail e.clone()
+    }
+    if finished { say_line("\nSee `vigia status` for what needs attention.")? }
+}
+
+/// Starts a run and answers its id.
+priv fn start(client: vigia.Client, request: vigia.RunRequest) -> i64 needs { std.sys.Host } fails { Failed } {
+    let response = try { client.start_run(request)? } catch {
+        vigia.ClientError.Api { status: 409, message } => fail failed("$message; follow it with `vigia service logs` or wait for it to finish")
+        e => fail explained(e)
+    }
+    response.run_id ?? fail failed("the server did not start a run")
+}
+
+priv fn change_settings(client: vigia.Client, action: SettingsAction, s: Style) needs { std.sys.Host } fails { Failed, vigia.ClientError, std.sys.IoError } {
+    let current = client.settings()?
+    match action {
+        .Show => say(settings(current, s))?
+        .Keys => for pair in flatten(current.settings) { say_line("${pair.0} = ${pair.1}")? }
+        .Use { provider: named, model, effort } => {
+            let provider = named.provider()
+            let edited = current.settings.clone()
+            edited.agent.use_provider(provider, model)
+            edited.agent.effort = effort.clone()
+            if edited.agent.model.is_empty() { fail failed("${provider.name()} needs a model; `vigia models ${vigia.wire(provider)}` lists them") }
+            // The list is only advice: it may be out of reach, or lack a model that works
+            // all the same.
+            match (try client.models(provider, false)) {
+                .Ok(listed) => if doubt(listed, edited.agent.model, effort)? is .Some(warning) { say_line("${s.yellow("note:")} $warning")? }
+                .Err(e) => say_line("${s.yellow("note:")} cannot list its models: ${e.message()}")?
+            }
+            let saved = client.update_settings(edited)?
+            say("Saved. It applies from the next run.\n\n${settings(saved, s)}")?
+        }
+        .Set { key, value } => {
+            let edited = set(current.settings, key, value)?
+            if edited == current.settings {
+                say_line("$key is already $value.")?
+                return
+            }
+            let saved = try { client.update_settings(edited)? } catch {
+                // Each provider names its models its own way: they change together.
+                vigia.ClientError.Api { message, .. } if key == "agent.provider" => fail failed("try `vigia settings use $value`: $message")
+                e => fail e
+            }
+            say("Saved $key. It applies from the next run.\n\n${settings(saved, s)}")?
+        }
+    }
+}
+
+/// What may be wrong with a choice, given the provider's models. An effort a listed model
+/// does not have is an error: every analysis would fail.
+priv fn doubt(listed: Vec<vigia.ModelInfo>, model: str, effort: Option<str>) -> Option<str> fails { Failed } {
+    let at = listed.find_index({ m => m.id == model }) ?? return .Some("$model is not among the provider's models")
+    let efforts = listed[at].efforts.clone()
+    if effort is .Some(wanted) {
+        if efforts.is_empty() { fail failed("the effort of $model cannot be chosen") }
+        if !efforts.contains(wanted) { fail failed("$model has these efforts: ${std.text.join(efforts, ", ")}") }
+    }
+    .None
+}
+
+/// Everything that comes on stdin.
+priv fn read_all() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// A line typed in the terminal without showing it.
+priv fn read_hidden(prompt: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Failed, std.sys.IoError } {
+    say(prompt)?
+    let input = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move input) }
+    let before = std.sys.Tty.raw_mode(input)?
+    defer { std.sys.Tty.restore(input, before) ?? () }
+    let typed: Vec<u8> = []
+    let given_up = false
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let done = std.sys.Stdio.read_in(mut chunk)? == 0
+        for b in chunk.view_of() {
+            if b == '\r' || b == '\n' || b == 4 { done = true }
+            // Ctrl-C.
+            else if b == 3 { given_up = true }
+            // Backspace.
+            else if b == 127 || b == 8 { let _ = (try typed.pop()).ok() }
+            else { typed.push(b) }
+        }
+        if done || given_up { break }
+    }
+    say("\r\n")?
+    if given_up { fail failed("nothing saved") }
+    std.text.from_utf8_lossy(typed)
+}
+
+priv fn api_key(client: vigia.Client, action: ApiKeyAction, s: Style) needs { std.sys.Host } fails { Failed, vigia.ClientError, std.sys.IoError } {
+    match action {
+        .Set => {
+            let key = if std.sys.Stdio.is_tty(0) {
+                say_line("Create one at https://platform.claude.com/settings/keys")?
+                read_hidden("Anthropic API key (hidden): ")?
+            } else { read_all()? }
+            let _ = client.save_api_key(.Anthropic, vigia.Secret.new(key.trim()))?
+            say_line("${s.green("API key")} saved in the keychain. Use it with `vigia settings use anthropic`.")?
+        }
+        .Remove => {
+            let _ = client.forget_api_key(.Anthropic)?
+            say_line("The API key is gone from the keychain.")?
+        }
+    }
+}
+
+priv fn watch(client: vigia.Client, action: WatchAction, s: Style) needs { std.sys.Host } fails { Failed, vigia.ClientError, std.sys.IoError } {
+    match action {
+        .Add { name, regex, ecosystem, repository, homepage, command } => {
+            if command.is_empty() { fail Failed { why: "say which command prints the version, e.g. `vigia watch add neovim -- nvim --version`", code: 2 } }
+            client.add_watch(vigia.WatchEntry {
+                name: name.clone(), command: command.clone(), regex: regex.clone(), ecosystem: ecosystem.clone(), repository: repository.clone(), homepage: homepage.clone(),
+            })?
+            say_line("Watching manual:$name. It joins the inventory on the next run.")?
+        }
+        .Rm { name } => {
+            client.remove_watch(name)?
+            say_line("Stopped watching manual:$name.")?
+        }
+        .Ls => {
+            let entries = client.watch_list()?
+            if entries.is_empty() { say_line("Nothing watched by hand. Add something with `vigia watch add <name> -- <command>`.")? }
+            for e in entries { say_line("${s.bold("manual:${e.name}")}  ${s.dim(std.text.join(e.command, " "))}")? }
+        }
+    }
+}
+
+priv fn accept(client: vigia.Client, action: AcceptAction) needs { std.sys.Host } fails { vigia.ClientError, std.sys.IoError } {
+    match action {
+        .Add { key, finding, reason } => {
+            client.accept(vigia.AcceptEntry { component: key.clone(), finding: finding.clone(), reason: reason.clone() })?
+            say_line(if finding == vigia.CURRENT_VERDICT { "Ignoring $key's verdict until its version, verdict or vulnerabilities change." }
+                else { "Accepted $finding for $key: a check stops being evaluated now; a vulnerability is left out of the next analysis." })?
+        }
+        .Rm { key, finding } => {
+            client.unaccept(key, finding)?
+            say_line("$finding counts again for $key.")?
+        }
+        .Ls => {
+            let entries = client.accepted()?
+            if entries.is_empty() { say_line("No accepted risks.")? }
+            for e in entries { say_line("${e.component}  ${e.finding}  ${e.reason}")? }
+        }
+    }
+}
+
+priv fn notice(client: vigia.Client, claim: bool, s: Style) needs { std.sys.Host } fails { vigia.ClientError, std.sys.IoError } {
+    if !claim {
+        say_line(if client.health()?.pending_notice { "A notice is pending; show it with `vigia notice --claim`." } else { "No pending notices." })?
+        return
+    }
+    // Shell hooks call this on every prompt: stay silent when the server is down.
+    let all = try { client.claim_notices()? } catch {
+        vigia.ClientError.Unavailable(_) => return
+        e => fail e
+    }
+    say(notices(all, s))?
+}
+
+priv fn fix(client: vigia.Client, id: str, yes: bool, s: Style) needs { std.sys.Host } fails { Failed, vigia.ClientError, std.sys.IoError } {
+    let checks = client.findings()?.checks
+    let at = checks.find_index({ c => c.check.id == id }) ?? fail failed("no check $id; `vigia status` lists them")
+    let c = checks[at].clone()
+    let .Some(action) = c.check.fix else { fail failed("${c.check.headline(c.status)} has no automatic fix: ${c.check.remediation}") }
+    say_line(s.bold(c.check.headline(c.status)))?
+    say_line("${s.dim("will run:")} ${action.action.describe()}")?
+    if !yes {
+        if !std.sys.Stdio.is_tty(0) { fail failed("pass --yes to apply it without a terminal") }
+        say("${action.label} [y/N] ")?
+        let answer = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut answer)?
+        let word = std.text.ascii_lower_str(std.text.from_utf8_lossy(answer.view_of()).trim())
+        if word != "y" && word != "yes" {
+            say_line("Nothing changed.")?
+            return
+        }
+    }
+    let r = client.apply_fix(id)?.result
+    say_line(if r.status is .Pass { "${s.green("done:")} ${r.check.headline(r.status)}" }
+        else { "${s.yellow("check again:")} the command ran but the check still reads ${r.observed}" })?
+}
+
+test "a choice is checked against the models" {
+    let models: Vec<vigia.ModelInfo> = [vigia.ModelInfo { id: "opus", name: "opus", description: "", efforts: ["low", "high"] }, vigia.ModelInfo { id: "old", name: "old", description: "", efforts: [] }]
+    assert doubt(models, "opus", .Some("high"))? == .None && doubt(models, "old", .None)? == .None
+    assert doubt(models, "new", .Some("high"))?.is_some()
+    assert (try doubt(models, "opus", .Some("max"))) == .Err(failed("opus has these efforts: low, high"))
+    assert (try doubt(models, "old", .Some("high"))).is_err()
+}

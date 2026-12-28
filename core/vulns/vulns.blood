@@ -1,0 +1,70 @@
+/// Deterministic vulnerability providers: `brew vulns` for Homebrew formulae and the
+/// OSV.dev API for npm, PyPI and crates.io packages. Components no provider covers get
+/// `Coverage.None`, and the agent researches them instead.
+namespace vigia
+
+@derive(Eq, Show)
+pub struct Scan {
+    /// Open vulnerabilities by component key.
+    pub vulns: Map<str, Vec<Vulnerability>>
+    /// Component keys a provider actually checked.
+    pub scanned: Set<str>
+    /// Repository URLs learned from providers, by component key.
+    pub repositories: Map<str, str>
+    pub errors: Vec<str>
+}
+
+pub fn Scan.new() -> Scan { Scan { vulns: Map.new(), scanned: Set.new(), repositories: Map.new(), errors: [] } }
+
+pub fn Scan.failed(message: str) -> Scan {
+    let scan = Scan.new()
+    scan.errors.push(message.clone())
+    scan
+}
+
+priv fn Scan.merge(mut s: Scan, other: Scan) {
+    other.vulns.for_each { key, found => s.add(key, found) }
+    for key in other.scanned.items_view() { let _ = s.scanned.insert(key.clone()) }
+    other.repositories.for_each { key, url => s.repositories.insert(key.clone(), url.clone()) }
+    for e in other.errors { s.errors.push(e.clone()) }
+}
+
+pub fn Scan.add(mut s: Scan, key: str, found: Vec<Vulnerability>) {
+    let all = s.vulns.lookup(key) ?? []
+    for v in found { all.push(v.clone()) }
+    s.vulns.insert(key.clone(), all)
+}
+
+pub fn scan(components: [Component], tooling: Tooling) -> Scan needs { System, Halt, std.Log, http.Client } {
+    let formulae: Vec<Component> = []
+    let packages: Vec<Component> = []
+    for c in components {
+        // Nothing to scan in what is only a record.
+        if c.is_missing() { continue }
+        if c.ecosystem is .Homebrew { formulae.push(c.clone()) }
+        if c.ecosystem.osv_name().is_some() { packages.push(c.clone()) }
+    }
+    let (brew, osv) = all {
+        if formulae.is_empty() { Scan.new() } else { scan_brew(formulae, tooling) },
+        if packages.is_empty() { Scan.new() } else { scan_osv(packages) },
+    }
+    let out = brew
+    out.merge(osv)
+    out
+}
+
+/// Joins components with what the scanners found.
+pub fn join_scan(components: [Component], scan: Scan) -> Vec<InventoryItem> {
+    let out: Vec<InventoryItem> = []
+    for raw in components {
+        let c = raw.clone()
+        let key = c.key()
+        if c.repository.is_none() { c.repository = scan.repositories.lookup(key) }
+        let found = scan.vulns.lookup(key) ?? []
+        found.sort_by { a, b => b.severity.cmp(a.severity).then(a.id.cmp(b.id)) }
+        found.dedup_by { a, b => a.id == b.id }
+        let coverage: Coverage = if scan.scanned.contains(key) { .Scanned } else { .None }
+        out.push(InventoryItem { key, component: c, coverage, vulnerabilities: found })
+    }
+    out
+}

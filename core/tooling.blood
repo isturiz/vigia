@@ -1,0 +1,141 @@
+/// What this machine has for vigia to work with: its environment, read once at the start,
+/// and the package-manager binaries in it.
+///
+/// Under launchd the PATH is minimal and fnm's per-shell directories do not exist, so Node
+/// tooling is resolved through fnm's `default` alias.
+namespace vigia
+
+@derive(Eq, Show)
+pub struct Tooling {
+    pub home: str
+    /// The environment of this process.
+    pub env: Vec<(str, str)>
+    search: Vec<str>
+    /// `bin` directory of fnm's default Node installation, when present.
+    node_bin: Option<str>
+}
+
+/// Binaries that live inside a Node installation.
+const NODE_TOOLS: [str; 5] = ["node", "npm", "npx", "corepack", "yarn"]
+const EXECUTE_BITS: u16 = 0o111
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let found = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        found.kind == .File && found.mode & EXECUTE_BITS != 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn Tooling.detect(home: str) -> Tooling needs { std.sys.Env, std.sys.Fs } {
+    let env: Vec<(str, str)> = []
+    for entry in std.sys.Env.vars_bytes() {
+        env.push((std.text.from_utf8_lossy(entry.key), std.text.from_utf8_lossy(entry.value)))
+    }
+    Tooling.of(home, env)
+}
+
+/// The tooling a given environment leads to.
+pub fn Tooling.of(home: str, env: Vec<(str, str)>) -> Tooling needs { std.sys.Fs } {
+    let node_bin: Option<str> = .None
+    let fnm: Vec<str> = [std.path.join(home, ".local/share/fnm"), std.path.join(home, "Library/Application Support/fnm"), std.path.join(home, ".fnm")]
+    if lookup(env, "FNM_DIR") is .Some(dir) { fnm.insert(0, dir.clone()) ?? () }
+    for dir in fnm {
+        let bin = std.path.join(dir, "aliases/default/bin")
+        if node_bin.is_none() && is_executable(std.path.join(bin, "node")) { node_bin = .Some(bin) }
+    }
+    let search: Vec<str> = []
+    for dir in (lookup(env, "PATH") ?? "").split(":") { if !dir.is_empty() { search.push(dir.clone()) } }
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] { if !search.contains(dir) { search.push(dir.clone()) } }
+    for dir in [".local/bin", ".cargo/bin", ".bun/bin", ".opencode/bin"] {
+        let path = std.path.join(home, dir)
+        if !search.contains(path) { search.push(path) }
+    }
+    Tooling { home: home.clone(), env: env.clone(), search, node_bin }
+}
+
+/// The value of a name in a list of pairs, unless it is empty.
+pub fn lookup(pairs: [(str, str)], name: str) -> Option<str> {
+    for pair in pairs { if pair.0 == name && !pair.1.is_empty() { return .Some(pair.1.clone()) } }
+    .None
+}
+
+/// A variable of vigia's own environment.
+pub fn Tooling.variable(t: Tooling, name: str) -> Option<str> { lookup(t.env, name) }
+
+/// Empty working directory for agent processes, so no project files or instructions are
+/// picked up. They tell the model where they run, so it is not under the home directory,
+/// whose path names the user. macOS may clean it up: whoever uses it creates it first.
+pub fn Tooling.work_dir(t: Tooling) -> str { std.path.join(t.variable("TMPDIR") ?? "/tmp", "vigia-work") }
+
+/// The program on disk, or `None` when it is not installed. A path is taken as it is, with
+/// `~/` for the home directory.
+pub fn Tooling.resolve(t: Tooling, program: str) -> Option<str> needs { std.sys.Fs } {
+    if program.contains("/") {
+        let path = expand_home(program, t.home)
+        return if is_executable(path) { .Some(path) } else { .None }
+    }
+    if t.node_bin is .Some(bin) {
+        for tool in NODE_TOOLS {
+            let path = std.path.join(bin, tool)
+            if tool == program && is_executable(path) { return .Some(path) }
+        }
+    }
+    for dir in t.search {
+        let path = std.path.join(dir, program)
+        if is_executable(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// PATH for child processes: Node's bin first so `#!/usr/bin/env node` scripts work.
+pub fn Tooling.path_env(t: Tooling) -> str {
+    let dirs: Vec<str> = []
+    if t.node_bin is .Some(bin) { dirs.push(bin.clone()) }
+    for dir in t.search { dirs.push(dir.clone()) }
+    std.text.join(dirs, ":")
+}
+
+/// `base` with this machine's PATH and `changes` on top, as a child process takes it.
+pub fn Tooling.environment(t: Tooling, base: [(str, str)], changes: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = ["PATH=${t.path_env()}"]
+    for pair in base {
+        let replaced = pair.0 == "PATH"
+        for change in changes { if change.0 == pair.0 { replaced = true } }
+        if !replaced { out.push("${pair.0}=${pair.1}") }
+    }
+    for change in changes { out.push("${change.0}=${change.1}") }
+    out
+}
+
+/// A command with a program found here, or `NotFound`.
+pub fn Tooling.exec(t: Tooling, program: str, args: Vec<str>, seconds: u64) -> Exec needs { std.sys.Fs } fails { ExecError } {
+    let .Some(path) = t.resolve(program) else { fail ExecError.NotFound(program.clone()) }
+    Exec { program: path, args: args.clone(), env: .Some(t.environment(t.env, [])), seconds }
+}
+
+priv fn put_program(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "/"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(path, "#!/bin/sh\necho \"$$PATH|$$GREETING\"\n")?
+    set_mode(path, 0o755)?
+}
+
+test "tools are found in PATH, in the usual places and in fnm's default Node" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("tooling")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        put_program("$home/bin/brew")?
+        put_program("$home/.cargo/bin/cargo")?
+        put_program("$home/.fnm/aliases/default/bin/node")?
+        put_program("$home/.fnm/aliases/default/bin/npm")?
+        put_program("$home/bin/npm")?
+        std.sys.write_text("$home/bin/notes", "not a program")?
+        let t = Tooling.of(home, [("PATH", "$home/bin"), ("GREETING", "hi")])
+        assert t.resolve("brew") == .Some("$home/bin/brew") && t.resolve("cargo") == .Some("$home/.cargo/bin/cargo")
+        assert t.resolve("npm") == .Some("$home/.fnm/aliases/default/bin/npm")
+        assert t.resolve("notes") == .None && t.resolve("~/bin/brew") == .Some("$home/bin/brew")
+        let said = t.exec("brew", [], 5)?.run()?.stdout
+        assert said.starts_with("$home/.fnm/aliases/default/bin:$home/bin:") && said.ends_with("|hi\n")
+    }
+}

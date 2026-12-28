@@ -1,0 +1,214 @@
+/// Running external commands with a timeout. Programs are always passed as an argument
+/// vector, never through a shell.
+namespace vigia
+
+pub const SECOND: u64 = 1_000_000_000
+
+/// Whether whoever asked for the current work wants it stopped. Long steps look at it
+/// often, and a command that is running when it turns true is killed.
+pub shareable service Halt default Halt.Never { fn requested() -> bool }
+pub layer Halt.Never: Halt { fn requested() -> bool { false } }
+
+/// Why a command gave no result, ready to show.
+@derive(Eq, Show)
+pub enum ExecError {
+    /// The program is not installed.
+    NotFound(str)
+    TimedOut { program: str, seconds: u64 }
+    /// [[vigia.Halt]] asked to stop.
+    Halted
+    Io(str)
+}
+
+pub fn ExecError.message(e: ExecError) -> str {
+    match e {
+        .NotFound(program) => "$program not found"
+        .TimedOut { program, seconds } => "$program timed out after ${seconds}s"
+        .Halted => "cancelled"
+        .Io(message) => message.clone()
+    }
+}
+
+/// A command to run.
+@derive(Eq, std.Json)
+pub struct Exec {
+    pub program: str
+    pub args: Vec<str> = []
+    /// Its whole environment, as `KEY=VALUE`; `None` is this process's.
+    pub env: Option<Vec<str>> = .None
+    pub cwd: str = ""
+    pub stdin: Option<str> = .None
+    pub seconds: u64 = 60
+    /// What it says on stderr goes where this process says it, instead of being kept.
+    pub share_errors: bool = false
+}
+
+/// What a command that ended left behind.
+@derive(Eq, Show)
+pub struct Ended {
+    /// `None` when a signal killed it.
+    pub code: Option<u8>
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn Ended.success(e: Ended) -> bool { e.code == .Some(0) }
+
+/// Short description of a failure for logs and run errors.
+pub fn Ended.failure(e: Ended) -> str {
+    let lines = e.stderr.trim().lines()
+    let from = if lines.len() > 3 { lines.len() - 3 } else { 0 }
+    let tail = std.text.join(lines.slice(from, lines.len()), " | ")
+    if e.code is .Some(code) { "exit $code: $tail" } else { "killed by signal: $tail" }
+}
+
+/// How long a running command goes without looking at the clock and at [[vigia.Halt]].
+priv const LOOK: u64 = 50_000_000
+/// How long output may still come once the program itself is gone: something it started may
+/// hold the pipe open forever.
+priv const LINGER: u64 = 200_000_000
+
+/// A program that is running, with its pipes. It must be ended with [[vigia.Session.end]] or
+/// [[vigia.Session.kill]], so none is left behind.
+pub linear struct Session {
+    priv child: std.sys.IoChild
+    priv program: str
+    priv deadline: u64
+    priv seconds: u64
+    priv pending: std.bytes.Bytes
+}
+
+/// Starts the command. `stdin` in it is ignored: use [[vigia.Session.send]].
+pub fn Session.open(e: Exec) -> Session needs { std.sys.Process, std.sys.Clock } fails { ExecError } {
+    let cmd = std.sys.Command {
+        program: e.program.clone(), args: e.args.clone(), cwd: e.cwd.clone(), env: e.env.clone(),
+        stdout: .Capture, stderr: if e.share_errors { .Inherit } else { .Capture }, timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions.piped()
+    if e.share_errors { options.stderr = .Inherit }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail ExecError.NotFound(e.program.clone())
+        std.sys.IoError { kind, .. } => fail ExecError.Io("${e.program}: ${describe(kind)}")
+    }
+    Session {
+        child, program: e.program.clone(), seconds: e.seconds,
+        deadline: std.sys.Clock.now() + e.seconds * SECOND, pending: std.bytes.Bytes.new(),
+    }
+}
+
+/// Fails when the time is up or someone asked to stop.
+priv fn Session.look(s: Session) needs { std.sys.Clock, Halt } fails { ExecError } {
+    if Halt.requested() { fail .Halted }
+    if std.sys.Clock.now() >= s.deadline { fail .TimedOut { program: s.program.clone(), seconds: s.seconds } }
+}
+
+/// Writes to the program. One that ended without reading everything is fine: its exit code
+/// says why.
+pub fn Session.send(mut s: Session, text: str) needs { std.sys.Clock, Halt } fails { ExecError } {
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < bytes.len() {
+        try { at += s.child.write_some(bytes.view_of()[at..])? } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => return
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                s.look()?
+                // Waiting also reads what the program says, so neither side gets stuck.
+                let gone = try { s.child.wait_within(LOOK / 10)?.is_some() } catch { std.sys.IoError { .. } => true }
+                if gone { return }
+            }
+            std.sys.IoError { kind, .. } => fail ExecError.Io("${s.program}: ${describe(kind)}")
+        }
+    }
+}
+
+/// Tells the program there is nothing more to read.
+pub fn Session.finish_input(mut s: Session) needs { std.sys.Process } { s.child.close_stdin() }
+
+/// Reads some more of its output into `pending`; `false` at the end.
+priv fn Session.read_more(mut s: Session, wait: u64) -> bool needs { std.sys.Clock, Halt } fails { ExecError } {
+    s.look()?
+    try { s.child.read_stdout_within(mut s.pending, wait)? > 0 } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true
+        // Interrupted: look again.
+        std.sys.IoError { kind: .Other { .. }, .. } => true
+        std.sys.IoError { kind, .. } => fail ExecError.Io("${s.program}: ${describe(kind)}")
+    }
+}
+
+/// The next line it prints; `None` when it closes its output.
+pub fn Session.line(mut s: Session) -> Option<str> needs { std.sys.Clock, Halt } fails { ExecError } {
+    let from: u64 = 0
+    loop {
+        let bytes = s.pending.view_of()
+        let at = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+        if at < bytes.len() {
+            let line = std.text.from_utf8_lossy(bytes[..at])
+            s.pending.consume(at + 1)
+            return .Some(line)
+        }
+        from = s.pending.len()
+        if !s.read_more(LOOK)? {
+            if s.pending.is_empty() { return .None }
+            let rest = std.text.from_utf8_lossy(s.pending.view_of())
+            s.pending.clear()
+            return .Some(rest)
+        }
+    }
+}
+
+/// Kills the program and everything it started.
+pub fn Session.kill(move s: Session) needs { std.sys.Process } {
+    let Session { child, .. } = move s
+    child.abort()
+}
+
+/// Waits for the program to end and gives back what it said and was not read yet.
+pub fn Session.end(move s: Session) -> Ended needs { std.sys.Process, std.sys.Clock, Halt } fails { ExecError } {
+    let status = try { s.settle()? } catch { e => { s.kill(); fail e } }
+    let Session { child, pending, .. } = move s
+    let errors = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + LINGER
+    while std.sys.Clock.now() < until {
+        let more = try { child.read_stderr_within(mut errors, LINGER / 10)? > 0 } catch { std.sys.IoError { .. } => false }
+        if !more { break }
+    }
+    // It has ended; this closes the pipes and whatever it left running.
+    child.abort()
+    let code: Option<u8> = if status is .Code(code) { .Some(code) } else { .None }
+    Ended { code, stdout: std.text.from_utf8_lossy(pending.view_of()), stderr: std.text.from_utf8_lossy(errors.view_of()) }
+}
+
+/// Reads its output until it ends.
+priv fn Session.settle(mut s: Session) -> std.sys.Exit needs { std.sys.Clock, Halt } fails { ExecError } {
+    let open = true
+    let gone_at: Option<u64> = .None
+    let status: std.sys.Exit = .Unknown
+    loop {
+        if open { open = s.read_more(LOOK)? } else { s.look()? }
+        if gone_at is .Some(at) {
+            if !open || std.sys.Clock.now() >= at + LINGER { return status }
+            continue
+        }
+        let ended = try { s.child.wait_within(if open { 0 } else { LOOK })? } catch {
+            std.sys.IoError { kind, .. } => fail ExecError.Io("${s.program}: ${describe(kind)}")
+        }
+        if ended is .Some(exit) {
+            status = exit
+            gone_at = .Some(std.sys.Clock.now())
+        }
+    }
+}
+
+/// Runs a command to its end. On timeout it is killed, along with what it started.
+pub fn Exec.run(e: Exec) -> Ended needs { std.sys.Process, std.sys.Clock, Halt } fails { ExecError } {
+    let session = Session.open(e)?
+    if e.stdin is .Some(input) { try { session.send(input)? } catch { err => { session.kill(); fail err } } }
+    session.finish_input()
+    session.end()?
+}
+
+/// Runs commands at the same time and answers in their order.
+pub fn run_all(commands: Vec<Exec>) -> Vec<Result<Ended, ExecError>>
+    needs { std.sys.Process, std.sys.Clock, Halt, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic<Exec, Result<Ended, ExecError>>(commands, 1, { e => try e.run() })
+}

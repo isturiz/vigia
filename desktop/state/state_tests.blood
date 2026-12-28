@@ -1,0 +1,371 @@
+/// What the state does, without drawing anything.
+namespace vigia.desktop
+
+fn made(name: str) -> State { scene(name, "en", true) ?? State.new("en", true) }
+
+fn said(s: State) -> str { if s.banner is .Some(b) { b.text.clone() } else { "" } }
+
+/// The keys of the rows on show, in order.
+fn listed_keys(s: State) -> Vec<str> {
+    let keys: Vec<str> = []
+    for about in s.visible() { keys.push(about.key()) }
+    keys
+}
+
+fn group_titles(s: State) -> Vec<str> {
+    let titles: Vec<str> = []
+    for g in s.groups() { titles.push(g.title.clone()) }
+    titles
+}
+
+fn finding_keys(s: State, places: Vec<u64>) -> Vec<str> {
+    let keys: Vec<str> = []
+    if s.data is .Some(d) { for i in places { keys.push(d.findings[i].key.clone()) } }
+    keys
+}
+
+fn attends(s: State, key: str) -> bool { finding_keys(s, s.attention()).contains(key) }
+
+fn snapshot_of(s: State) -> Reply {
+    .Snapshot { health: s.health.clone() ?? vigia.Health { version: "", pid: 0, active_run: .None, last_run: .None, next_scheduled: .None, pending_notice: false }
+        findings: s.data.clone() ?? vigia.FindingsResponse { findings: [], checks: [], last_run: .None }, runs: [] }
+}
+
+test "a snapshot selects the most urgent item" {
+    let s = made("attention")
+    s.selected = .None
+    s.connection = .Connecting
+    let reply = snapshot_of(s)
+    s.apply(move reply)
+    assert s.connection is .Online && s.selected == .Some(.Component("brew:python@3.15"))
+}
+
+fn finished_run(id: i64, status: vigia.RunStatus, analyzed: u64, failed: u64) -> vigia.Event {
+    .RunFinished { run_id: id, status, summary: vigia.RunSummary { id, trigger: .Manual, status, started_at: SCENE_NOW, finished_at: .None, components: 6, planned: 2, analyzed, failed } }
+}
+
+test "events drive the run in progress" {
+    let s = made("attention")
+    s.apply(.Event(.RunStarted { run_id: 9, planned: 2, deferred: 5 }))
+    s.apply(.Event(.ComponentStarted { run_id: 9, key: "brew:zstd", version: "1.6.0" }))
+    assert s.run == .Some(RunView { id: 9, planned: 2, deferred: 5, current: ["brew:zstd"], message: "analyzing 2 components" })
+    s.apply(.Event(.ComponentFailed { run_id: 9, key: "brew:zstd", error: "boom" }))
+    assert s.run == .Some(RunView { id: 9, planned: 2, deferred: 5, done: 1, failed: 1, message: "analyzing 2 components" })
+    s.apply(.Event(finished_run(9, .Partial, 1, 1)))
+    assert s.run.is_none() && said(s) == "Run #9 partial: 1 analyzed, 1 failed."
+}
+
+test "upgraded components leave attention until they are checked again" {
+    let s = made("attention")
+    assert attends(s, "cask:electron")
+    s.change { mut d => for f in mut d.findings { if f.key == "cask:electron" { f.component.version = "44.1.0" } } }
+    assert !attends(s, "cask:electron")
+    assert if s.finding("cask:electron") is .Some(f) { f.superseded() } else { false }
+}
+
+test "what is gone asks to clear its record and nothing else" {
+    let s = made("not-on-disk")
+    assert !attends(s, "cask:vm") && group_titles(s).contains("Package records") && listed_keys(s).contains("check:record:cask:vm")
+    let filters: [ComponentFilter; 2] = [.Outdated, .NotAssessed]
+    for filter in filters {
+        s.filter = filter
+        assert !finding_keys(s, s.components()).contains("cask:vm")
+    }
+}
+
+test "accepting needs a reason" {
+    let s = made("accepting")
+    s.reason = "  "
+    s.confirm_accept()
+    assert s.accepting.is_some() && said(s).starts_with("Write a reason first")
+    s.connected = true
+    s.reason = " not reachable "
+    s.deeds = []
+    s.confirm_accept()
+    assert s.accepting.is_none()
+    assert if s.deeds[0] is .Ask(.Accept(entry)) { entry == vigia.AcceptEntry { component: "brew:libyaml", finding: "OSV-2020-1611", reason: "not reachable" } } else { false }
+}
+
+test "the draft of the settings tracks changes" {
+    let s = made("settings")
+    assert !s.settings_dirty()
+    s.choose_model(.Some("haiku"))
+    assert s.settings_dirty()
+    s.choose_model(.None)
+    s.model_edit = "claude-opus-5-5"
+    s.time_edit = "07:00"
+    let edited = s.edited_settings() ?? vigia.Settings {}
+    assert edited.agent.model == "claude-opus-5-5" && edited.schedule.time == "07:00"
+    s.discard_settings()
+    assert !s.settings_dirty() && !s.custom_model
+}
+
+/// The draft's provider, model and effort.
+fn chosen_agent(s: State) -> (vigia.Provider, str, str) { if s.draft is .Some(d) { (d.agent.provider, d.agent.model.clone(), d.agent.effort.clone() ?? "") } else { (.Claude, "", "") } }
+
+test "each provider keeps its model and effort in the draft" {
+    let s = made("settings")
+    s.choose_model(.Some("sonnet"))
+    s.choose_effort(.Some("xhigh"))
+    s.choose_provider(.Opencode)
+    assert chosen_agent(s) == (vigia.Provider.Opencode, "", "") && s.settings_problem() == .Some("Choose a model to save")
+    s.choose_model(.Some("openai/gpt-6.2-sol"))
+    assert s.settings_problem().is_none()
+    s.choose_provider(.Anthropic)
+    assert chosen_agent(s) == (vigia.Provider.Anthropic, "claude-opus-5-6", "")
+    s.choose_provider(.Claude)
+    assert chosen_agent(s) == (vigia.Provider.Claude, "sonnet", "xhigh")
+    s.choose_provider(.Opencode)
+    assert chosen_agent(s) == (vigia.Provider.Opencode, "openai/gpt-6.2-sol", "")
+    s.discard_settings()
+    assert chosen_agent(s) == (vigia.Provider.Claude, "opus", "")
+}
+
+test "the effort follows what the model accepts" {
+    let s = made("settings")
+    assert s.efforts() == ["low", "medium", "high", "xhigh", "max"]
+    s.choose_effort(.Some("max"))
+    s.choose_model(.Some("sonnet"))
+    assert chosen_agent(s).2 == "max"
+    s.choose_model(.Some("haiku"))
+    assert chosen_agent(s).2 == ""
+    // A model nobody described: the usual levels, and the one it already has.
+    s.choose_effort(.Some("turbo"))
+    s.choose_model(.None)
+    assert s.efforts() == ["low", "medium", "high", "turbo"]
+}
+
+test "models load and fail per provider" {
+    let s = made("settings")
+    s.load_models(.Claude, true)
+    assert s.models[0] is .Loading
+    s.apply(.Models { provider: .Claude, result: .Err("claude not found; install Claude Code") })
+    assert s.models[0] is .Failed(_) && s.models[2] is .Ready(_)
+}
+
+test "an API key is saved without touching the draft" {
+    let s = made("settings-anthropic")
+    s.connected = true
+    s.edit(.MaxPerRun(false))
+    assert s.models[1] is .Unasked
+    s.save_api_key()
+    assert !s.key_busy
+    s.key_edit.set(" sk-ant-api03-something ")
+    s.save_api_key()
+    assert s.key_busy
+    s.apply(.ApiKey(.Err("Anthropic rejected the API key")))
+    // Kept to be corrected.
+    assert !s.key_busy && s.key_edit.value != "" && said(s).contains("rejected")
+    s.apply(.ApiKey(.Ok(vigia.ProviderStatus { signed_in: .Some(true), ..vigia.ProviderStatus.new(.Anthropic) })))
+    assert s.key_edit.value == "" && s.models[1] is .Loading
+    assert if s.draft is .Some(d) { d.agent.max_per_run == 11 } else { false }
+}
+
+test "a fixed check leaves attention" {
+    let s = made("fix")
+    let id = "builtin:gh-telemetry"
+    s.fixing = .Some(id.clone())
+    let Some(c) = s.check(id) else { assert false; return }
+    c.status = .Pass
+    c.observed = "disabled"
+    s.apply(.Fixed { id: id.clone(), result: .Ok(vigia.FixResponse { result: c, ran: "gh config set telemetry disabled" }) })
+    assert s.fixing.is_none() && said(s) == "Done: GitHub CLI telemetry is disabled." && !listed_keys(s).contains("check:$id")
+}
+
+test "fixes ask first when the preference says so" {
+    let s = made("fix")
+    s.request_fix("builtin:gh-telemetry")
+    assert s.confirming == .Some("builtin:gh-telemetry") && s.fixing.is_none()
+    s.confirm_fix()
+    assert s.confirming.is_none() && s.fixing == .Some("builtin:gh-telemetry")
+    let bold = made("fix")
+    bold.prefs.confirm_fixes = false
+    bold.request_fix("builtin:gh-telemetry")
+    assert bold.confirming.is_none() && bold.fixing == .Some("builtin:gh-telemetry")
+}
+
+test "any language can be typed" {
+    let s = made("settings")
+    s.choose_language(.None)
+    s.language_edit = "Català"
+    assert if s.edited_settings() is .Some(x) { x.agent.language == "Català" } else { false }
+    s.choose_language(.Some("es"))
+    assert if s.edited_settings() is .Some(x) { x.agent.language == "es" } else { false }
+}
+
+test "the counts agree with the lists and skip what could not be read" {
+    let s = made("attention")
+    // 4 findings and 3 failing checks; the Brave check could not be read.
+    assert s.attention_count() == 7 && s.visible().len() == 7 && !listed_keys(s).contains("check:builtin:brave-telemetry")
+    let all = made("fixed")
+    assert all.count(.Attention) == .Some(7) && all.count(.Fixed) == .Some(2) && all.count(.Ignored) == .Some(3)
+    for tab in TABS {
+        all.select_tab(tab)
+        if all.count(tab) is .Some(n) { assert all.visible().len() == n }
+    }
+}
+
+test "opening the app during a run follows it" {
+    let s = made("attention")
+    let Some(h) = s.health.clone() else { assert false; return }
+    let Some(last) = h.last_run.clone() else { assert false; return }
+    s.health = .Some(vigia.Health { active_run: .Some(7), last_run: .Some(vigia.RunSummary { id: 7, status: .Running, planned: 12, analyzed: 4, failed: 1, ..last }), ..h })
+    let reply = snapshot_of(s)
+    s.apply(move reply)
+    assert s.run == .Some(RunView { id: 7, planned: 12, done: 5, failed: 1, message: "in progress" })
+    // The end of #7 was missed and #8 started elsewhere: the snapshot switches over.
+    if s.health.clone() is .Some(now) { s.health = .Some(vigia.Health { active_run: .Some(8), ..now }) }
+    let next = snapshot_of(s)
+    s.apply(move next)
+    assert s.active_run_id() == .Some(8)
+}
+
+test "stopping a run" {
+    let s = made("running")
+    s.cancel_run()
+    assert s.cancelling && (if s.run is .Some(r) { r.message == "stopping" } else { false })
+    s.apply(.Cancelled(.Err("run #7 is not in progress")))
+    // A stop that failed can be tried again.
+    assert !s.cancelling && said(s) == "Cannot stop the run: run #7 is not in progress"
+    s.cancel_run()
+    s.apply(.Event(finished_run(7, .Cancelled, 5, 0)))
+    assert s.run.is_none() && !s.cancelling && said(s) == "Run #7 stopped: 5 analyzed before it was canceled."
+}
+
+test "the filter works on every view and components group by source" {
+    let s = made("attention")
+    s.search = "telemetry"
+    assert listed_keys(s) == ["check:builtin:gh-telemetry"]
+    s.select_tab(.Configuration)
+    // gh and Brave.
+    assert s.visible().len() == 2
+    s.search = ""
+    s.select_tab(.Components)
+    assert group_titles(s) == ["Homebrew formulae", "Homebrew casks", "pnpm"]
+    s.filter = .Outdated
+    assert finding_keys(s, s.components()) == ["brew:python@3.15", "cask:electron"]
+    s.filter = .NotAssessed
+    assert finding_keys(s, s.components()) == ["pnpm:typescript"]
+    s.filter = .WithCves
+    assert finding_keys(s, s.components()) == ["brew:ffmpeg", "brew:libyaml"]
+}
+
+test "ignoring a check asks for a reason and records it as built in" {
+    let s = made("configuration")
+    s.begin_ignore("builtin:homebrew-analytics")
+    assert s.accepting == .Some(Accepting { component: "builtin", finding: "builtin:homebrew-analytics" }) && s.deeds[s.deeds.len() - 1] is .Focus(.Reason)
+    s.confirm_accept()
+    assert s.accepting.is_some()
+    s.reason = "the admin wants it"
+    s.confirm_accept()
+    assert s.accepting.is_none()
+}
+
+test "scenes are connected unless they show the service stopped, and depend on nothing else" {
+    for name in SCENES {
+        let s = made(name)
+        assert s.can_act() == !name.ends_with("offline")
+        assert s.fixture && !s.connected && s.prefs == Prefs { language: .Some("en") }
+    }
+}
+
+test "the detail never shows something out of sight" {
+    let s = made("ai-check")
+    let ai = s.selected.clone()
+    s.select_tab(.Configuration)
+    // A check is in both views.
+    assert s.selected == ai
+    s.select_tab(.Components)
+    assert s.selected is .Some(.Component(_))
+    let none = made("attention")
+    none.select_tab(.Ignored)
+    assert none.selected.is_none()
+}
+
+test "findings filter by what found them" {
+    let s = made("ai-check")
+    let all = listed_keys(s).len()
+    s.filter_origin(.Some(.Static))
+    let fixed_rules = listed_keys(s)
+    s.filter_origin(.Some(.Ai))
+    let ai = listed_keys(s)
+    assert ai == ["row:brew:python@3.15", "row:cask:electron", "check:agent:app:com.example.editor:1"]
+    // A scanner reported it, though the AI triaged it.
+    assert fixed_rules.contains("row:brew:ffmpeg") && ai.len() + fixed_rules.len() == all
+}
+
+test "ignoring a component and taking it back" {
+    let s = made("ignore-verdict")
+    assert s.is_accepting("brew:ffmpeg", vigia.CURRENT_VERDICT)
+    s.apply(.Accepted { entry: vigia.AcceptEntry { component: "brew:ffmpeg", finding: vigia.CURRENT_VERDICT, reason: "why" }, result: .Ok(()) })
+    // The next finding takes its place in the detail.
+    assert s.selected == .Some(.Component("brew:libyaml"))
+    let back = made("ignored-verdict")
+    assert !attends(back, "brew:libyaml") && back.shown_component() == .Some("brew:libyaml")
+    back.restoring = true
+    back.apply(.Unaccepted { component: "brew:libyaml", finding: "verdict:watch@0.2.7", result: .Ok(()) })
+    assert !back.restoring && back.selected == .Some(.Ignored { component: "builtin", finding: "builtin:do-not-track" })
+}
+
+test "an upgrade the analysis cannot vouch for does not read as fixed" {
+    let s = made("fixed-component")
+    let places = s.fixed_components()
+    let tag = if s.line_of(.Finding(places[0])).tag is .Some(p) { p.words.clone() } else { "" }
+    assert tag == "Fixed"
+    s.change { mut d => for f in mut d.findings { if f.fixed.is_some() { if f.assessment.clone() is .Some(a) { f.assessment = .Some(vigia.Assessment { verdict: .Unknown, ..a }) } } } }
+    assert if s.line_of(.Finding(places[0])).tag is .Some(p) { p.words == "Unconfirmed" } else { false }
+    s.change { mut d => for f in mut d.findings { if f.fixed.is_some() { f.assessment = .None } } }
+    assert if s.line_of(.Finding(places[0])).tag is .Some(p) { p.words == "Re-check due" } else { false }
+}
+
+test "unsaved changes are marked and survive leaving" {
+    let s = made("settings")
+    s.edit(.Npm)
+    s.time_edit = "07:00"
+    assert s.section_edited(.Runs) && s.section_edited(.Sources) && !s.section_edited(.Analysis)
+    s.menu = .Some(.Scheme)
+    s.close_settings()
+    assert s.menu.is_none()
+    s.open_settings()
+    assert s.section_edited(.Runs) && s.section_edited(.Sources)
+}
+
+test "a notification names the first thing and counts the rest" {
+    let s = made("attention")
+    let items: Vec<vigia.NoticeItem> = []
+    assert s.notice_body(vigia.Notice { id: 1, run_id: 1, created_at: SCENE_NOW, items: items.clone() }).is_none()
+    for subject in ["ffmpeg 8.0", "gh telemetry", "pnpm"] { items.push(vigia.NoticeItem { kind: "verdict", subject: subject.clone(), message: "" }) }
+    let notice = vigia.Notice { id: 4, run_id: 1, created_at: SCENE_NOW, items }
+    assert s.notice_body(notice) == .Some("ffmpeg 8.0 and 2 more")
+    // Only while the app is in the background, and never from a scene.
+    s.fixture = false
+    s.deeds = []
+    s.apply(.Event(.NoticeCreated { notice: notice.clone() }))
+    s.focused = false
+    s.apply(.Event(.NoticeCreated { notice: notice.clone() }))
+    let posted: u64 = 0
+    for deed in s.deeds { if deed is .Notify { .. } { posted += 1 } }
+    assert posted == 1
+}
+
+test "the first run writes in the language of the window" {
+    let s = scene("welcome", "es", true) ?? State.new("es", true)
+    s.connected = true
+    s.start_first_run()
+    assert s.running() && (if s.deeds[0] is .Ask(.FirstRun(language)) { language == "es" } else { false })
+    let english = made("welcome")
+    english.connected = true
+    english.start_first_run()
+    assert english.deeds[0] is .Ask(.Run(_))
+}
+
+test "times are told from now and in the zone of the Mac" {
+    let s = made("attention")
+    assert s.ago("2026-12-23T11:59:30Z") == "just now" && s.ago("2026-12-23T11:15:00Z") == "45m ago" && s.ago("2026-12-20T11:00:00Z") == "3d ago"
+    assert s.local("2026-12-23T08:05:00Z") == "Wed 08:05" && s.took("2026-12-23T08:00:00Z", "2026-12-23T08:07:11Z") == "7 min 11 s"
+    // An hour more in summer.
+    let summer = std.time.parse_rfc3339("2026-03-29T01:00:00Z")?
+    let winter = std.time.parse_rfc3339("2026-10-25T01:00:00Z")?
+    s.zone = Zone { changes: [(std.i64.MIN, 3600), (summer.ns, 7200), (winter.ns, 3600)] }
+    assert s.local("2026-12-23T23:30:00Z") == "Thu 00:30" && s.local("2026-07-01T10:00:00Z") == "Wed 12:00"
+}

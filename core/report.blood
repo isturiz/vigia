@@ -1,0 +1,127 @@
+/// Markdown report of everything vigia knows.
+namespace vigia
+
+/// `2026-12-23 10:00 UTC`
+priv fn moment(text: str) -> str { "${std.time.format_civil(std.time.utc(instant(text)), "%Y-%m-%d %H:%M")} UTC" }
+
+priv fn links(sources: Vec<str>) -> str { std.text.join(sources.map { s => "<$s>" }, ", ") }
+
+/// Lines of text that build up a document.
+struct Page { text: str = "" }
+priv fn Page.line(mut p: Page, text: str) { p.text.push("$text\n") }
+
+pub fn report_markdown(r: FindingsResponse, now: std.time.Timestamp) -> str {
+    let p = Page {}
+    p.line("# vigia report\n")
+    let head = "Generated ${moment(std.time.format_rfc3339(now))} · ${r.findings.len()} components"
+    if r.last_run is .Some(run) { head.push(" · last run #${run.id} ${run.status.label()} (${moment(run.started_at)})") }
+    p.line("$head\n")
+    p.attention(r.findings)
+    p.configuration(r.checks)
+    p.pending(r.findings)
+    p.assessed(r.findings)
+    p.fixed(r.findings, r.checks)
+    if !r.ignored.is_empty() { p.line("\n## Ignored\n") }
+    for i in r.ignored {
+        let what = match i.subject {
+            .Some(.Check(check)) => if check.problem.is_empty() { "${i.entry.component} ${i.entry.finding}" } else { "${check.problem} (`${i.entry.finding}`)" }
+            .Some(_) => "${i.entry.component} ${i.entry.finding}"
+            .None => "${i.entry.component} ${i.entry.finding} (no longer applies)"
+        }
+        p.line("- $what: ${i.entry.reason}")
+    }
+    p.text.clone()
+}
+
+priv fn Page.attention(mut p: Page, findings: Vec<Finding>) {
+    let all = findings.filter { f => f.needs_attention() }
+    by_urgency(mut all)
+    p.line("## Vulnerabilities and upgrades\n")
+    if all.is_empty() { p.line("Nothing needs attention.\n") }
+    for f in all {
+        let .Some(a) = f.assessment else { continue }
+        p.line("### ${f.key} ${f.component.version} — ${wire(a.verdict)} (risk: ${wire(a.risk)})\n")
+        p.line("${a.summary}\n")
+        for v in a.vulnerabilities {
+            let applies = match v.applies {
+                .Yes => "applies"
+                .No => "does not apply"
+                .Uncertain => "uncertain"
+            }
+            let fixed_in = if v.fixed_in is .Some(version) { ", fixed in $version" } else { "" }
+            p.line("- **${v.id}** (${wire(v.severity)}, $applies$fixed_in): ${v.rationale} ${links(v.sources)}")
+        }
+        if a.upgrade is .Some(u) {
+            p.line("- Upgrade to ${u.target_version}: ${u.recommendation}")
+            for fix in u.security_fixes { p.line("  - security: $fix") }
+            for r in u.regressions { p.line("  - regression: ${r.description} <${r.source}>") }
+        }
+        if !a.sources.is_empty() { p.line("- Sources: ${links(a.sources)}") }
+        let used = if a.usage is .Some(u) { ", ${u.brief()}" } else { "" }
+        p.line("- Assessed ${moment(a.assessed_at)} with ${a.made_with()}$used${if f.stale { " (due again)" } else { "" }}\n")
+    }
+}
+
+/// Configuration findings, one section per kind of risk (privacy is not a CVE).
+priv fn Page.configuration(mut p: Page, checks: Vec<CheckResult>) {
+    let failing = checks.filter { c => !(c.status is .Pass) }
+    by_concern(mut failing)
+    if failing.is_empty() { p.line("## Configuration\n\nAll ${checks.len()} checks pass.\n") }
+    let current: Option<Concern> = .None
+    for c in failing {
+        let concern = c.check.category.concern()
+        if current != .Some(concern) {
+            p.line("## ${concern.title()}\n")
+            current = .Some(concern)
+        }
+        let status = if c.status is .Fail { wire(c.check.severity) } else { "unknown" }
+        let fix = if c.check.fix is .Some(f) { " Automatic fix: `${f.action.describe()}`." } else { "" }
+        p.line("- **${c.check.headline(c.status)}** ($status, `${c.check.id}`) — observed: ${c.observed}. Fix: ${c.check.remediation}$fix ${links(c.check.sources)}")
+    }
+    let passing = checks.len() - failing.len()
+    if passing > 0 && !failing.is_empty() { p.line("\n$passing other checks pass.") }
+    p.line("")
+}
+
+priv fn Page.pending(mut p: Page, findings: Vec<Finding>) {
+    let all = findings.filter { f => f.awaits_analysis() }
+    if all.is_empty() { return }
+    p.line("## Awaiting analysis (${all.len()})\n")
+    for f in all {
+        let known = if f.vulnerabilities.is_empty() { "" } else { " — ${f.vulnerabilities.len()} known vulnerabilities" }
+        p.line("- ${f.key} ${f.component.version}$known")
+    }
+    p.line("")
+}
+
+priv fn Page.assessed(mut p: Page, findings: Vec<Finding>) {
+    p.line("## Assessed\n\n| Component | Version | Verdict | Risk | Assessed |\n|---|---|---|---|---|")
+    let all = findings.filter { f => f.assessment.is_some() && !f.acts_now() }
+    all.sort_by { a, b =>
+        let x = if a.assessment is .Some(one) { one.verdict.rank() } else { 0 }
+        let y = if b.assessment is .Some(one) { one.verdict.rank() } else { 0 }
+        x.cmp(y).then(a.key.cmp(b.key))
+    }
+    for f in all {
+        let .Some(a) = f.assessment else { continue }
+        let note = if f.superseded() { " (for ${a.version}; re-check due)" } else if f.stale { " (due)" } else { "" }
+        p.line("| ${f.key} | ${f.component.version} | ${wire(a.verdict)}$note | ${wire(a.risk)} | ${std.time.format_date(std.time.utc(instant(a.assessed_at)).date)} |")
+    }
+}
+
+/// What stopped being a problem: checks that pass after failing and components upgraded
+/// past a version that needed action.
+priv fn Page.fixed(mut p: Page, findings: Vec<Finding>, checks: Vec<CheckResult>) {
+    let lines: Vec<str> = []
+    for f in findings {
+        let .Some(past) = f.fixed else { continue }
+        let pending = match f.verdict() {
+            .None => "; re-check due"
+            .Some(.Unknown) => "; not confirmed"
+            .Some(_) => ""
+        }
+        lines.push("- ${f.key}: ${past.version} → ${f.component.version} (was ${wire(past.verdict)}$pending)")
+    }
+    for c in checks { if c.resolved is .Some(r) { lines.push("- ${c.check.title} (${moment(r.at)})") } }
+    if !lines.is_empty() { p.line("\n## Fixed\n\n${std.text.join(lines, "\n")}") }
+}

@@ -1,0 +1,146 @@
+/// The window: three columns (the navigation, the list of the current view and the detail
+/// of what is selected), or the settings, which take it whole. Menus, dialogs and messages
+/// go over everything.
+namespace vigia.desktop
+
+const NAV_WIDTH: f32 = 208.0
+const LIST_WIDTH: f32 = 364.0
+
+fn window(s: State, mut v: ui.View<Msg>) {
+    let (w, h) = (v.width(), v.height())
+    bind_keys(s, mut v)
+    let paper = v.style(ui.Style { bg: .Some(rgb(s.theme.base)) })
+    v.stack("window", ui.Box { h: .Fill, style: paper }) { mut v =>
+        if s.page is .Settings {
+            settings_page(s, mut v, w)
+        } else {
+            v.row("findings", ui.Box.fill()) { mut v =>
+                nav(s, mut v)
+                upright_rule(s, mut v, "after-nav")
+                body(s, mut v, w - NAV_WIDTH - 1.0)
+            }
+        }
+        menu_layer(s, mut v, w, h)
+        context_layer(s, mut v, w, h)
+        confirm_layer(s, mut v)
+        shortcuts_layer(s, mut v)
+        message_layer(s, mut v)
+        tip_layer(s, mut v, w, h)
+    }
+}
+
+/// The list of the current view and the detail of what is selected.
+priv fn body(s: State, mut v: ui.View<Msg>, w: f32) {
+    if s.data.is_none() {
+        if s.connection is .Offline(why) {
+            alone(mut v) { mut v => offline(s, mut v, why) }
+            return
+        }
+        if s.connection is .Connecting {
+            alone(mut v) { mut v =>
+                v.row("connecting", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.spinner(mut v, "turning", 14.0, rgb(s.theme.muted))
+                    say(mut v, .Caption, s.t("Connecting to the vigia service…"), s.theme.muted)
+                }
+            }
+            return
+        }
+    }
+    if s.tab is .Overview {
+        overview(s, mut v, w)
+        return
+    }
+    list(s, mut v)
+    upright_rule(s, mut v, "after-list")
+    v.col("detail", ui.Box.fill()) { mut v =>
+        run_bar(s, mut v, w - LIST_WIDTH - 1.0)
+        rule(s, mut v, "under-bar")
+        detail(s, mut v, w - LIST_WIDTH - 1.0)
+    }
+}
+
+/// Something alone in the middle of what the navigation leaves.
+@inline
+priv fn alone(mut v: ui.View<Msg>, content: |mut ui.View<Msg>| -> ()) {
+    v.col("alone", ui.Box.fill()) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: BAR } }) { mut v => v.space() }
+        titlebar(mut v)
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { bottom: BAR } }) { mut v => content(mut v) }
+    }
+}
+
+/// The bar over the detail: when runs happened and will happen, and starting one.
+fn run_bar(s: State, mut v: ui.View<Msg>, w: f32) {
+    // The first run has a button of its own, in the middle of the page.
+    let first = s.tab is .Overview && s.never_ran()
+    let act = if s.running() {
+        Button {
+            key: "stop-run", label: s.t(if s.cancelling { "Stopping…" } else { "Stop" }), help: s.t("Stop the run; what it analyzed so far stays  ⌘.")
+            disabled: s.cancelling || s.active_run_id().is_none(), does: .Command(.StopRun)
+        }
+    } else {
+        Button { key: "run-now", label: s.t("Run now"), look: .Contrast, help: s.t("Analyze what is due now  ⇧⌘R"), disabled: !(s.connection is .Online), does: .Command(.RunNow) }
+    }
+    let taken = 28.0 + 16.0 + 28.0 + 8.0 + (if first { 0.0 } else { act.width(s) + 8.0 }) + (if s.running() { 24.0 } else { 0.0 })
+    v.row("run-bar", ui.Box { h: .Fixed { pt: BAR }, gap: 8.0, align: .Center, pad: ui.Insets { left: 28.0, right: 16.0 } }) { mut v =>
+        say_in(s, mut v, "schedule", .Caption, s.schedule_words(), s.theme.muted, w - taken - 8.0)
+        v.space()
+        icon_button(s, mut v, "refresh", "arrow.clockwise", s.t("Refresh"), s.t("Reload the findings  ⌘R"), .Ghost, 28.0, false, .Command(.Refresh))
+        if !first {
+            if s.running() { ui.kit.spinner(mut v, "turning", 14.0, rgb(s.theme.muted)) }
+            button(s, mut v, move act)
+        }
+    }
+    titlebar(mut v)
+}
+
+/// "Last run 2h ago, succeeded · Next Fri 09:30".
+priv fn State.schedule_words(s: State) -> str {
+    let .Some(h) = s.health else { return "" }
+    let last = if h.last_run is .Some(run) {
+        if h.active_run == .Some(run.id) {
+            s.f("Run started {when}", [("when", s.ago(run.started_at))])
+        } else {
+            s.f("Last run {when} · {status}", [("when", s.ago(run.started_at)), ("status", s.t(run.status.label()))])
+        }
+    } else { s.t("No runs yet") }
+    let .Some(next) = h.next_scheduled else { return last }
+    let due = if (try std.time.parse_rfc3339(next)) is .Ok(at) { at.ns <= s.now.ns } else { false }
+    if due { s.f("{last} · Scheduled run due", [("last", last)]) } else { s.f("{last} · Next {when}", [("last", last), ("when", s.local(next))]) }
+}
+
+/// Nothing was ever analyzed, and nothing is on its way.
+fn State.never_ran(s: State) -> bool {
+    let none = if s.health is .Some(h) { h.last_run.is_none() } else { false }
+    s.runs.is_empty() && none && s.connection is .Online && !s.running()
+}
+
+/// The title says what needs attention (Mission Control, the Window menu).
+fn State.title(s: State) -> str {
+    let n = s.attention_count()
+    if n == 0 { "vigia" } else { "vigia — ${s.n("need attention", n)}" }
+}
+
+priv fn offline(s: State, mut v: ui.View<Msg>, why: str) {
+    let t = s.theme
+    let w: f32 = 440.0
+    v.col("offline", ui.Box { w: .Fixed { pt: w }, gap: 20.0 }) { mut v =>
+        v.col("head", ui.Box { gap: 6.0 }) { mut v =>
+            symbol(mut v, "server.rack", 26.0, t.icon)
+            gap(mut v, "air", 2.0)
+            paragraph(s, mut v, "title", .Title, s.t("The vigia service is not running"), t.text, w)
+            paragraph(s, mut v, "words", .Caption, s.t("It keeps the findings and runs the analyses. Start it from a terminal and this window connects on its own."), t.muted, w)
+            // The usual reason says what the heading already says.
+            if why != NOT_RUNNING { paragraph(s, mut v, "why", .Caption, s.t(why), t.muted, w) }
+        }
+        v.col("background", ui.Box { gap: 6.0 }) { mut v =>
+            say(mut v, .Caption, s.t("In the background, now and every time you log in"), t.muted)
+            command_box(s, mut v, "copy-install", "vigia service install", w)
+        }
+        v.col("terminal", ui.Box { gap: 6.0 }) { mut v =>
+            say(mut v, .Caption, s.t("Only while a terminal is open"), t.muted)
+            command_box(s, mut v, "copy-serve", "vigia serve", w)
+        }
+        button(s, mut v, Button { key: "retry", label: s.t("Try again"), does: .Command(.Refresh) })
+    }
+}

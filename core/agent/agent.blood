@@ -1,0 +1,132 @@
+/// The agent: one analysis per component, returned as structured output and validated
+/// before anything is stored.
+namespace vigia
+
+/// Result of one analysis.
+@derive(Eq, Show, std.Json)
+pub struct Analysis {
+    pub output: AgentOutput
+    /// The model that answered, when the provider says which.
+    pub model: Option<str>
+    pub usage: Option<Usage>
+}
+
+/// Why a provider gave no result.
+@derive(Eq, Show, std.Json)
+pub enum AnalyzeError {
+    /// It could not run, or stopped halfway.
+    Process(str)
+    /// It ran and reported an error.
+    Agent(str)
+    /// It answered something else than asked.
+    Output(str)
+}
+
+/// What went wrong, without saying that an analysis was under way.
+pub fn AnalyzeError.message(e: AnalyzeError) -> str {
+    match e {
+        .Process(message) | .Agent(message) | .Output(message) => message.clone()
+    }
+}
+
+pub fn AnalyzeError.describe(e: AnalyzeError) -> str {
+    match e {
+        .Process(message) => message.clone()
+        .Agent(message) => "agent reported an error: $message"
+        .Output(message) => "invalid agent output: $message"
+    }
+}
+
+/// An analysis that gave no result, with what it used up to then.
+@derive(Eq, Show, std.Json)
+pub struct Failure {
+    pub error: AnalyzeError
+    pub usage: Option<Usage> = .None
+}
+
+/// Whoever turns a planned job into an [[vigia.Analysis]]. The agent settings are passed on
+/// every call so config edits apply without a restart.
+pub shareable service Analyst {
+    fn analyze(job: Job, config: AgentConfig) -> Analysis fails { Failure }
+    /// Whether each provider can run analyses here.
+    fn providers(config: AgentConfig) -> Vec<ProviderStatus>
+    /// The models a provider offers right now. `refresh` asks it again instead of answering
+    /// with a recent list.
+    fn models(provider: Provider, config: AgentConfig, refresh: bool) -> Vec<ModelInfo> fails { AnalyzeError }
+    /// Saves the API key of a provider that needs one, once the provider accepts it; `None`
+    /// forgets it.
+    fn set_api_key(provider: Provider, key: Option<Secret>) fails { AnalyzeError }
+}
+
+/// Source attributes that describe the package, not this machine.
+const SHARED_ATTRIBUTES: [str; 12] = [
+    "tap", "pinned", "deprecated", "disabled", "auto_updates", "distribution", "updater", "build",
+    "installer_version", "running_version", "electron", "installed_by",
+]
+
+/// The component as the agent sees it: identity, versions and public metadata. Facts about
+/// this machine (where the component is installed, the command that reads its version,
+/// anything a source may add later) stay local: attributes are an allow-list.
+@derive(std.Json)
+struct AgentComponent {
+    source: str
+    name: str
+    ecosystem: Ecosystem
+    version: str
+    latest_version: Option<str>
+    description: Option<str>
+    homepage: Option<str>
+    repository: Option<str>
+    requested: bool
+    @std.Json(omit_empty: true) attributes: Map<str, str>
+}
+
+@derive(std.Json)
+struct PreviousAssessment {
+    version: str
+    verdict: Verdict
+    summary: str
+    assessed_at: str
+}
+
+/// Input document embedded in the prompt.
+@derive(std.Json)
+struct AgentInput {
+    today: str
+    /// Language for every prose field of the answer.
+    language: str
+    component_key: str
+    component: AgentComponent
+    coverage: Coverage
+    tasks: Vec<Task>
+    known_vulnerabilities: Vec<Vulnerability>
+    previous_assessment: Option<PreviousAssessment>
+}
+
+/// The part of the prompt that changes with the job; `language` is a code or a name.
+pub fn agent_input(job: Job, language: str) -> str needs { std.sys.Clock } {
+    let c = job.item.component
+    let shared: Map<str, str> = Map.new()
+    c.attributes.for_each { name, value => for known in SHARED_ATTRIBUTES { if name == known { shared.insert(name.clone(), value.clone()) } } }
+    let now = std.sys.Clock.wall()
+    let previous: Option<PreviousAssessment> = .None
+    if job.previous is .Some(a) {
+        previous = .Some(PreviousAssessment { version: a.version.clone(), verdict: a.verdict, summary: a.summary.clone(), assessed_at: a.assessed_at.clone() })
+    }
+    let input = AgentInput {
+        today: std.time.format_date((std.time.local(now) ?? std.time.utc(now)).date),
+        language: language_name(language),
+        component_key: job.item.key.clone(),
+        component: AgentComponent {
+            source: c.source.clone(), name: c.name.clone(), ecosystem: c.ecosystem, version: c.version.clone(), latest_version: c.latest_version.clone(),
+            description: c.description.clone(), homepage: c.homepage.clone(), repository: c.repository.clone(), requested: c.requested, attributes: shared,
+        },
+        coverage: job.item.coverage, tasks: job.tasks.clone(), known_vulnerabilities: job.item.vulnerabilities.clone(), previous_assessment: previous,
+    }
+    "<input>\n${std.json.encode_pretty(input)}\n</input>\n"
+}
+
+/// Creates the empty directory a provider's program runs in.
+pub fn make_work_dir(dir: str) needs { std.sys.Fs } fails { AnalyzeError } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail AnalyzeError.Process("cannot create $dir: ${describe(kind)}") }
+}

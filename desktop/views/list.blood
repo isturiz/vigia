@@ -1,0 +1,208 @@
+/// The list of the current view: findings, checks, ignored risks, components or runs.
+namespace vigia.desktop
+
+fn list(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme
+    v.col("list", ui.Box { w: .Fixed { pt: LIST_WIDTH }, h: .Fill }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: BAR }, gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            say(mut v, .Heading, s.t(s.tab.title()), t.text)
+            say(mut v, .Caption, s.summary(), t.muted)
+        }
+        titlebar(mut v)
+        rule(s, mut v, "under-bar")
+        filters(s, mut v)
+        v.scroll(s.list_name(), ui.Box.fill()) { mut v =>
+            v.col("rows", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, top: if s.tab is .Runs { 8.0 } else { 0.0 }, bottom: 12.0 } }) { mut v => rows(s, mut v) }
+        }
+    }
+}
+
+/// What the list is called. Every view remembers how far it was scrolled; what a filter
+/// leaves is another list, which starts at the top.
+fn State.list_name(s: State) -> str {
+    let filter = match s.filter { .All => "", .Outdated => "outdated", .WithCves => "cves", .NotAssessed => "pending" }
+    let origin = match s.origin { .Some(.Static) => "static", .Some(.Ai) => "ai", .None => "" }
+    "rows:${s.tab.title()}:${if s.tab is .Components { filter } else { origin }}:${s.search.trim()}"
+}
+
+priv fn rows(s: State, mut v: ui.View<Msg>) {
+    let groups = s.groups()
+    if groups.is_empty() {
+        let (title, words) = s.empty_words()
+        // Nothing to attend to is good news.
+        let icon = if s.tab is .Attention { Tab.Fixed.icon() } else { s.tab.icon() }
+        v.col("empty", ui.Box { pad: ui.Insets.xy(8.0, 20.0) }) { mut v => nothing(s, mut v, "nothing", icon, title, words, LIST_WIDTH - 32.0) }
+        return
+    }
+    // A single group called like the view would only repeat its title.
+    let titled = groups.len() > 1 || !(s.tab is .Runs)
+    for g in groups {
+        if titled {
+            v.row("group:${g.title}", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, top: 14.0, bottom: 6.0 } }) { mut v =>
+                say(mut v, .SmallStrong, s.t(g.title), s.theme.muted)
+                say(mut v, .Small, "${g.rows.len()}", s.theme.faint)
+            }
+        }
+        for row in g.rows { list_row(s, mut v, row) }
+    }
+}
+
+/// What the view adds up to, next to its title.
+priv fn State.summary(s: State) -> str {
+    let .Some(d) = s.data else { return "" }
+    match s.tab {
+        .Components => s.f("{done} of {total} analyzed", [("done", "${s.analyzed_count()}"), ("total", "${d.findings.len()}")])
+        .Configuration => {
+            let safe: u64 = 0
+            for c in d.checks { if c.status is .Pass { safe += 1 } }
+            s.f("{done} of {total} pass", [("done", "$safe"), ("total", "${d.checks.len()}")])
+        }
+        _ => ""
+    }
+}
+
+/// The text filter and, where it makes sense, one by kind.
+priv fn filters(s: State, mut v: ui.View<Msg>) {
+    if s.tab is .Runs { return }
+    let w = LIST_WIDTH - 24.0
+    v.col("filters", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 12.0, bottom: 4.0 } }) { mut v =>
+        field(s, mut v, "search", .Search, s.t("Filter…  ⌘F"), s.search, .Fill, "magnifyingglass")
+        if s.tab.has_origins() {
+            let titles: Vec<str> = []
+            let chosen: u64 = 0
+            for i in 0..ORIGINS.len() {
+                titles.push(s.t(ORIGINS[i].1))
+                if ORIGINS[i].0 == s.origin { chosen = i }
+            }
+            segments(s, mut v, "origin-filter", titles, chosen, w, |i| .Origin(ORIGINS[i].0))
+        }
+        if s.tab is .Components {
+            let titles: Vec<str> = []
+            let chosen: u64 = 0
+            for i in 0..COMPONENT_FILTERS.len() {
+                titles.push(s.t(COMPONENT_FILTERS[i].1))
+                if COMPONENT_FILTERS[i].0 == s.filter { chosen = i }
+            }
+            segments(s, mut v, "component-filter", titles, chosen, w, |i| .Components(COMPONENT_FILTERS[i].0))
+        }
+    }
+}
+
+/// What an empty list says: why it is empty and what to do about it.
+fn State.empty_words(s: State) -> (str, str) {
+    let (title, words) = if s.data.is_none() { ("Loading…", "") }
+        else if s.search.trim() != "" { ("No matches", "Nothing matches the filter. Esc clears it.") }
+        else if s.tab.has_origins() && s.origin.is_some() && s.count(s.tab) != .Some(0) { ("Nothing of this kind", "Choose All to see what the other kind of analysis found.") }
+        else { match s.tab {
+            // It has no list.
+            .Overview => ("", "")
+            .Attention => ("All clear", "Nothing needs attention.")
+            .Fixed => ("Nothing fixed yet", "Settings that pass again and components you upgrade out of a problem are listed here.")
+            .Ignored => ("Nothing ignored", "Ignore a finding to move it here, with your reason. You can take it back at any time.")
+            .Components => if s.filter is .All { ("No components yet", "The first run finds them.") } else { ("No components in this view", "Choose All to see every one.") }
+            .Configuration => ("No checks evaluated yet", "Check settings again (⇧⌘K) runs them.")
+            .Runs => ("No runs yet", "Run now (⇧⌘R) starts one.")
+        } }
+    (if title == "" { "" } else { s.t(title) }, if words == "" { "" } else { s.t(words) })
+}
+
+/// What a row says: a title and a tag over a line of details.
+struct Line { title: str, tag: Option<Pill>, details: str, by_ai: bool = false, strong: bool = false }
+
+fn State.line_of(s: State, row: Row) -> Line {
+    if row is .Run(i) { return s.run_line(s.runs[i]) }
+    let .Some(d) = s.data else { return Line { title: "", tag: .None, details: "" } }
+    match row {
+        .Finding(i) => s.finding_line(d.findings[i])
+        .Check(i) => s.check_line(d.checks[i])
+        .Ignored(i) => s.ignored_line(d.ignored[i])
+        .Run(i) => s.run_line(s.runs[i])
+    }
+}
+
+priv fn list_row(s: State, mut v: ui.View<Msg>, row: Row) {
+    let t = s.theme
+    let about = s.selection_of(row)
+    let line = s.line_of(row)
+    let on = if s.selected is .Some(it) { it == about } else { false }
+    let inner = LIST_WIDTH - 32.0
+    let tag_w: f32 = if line.tag is .Some(p) { p.width(s) + 8.0 } else { 0.0 }
+    let key = about.key()
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(if on { rgb(t.layer2) } else { ui.Color.clear() }), hover_bg: .Some(if on { rgb(t.layer2) } else { t.touched() }) })
+    let g = v.open_col(key, ui.Box { gap: 3.0, pad: ui.Insets.all(8.0), style: st })
+    press(mut v, line.title, if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, .Select(about.clone()))
+    v.row("heading", ui.Box { gap: 8.0 }) { mut v =>
+        paragraph(s, mut v, "title", if line.strong { .UiStrong } else { .Ui }, line.title, t.text, inner - tag_w, 2)
+        if line.tag is .Some(p) { v.row("tag-room", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v => pill(s, mut v, "tag", p) } }
+    }
+    v.row("details", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        say_in(s, mut v, "words", .Caption, line.details, t.muted, inner - (if line.by_ai { 22.0 } else { 0.0 }))
+        if line.by_ai { symbol(mut v, Origin.Ai.icon(), 11.0, t.icon) }
+    }
+    v.end(move g)
+    listen(s, mut v, key, "", if about is .Run(_) { .None } else { .Some(about.clone()) })
+}
+
+priv fn State.finding_line(s: State, f: vigia.Finding) -> Line {
+    let t = s.theme
+    let c = f.component
+    let facts: Vec<str> = []
+    // Components are grouped by source: no need to repeat it.
+    if !(s.tab is .Components) { facts.push(s.t(c.source_name())) }
+    let verdict = f.verdict()
+    let tag: Pill = if s.tab is .Fixed && f.fixed is .Some(past) {
+        // The same component reads as what was fixed in one view, and as it is now in the
+        // others.
+        facts.push("${past.version} → ${c.version}")
+        if verdict is .Some(.Unknown) { Pill { words: s.t("Unconfirmed"), tint: t.warning } }
+        else if verdict.is_some() { Pill { words: s.t("Fixed"), tint: t.success } }
+        else { s.plain_pill("Re-check due") }
+    } else {
+        facts.push(if c.latest_version is .Some(latest) { if c.is_outdated() { "${c.version} → $latest" } else { c.version.clone() } } else { c.version.clone() })
+        if !f.vulnerabilities.is_empty() { facts.push(s.n("CVEs", f.vulnerabilities.len())) }
+        if verdict is .Some(now) {
+            if f.ignored.is_some() { s.plain_pill("Ignored") } else {
+                if f.stale { facts.push(s.t("re-check due")) }
+                s.verdict_pill(now)
+            }
+        }
+        else if f.assessment.is_some() { s.plain_pill("Re-check due") }
+        else if c.is_missing() { Pill { words: s.t("Not on disk"), tint: t.warning } }
+        else { Pill { words: s.t("Not analyzed"), tint: Tint { fg: t.muted, bg: t.base, icon: t.icon } } }
+    }
+    Line { title: c.display_name(), tag: .Some(tag), details: std.text.join(facts, " · "), by_ai: s.tab.has_origins() && origin_of_finding(f) is .Ai }
+}
+
+priv fn State.check_line(s: State, c: vigia.CheckResult) -> Line {
+    let words = if c.resolved is .Some(r) { s.resolution(r) }
+        else if c.status is .Fail && c.check.fix.is_some() { s.f("{observed} · Fix available", [("observed", s.told(c.observed))]) }
+        // The bare value ("true") says little without its setting.
+        else if c.status is .Pass && !c.observed.contains(" ") { s.f("Set to {value}", [("value", c.observed.clone())]) }
+        else { s.told(c.observed) }
+    Line { title: s.headline(c.check, c.status), tag: .Some(s.check_pill(c)), details: capitalize(words), by_ai: origin_of_check(c.check.origin) is .Ai }
+}
+
+priv fn State.ignored_line(s: State, i: vigia.Ignored) -> Line {
+    let component = s.finding(i.entry.component)
+    let name = s.name_of(i.entry.component)
+    let (title, tag) = match i.subject {
+        .Some(.Check(check)) => (s.headline(check, .Fail), s.plain_pill("Check"))
+        .Some(.Vulnerability(vulnerability)) => (s.f("{id} in {name}", [("id", vulnerability.id.clone()), ("name", name)]), s.plain_pill("Vulnerability"))
+        .Some(.Verdict) => {
+            let verdict: Option<vigia.Verdict> = if component is .Some(f) { f.verdict() } else { .None }
+            (name.clone(), if verdict is .Some(now) { s.verdict_pill(now) } else { s.plain_pill("Component") })
+        }
+        .None => ("$name · ${i.entry.finding}", s.plain_pill("Lapsed"))
+    }
+    Line { title, tag: .Some(tag), details: i.entry.reason.clone() }
+}
+
+priv fn State.run_line(s: State, r: vigia.RunSummary) -> Line {
+    // The history learns the figures of a run when it ends.
+    let live: Option<RunView> = if s.run is .Some(run) { if run.id == r.id { .Some(run.clone()) } else { .None } } else { .None }
+    let counts = if live is .Some(run) { s.f("{done} of {total} analyzed", [("done", "${run.done}"), ("total", "${run.planned}")]) }
+        else if r.planned > 0 { s.f("{done} of {total} analyzed", [("done", "${r.analyzed}"), ("total", "${r.planned}")]) }
+        else { s.n("components", r.components) }
+    if !r.usage.is_empty() { counts.push(" · ${r.usage.brief()}") }
+    Line { title: s.run_title(r.id), tag: .Some(s.run_pill(r.status)), details: "${s.local(r.started_at)} · ${s.t(vigia.wire(r.trigger))} · $counts", strong: true }
+}

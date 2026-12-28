@@ -1,0 +1,278 @@
+/// HTTP handlers: they translate between requests and the engine.
+///
+/// The server attends to everybody from one thread. What only reads or writes the database
+/// is answered there; what runs commands or asks other machines goes to a few workers, each
+/// request with its own connection to the database.
+namespace vigia
+
+/// A request that failed, with the status and the message its client gets.
+@derive(Eq, Show)
+pub struct ApiError {
+    pub status: u16
+    pub message: str
+}
+
+priv fn rejection(status: u16, message: str) -> ApiError { ApiError { status, message: message.clone() } }
+
+priv enum Route {
+    Health
+    Inventory
+    Findings
+    Component
+    Runs
+    StartRun
+    Run
+    CancelRun
+    Events
+    Report
+    ClaimNotices
+    WatchList
+    AddWatch
+    RemoveWatch
+    AcceptList
+    Accept
+    Unaccept
+    Settings
+    UpdateSettings
+    Models
+    SaveKey
+    ForgetKey
+    RefreshChecks
+    ApplyFix
+}
+
+/// Every route, and whether it is slow. A request's route is its place here.
+priv fn routes() -> Vec<(http.Method, str, Route, bool)> {
+    [
+        (.Get, "/health", .Health, false), (.Get, "/inventory", .Inventory, false), (.Get, "/findings", .Findings, false),
+        (.Get, "/components/*key", .Component, false), (.Get, "/runs", .Runs, false), (.Post, "/runs", .StartRun, true), (.Get, "/runs/{id}", .Run, false),
+        (.Post, "/runs/{id}/cancel", .CancelRun, false), (.Get, "/events", .Events, false), (.Get, "/report", .Report, false),
+        (.Post, "/notice/claim", .ClaimNotices, false), (.Get, "/watch", .WatchList, false), (.Post, "/watch", .AddWatch, false),
+        (.Delete, "/watch/{name}", .RemoveWatch, false), (.Get, "/accept", .AcceptList, false), (.Post, "/accept", .Accept, false),
+        (.Delete, "/accept", .Unaccept, true), (.Get, "/settings", .Settings, true), (.Put, "/settings", .UpdateSettings, true),
+        (.Get, "/models", .Models, true), (.Put, "/api-key", .SaveKey, true), (.Delete, "/api-key", .ForgetKey, true),
+        (.Post, "/checks/refresh", .RefreshChecks, true), (.Post, "/checks/fix", .ApplyFix, true),
+    ]
+}
+
+/// The most a request may carry: settings and keys are small.
+const MAX_BODY: u64 = 256 * 1024
+/// The topic everyone who follows runs subscribes to.
+const RUN_EVENTS: str = "runs"
+const HEARTBEAT_MS: u64 = 15_000
+
+/// A part of the path, decoded. The router hands it over as it was sent.
+priv fn path_param(req: http.Request) -> str fails { ApiError } {
+    let out = ""
+    try { std.url.decode_segment(req.param(0) ?? "", mut out)? } catch { std.Malformed { .. } => fail rejection(400, "malformed path") }
+    out
+}
+
+/// The value of a query parameter, or `None` when the request does not have it.
+priv fn query_param(req: http.Request, name: str) -> Option<str> fails { ApiError } {
+    let pairs = try { http.parse_query_pairs(std.text.from_utf8_lossy(req.query()))? } catch { _ => fail rejection(400, "malformed query") }
+    lookup_any(pairs, name)
+}
+
+priv fn lookup_any(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in pairs { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
+}
+
+priv fn needed(req: http.Request, name: str) -> str fails { ApiError } { query_param(req, name)? ?? fail rejection(400, "missing query parameter $name") }
+
+priv fn is_true(req: http.Request, name: str) -> bool fails { ApiError } { query_param(req, name)? == .Some("true") }
+
+priv fn run_id_param(req: http.Request) -> i64 fails { ApiError } { std.num.parse_i64(path_param(req)?) ?? fail rejection(400, "a run id is a number") }
+
+priv fn provider_param(req: http.Request) -> Provider fails { ApiError } {
+    let id = needed(req, "provider")?
+    Provider.from_id(id) ?? fail rejection(400, "unknown provider $id")
+}
+
+priv fn body_of<T: std.Json>(req: http.Request) -> T fails { ApiError } {
+    try { std.json.decode_bytes<T>(req.body_bytes())? } catch { e => fail rejection(422, "invalid request: ${json_problem(e)}") }
+}
+
+priv fn json<T: std.Json>(value: T) -> http.Response { http.Response.json(200, value) }
+
+/// What the handlers know about this machine.
+pub struct Machine {
+    pub paths: Paths
+    pub tooling: Tooling
+    /// Where the providers' programs run.
+    pub work_dir: str
+    /// This program, which runs are handed to.
+    pub program: str
+}
+
+priv fn settings_response(m: Machine) -> SettingsResponse needs { ConfigFile, Analyst } fails { ConfigError } {
+    let settings = ConfigFile.load()?.settings()
+    SettingsResponse { providers: Analyst.providers(settings.agent), settings, config_file: m.paths.config_file.clone() }
+}
+
+/// How `provider` is now.
+priv fn provider_status(provider: Provider) -> ProviderStatus needs { ConfigFile, Analyst } {
+    let config = ConfigFile.load() ?? Config {}
+    for s in Analyst.providers(config.agent) { if s.provider == provider { return s.clone() } }
+    ProviderStatus.new(provider)
+}
+
+/// Answers what does not run commands.
+priv fn answer_quick(route: Route, req: http.Request, m: Machine) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.Log, ConfigFile, Runs, Zone } fails { ApiError, StoreError, ConfigError, RunError } {
+    match route {
+        .Health => json(Health {
+            version: VERSION, pid: std.sys.Process.pid(), active_run: Runs.active(), last_run: store_last_run(.None)?,
+            next_scheduled: next_scheduled(), pending_notice: store_has_unclaimed_notice()?,
+        })
+        .Inventory => json(InventoryResponse { items: store_inventory()? })
+        .Findings => json(findings_response(ConfigFile.load()?, is_true(req, "actionable")?)?)
+        .Component => json(component_detail(ConfigFile.load()?, path_param(req)?)?)
+        .Runs => {
+            let limit = std.num.parse_i64(query_param(req, "limit")? ?? "20") ?? fail rejection(400, "limit must be a number")
+            json(RunsResponse { runs: store_runs(std.num.clamp(limit, 1, 200))? })
+        }
+        .Run => {
+            let id = run_id_param(req)?
+            json(store_run(id)? ?? fail rejection(404, "no run #$id"))
+        }
+        .CancelRun => {
+            let id = run_id_param(req)?
+            let told = Runs.cancel(.Some(id)) ?? fail rejection(404, "run #$id is not in progress")
+            std.Log.info("run #$told cancelled")
+            json(CancelResponse { run_id: told })
+        }
+        .Report => {
+            let response = findings_response(ConfigFile.load()?, false)?
+            match needed(req, "format")? {
+                "json" => json(response)
+                "markdown" => http.Response.text(200, report_markdown(response, std.sys.Clock.wall())).with_content_type("text/markdown; charset=utf-8")
+                _ => fail rejection(400, "format must be markdown or json")
+            }
+        }
+        .ClaimNotices => json(NoticeClaimResponse { notices: claim_notices(m.paths)? })
+        .WatchList => json(WatchList { entries: ConfigFile.load()?.watch.clone() })
+        .AddWatch => {
+            let _ = ConfigFile.apply(.AddWatch(body_of<WatchEntry>(req)?))?
+            http.Response.empty(201)
+        }
+        .RemoveWatch => {
+            let name = path_param(req)?
+            if !ConfigFile.apply(.RemoveWatch(name.clone()))? { fail RunError.NotFound("no watch entry named $name") }
+            http.Response.no_content()
+        }
+        .AcceptList => json(AcceptList { entries: ConfigFile.load()?.accept.clone() })
+        .Accept => {
+            accept_risk(body_of<AcceptEntry>(req)?)?
+            http.Response.empty(201)
+        }
+        _ => fail rejection(500, "this route needs a worker")
+    }
+}
+
+/// Answers what may take a while.
+priv fn answer_slow(route: Route, req: http.Request, m: Machine) -> http.Response
+    needs { sql.Db, System, Halt, std.Log, http.Client, ConfigFile, Runs, Analyst } fails { ApiError, StoreError, ConfigError, RunError } {
+    match route {
+        .StartRun => {
+            let asked = body_of<RunRequest>(req)?
+            let options = RunOptions { only: asked.only.clone(), force: asked.force, dry_run: asked.dry_run, max: asked.max }
+            json(if options.dry_run { dry_run(options, m.tooling)? } else { RunResponse { run_id: .Some(start_run(.Manual, options)?), plan: [], deferred: 0 } })
+        }
+        .Unaccept => {
+            unaccept_risk(needed(req, "component")?, needed(req, "finding")?, m.tooling)?
+            http.Response.no_content()
+        }
+        .Settings => json(settings_response(m)?)
+        .UpdateSettings => {
+            let _ = ConfigFile.apply(.Settings(body_of<Settings>(req)?))?
+            std.Log.info("settings updated")
+            json(settings_response(m)?)
+        }
+        .Models => {
+            let config = ConfigFile.load() ?? Config {}
+            json(ModelsResponse { models: try { Analyst.models(provider_param(req)?, config.agent, is_true(req, "refresh")?)? } catch {
+                AnalyzeError.Process(why) => fail RunError.Provider(why)
+                AnalyzeError.Agent(why) => fail RunError.Provider(why)
+                AnalyzeError.Output(why) => fail RunError.Provider(why)
+                _ => ?
+            } })
+        }
+        .SaveKey => {
+            let asked = body_of<ApiKeyRequest>(req)?
+            set_key(asked.provider, .Some(asked.key.clone()))?
+            std.Log.info("API key of ${asked.provider.name()} saved")
+            json(provider_status(asked.provider))
+        }
+        .ForgetKey => {
+            let provider = provider_param(req)?
+            set_key(provider, .None)?
+            std.Log.info("API key of ${provider.name()} forgotten")
+            json(provider_status(provider))
+        }
+        .RefreshChecks => json(ChecksResponse { checks: refresh_checks(m.tooling)? })
+        .ApplyFix => json(apply_fix(body_of<FixRequest>(req)?.id, m.tooling)?)
+        _ => fail rejection(500, "this route needs no worker")
+    }
+}
+
+priv fn set_key(provider: Provider, key: Option<Secret>) needs { Analyst } fails { RunError } {
+    try { Analyst.set_api_key(provider, key)? } catch { e => fail RunError.Provider(e.message()) }
+}
+
+/// The response to a failed request.
+priv fn failed(status: u16, message: str) -> http.Response needs { std.Log } {
+    if status >= 500 { std.Log.error("request failed: $message") }
+    http.Response.json(status, ErrorBody { error: message.clone() })
+}
+
+
+/// The part of the API that is answered at once.
+pub layer Api(m: Machine): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.Log, ConfigFile, Runs, Zone, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        for r in routes() {
+            let plan: http.BodyPlan = if r.3 { .Worker { max_bytes: .Some(MAX_BODY) } } else { .Buffer { max_bytes: .Some(MAX_BODY) } }
+            if r.2 is .Events { b.add_stream(r.0, r.1, id)? } else { b.add_with_plan(r.0, r.1, id, plan)? }
+            id += 1
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        let route = routes()[req.route_id().to_u64()].2.clone()
+        if route is .Events {
+            if !http.SseHub.subscribe(meta.conn_id, RUN_EVENTS) { return .Reply(failed(503, "too many followers")) }
+            return .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } }
+        }
+        .Reply(try { answer_quick(route, req, m)? } catch {
+            ApiError { status, message } => failed(status, message)
+            StoreError { message } => failed(500, message)
+            ConfigError { message } => failed(400, message)
+            RunError.Busy(id) => failed(409, RunError.Busy(id).message())
+            RunError.NotFound(message) => failed(404, message)
+            RunError.Fix(message) => failed(422, message)
+            RunError.Provider(message) => failed(422, message)
+        })
+    }
+}
+
+/// The part of the API that is answered by the workers.
+pub layer SlowApi(m: Machine): http.WorkerHandler needs { System, Halt, std.Log, http.Client, ConfigFile, Runs, Analyst } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let route = routes()[req.route_id().to_u64()].2.clone()
+        .Reply(try {
+            provide { sql.sqlite.Open(m.paths.db(), busy_ms: 10_000) } { answer_slow(route, req, m)? }
+        } catch {
+            ApiError { status, message } => failed(status, message)
+            StoreError { message } => failed(500, message)
+            ConfigError { message } => failed(400, message)
+            RunError.Busy(id) => failed(409, RunError.Busy(id).message())
+            RunError.NotFound(message) => failed(404, message)
+            RunError.Fix(message) => failed(422, message)
+            RunError.Provider(message) => failed(422, message)
+            _ => failed(500, "cannot open the database")
+        })
+    }
+}

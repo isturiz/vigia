@@ -1,0 +1,101 @@
+/// The run in progress, the queue that feeds it and what is told about it.
+namespace vigia
+
+@derive(Eq, Show, std.Json)
+pub struct RunOptions {
+    pub only: Vec<str> = []
+    pub force: bool = false
+    pub dry_run: bool = false
+    pub max: Option<u64> = .None
+}
+
+/// A run that was accepted and has to be carried out.
+@derive(Eq, std.Json)
+pub struct RunOrder {
+    pub summary: RunSummary
+    pub config: Config
+    pub options: RunOptions
+}
+
+/// One run at a time: who has the place, whether it was told to stop and what waits for the
+/// thread that carries runs out.
+pub shareable service Runs {
+    fn active() -> Option<i64>
+    /// Takes the place. When another run has it, answers its id and takes nothing.
+    fn take() -> Option<i64>
+    /// Gives the place its run, or frees it when there is none after all.
+    fn assign(id: Option<i64>)
+    /// Tells the run to stop: that one, or whichever is running. Answers the one it told.
+    fn cancel(id: Option<i64>) -> Option<i64>
+    fn cancelled() -> bool
+    fn submit(order: RunOrder)
+    /// The next run to carry out, waiting up to `ns` for it.
+    fn next(ns: u64) -> Option<RunOrder>
+    /// The server is going away: everything stops.
+    fn close()
+    fn closing() -> bool
+    /// Waits up to `ns`, less if the server closes. Whether it does.
+    fn wait_closing(ns: u64) -> bool
+}
+
+struct RunPlace {
+    taken: bool = false
+    id: i64 = 0
+    cancelled: bool = false
+    closing: bool = false
+}
+
+priv fn release_orders(move queue: std.sync.Channel<RunOrder>) { std.sync.Channel.release<RunOrder>(move queue) }
+priv fn release_flag(move flag: std.sync.WaitFlag) { flag.close() }
+
+pub layer Runs.Live: Runs {
+    let place: Shared<Mutex<RunPlace>> = Shared.new_mutex<RunPlace>(RunPlace {})
+    let queue: std.sync.Channel<RunOrder> = std.sync.Channel.new<RunOrder>(4)
+    defer release_orders(move queue)
+    let closed: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer release_flag(move closed)
+
+    fn active() -> Option<i64> { Shared.with_mutex(place, { mut p => if p.taken { Option<i64>.Some(p.id) } else { Option<i64>.None } }) }
+    fn take() -> Option<i64> {
+        Shared.with_mutex(place, { mut p =>
+            if p.taken { Option<i64>.Some(p.id) } else {
+                p.taken = true
+                p.id = 0
+                p.cancelled = false
+                Option<i64>.None
+            }
+        })
+    }
+    fn assign(id: Option<i64>) {
+        Shared.with_mutex(place, { mut p =>
+            p.taken = id.is_some()
+            p.id = id ?? 0
+        })
+    }
+    fn cancel(id: Option<i64>) -> Option<i64> {
+        Shared.with_mutex(place, { mut p =>
+            if !p.taken || (id ?? p.id) != p.id { Option<i64>.None } else {
+                p.cancelled = true
+                Option<i64>.Some(p.id)
+            }
+        })
+    }
+    fn cancelled() -> bool { Shared.with_mutex(place, { mut p => p.cancelled || p.closing }) }
+    fn submit(order: RunOrder) { let _ = queue.send(order.clone()) }
+    fn next(ns: u64) -> Option<RunOrder> { queue.recv_timeout(ns).ok() }
+    fn close() {
+        Shared.with_mutex(place, { mut p => p.closing = true })
+        closed.notify_all()
+    }
+    fn closing() -> bool { Shared.with_mutex(place, { mut p => p.closing }) }
+    fn wait_closing(ns: u64) -> bool { closed.wait_timeout(ns) || Shared.with_mutex(place, { mut p => p.closing }) }
+}
+
+/// Stops with the run it is part of.
+pub layer Halt.WithRun: Halt needs { Runs } { fn requested() -> bool { Runs.cancelled() } }
+/// Stops when the server does.
+pub layer Halt.WithServer: Halt needs { Runs } { fn requested() -> bool { Runs.closing() } }
+
+/// Whoever follows what happens.
+pub shareable service Events default Events.Nobody { fn emit(event: Event) }
+pub layer Events.Nobody: Events { fn emit(_event: Event) {} }

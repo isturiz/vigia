@@ -1,0 +1,343 @@
+/// What the commands print.
+namespace vigia.cli
+
+/// How to paint text, if the terminal takes it.
+@derive(Copy)
+pub struct Style { pub color: bool }
+
+pub fn Style.detect() -> Style needs { std.sys.Stdio, std.sys.Env } {
+    Style { color: std.sys.Stdio.is_tty(1) && std.sys.Env.var("NO_COLOR").is_none() }
+}
+
+priv fn Style.paint(s: Style, code: str, text: str) -> str { if s.color { "\x1b[${code}m$text\x1b[0m" } else { text.clone() } }
+pub fn Style.bold(s: Style, text: str) -> str { s.paint("1", text) }
+pub fn Style.dim(s: Style, text: str) -> str { s.paint("2", text) }
+pub fn Style.red(s: Style, text: str) -> str { s.paint("31", text) }
+pub fn Style.yellow(s: Style, text: str) -> str { s.paint("33", text) }
+pub fn Style.green(s: Style, text: str) -> str { s.paint("32", text) }
+
+/// Lines of output that build up.
+pub struct Out { pub text: str = "" }
+pub fn Out.line(mut o: Out, text: str) { o.text.push("$text\n") }
+
+/// `text` followed by spaces up to `width` characters.
+priv fn pad(text: str, width: u64) -> str {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    if count >= width { text.clone() } else { "$text${std.text.repeat(" ", width - count)}" }
+}
+
+/// `if` for a piece of text.
+priv fn when(condition: bool, text: str) -> str { if condition { text.clone() } else { "" } }
+
+/// Seconds since a stored timestamp.
+priv fn age(at: str) -> i64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns - (std.time.parse_rfc3339(at) ?? std.sys.Clock.wall()).ns) / 1_000_000_000 }
+
+pub fn ago(at: str) -> str needs { std.sys.Clock } {
+    let s = age(at)
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60}m ago" } else if s < 86_400 { "${s / 3600}h ago" } else { "${s / 86_400}d ago" }
+}
+
+/// A stored timestamp in the time of this machine.
+priv fn local(at: str) -> str needs { std.sys.Clock } {
+    let t = std.time.parse_rfc3339(at) ?? return at.clone()
+    std.time.format_civil(std.time.local(t) ?? std.time.utc(t), "%a %d %b %H:%M")
+}
+
+priv fn verdict(v: vigia.Verdict, s: Style) -> str {
+    match v {
+        .UpgradeNow => s.red(pad("UPGRADE NOW", 11))
+        .UpgradeOk => pad("upgrade", 11)
+        .Hold => s.yellow(pad("HOLD", 11))
+        .Watch => s.yellow(pad("WATCH", 11))
+        .Clean => s.green(pad("clean", 11))
+        .Unknown => pad("unknown", 11)
+    }
+}
+
+priv fn risk(r: vigia.Risk, s: Style) -> str {
+    let padded = pad(vigia.wire(r), 8)
+    match r {
+        .Critical | .High => s.red(padded)
+        .Medium => s.yellow(padded)
+        _ => s.dim(padded)
+    }
+}
+
+priv fn version(c: vigia.Component) -> str { if c.is_outdated() { "${c.version} → ${c.latest_version ?? ""}" } else { c.version.clone() } }
+
+/// Breaks a text into lines of about `width` bytes, the next ones with `indent`.
+priv fn wrap(text: str, width: u64, indent: str) -> str {
+    let out = ""
+    let length: u64 = 0
+    for word in text.split_whitespace() {
+        if length > 0 && length + word.len() + 1 > width {
+            out.push("\n$indent")
+            length = 0
+        } else if length > 0 {
+            out.push(" ")
+            length += 1
+        }
+        out.push(word)
+        length += word.len()
+    }
+    out
+}
+
+/// What a run used, as the end of its line.
+priv fn used(u: vigia.Usage) -> str { if u.is_empty() { "" } else { " · ${u.brief()}" } }
+
+priv fn check_line(c: vigia.CheckResult, s: Style) -> str {
+    let marker = match c.status {
+        .Fail => risk(c.check.severity, s)
+        .Unknown => s.yellow(pad("unknown", 8))
+        .Pass => s.green(pad("ok", 8))
+    }
+    let how = c.check.remediation.clone()
+    if c.status is .Fail && c.check.fix is .Some(fix) { how = "${fix.label}  ${s.dim("vigia fix ${c.check.id}")}" }
+    "  $marker ${c.check.headline(c.status)}  ${s.dim("(${c.observed})")}\n          ${s.dim("fix:")} $how"
+}
+
+pub fn status(health: vigia.Health, r: vigia.FindingsResponse, all: bool, s: Style) -> str needs { std.sys.Clock } {
+    let out = Out {}
+    let assessed = r.findings.filter { f => f.assessment.is_some() }
+    let header: Vec<str> = ["${r.findings.len()} components (${assessed.len()} assessed)"]
+    if health.last_run is .Some(run) {
+        header.push("last run #${run.id} ${run.status.label()} ${ago(run.started_at)} (${run.analyzed} analyzed${when(run.failed > 0, ", ${run.failed} failed")})")
+    }
+    if health.active_run is .Some(id) { header.push("run #$id in progress") }
+    else if health.next_scheduled is .Some(next) { header.push(if age(next) >= 0 { "scheduled run due now" } else { "next run ${local(next)}" }) }
+    out.line("${s.bold("vigia")} · ${std.text.join(header, " · ")}\n")
+
+    let attention = r.findings.filter { f => f.needs_attention() }
+    vigia.by_urgency(mut attention)
+    out.line(s.bold("Vulnerabilities"))
+    if attention.is_empty() { out.line("  ${s.green("nothing needs attention")}") }
+    let groups: [vigia.Concern; 2] = [.Vulnerabilities, .Regressions]
+    for concern in groups {
+        let titled = concern == .Vulnerabilities
+        for f in attention {
+            let .Some(a) = f.assessment else { continue }
+            if a.verdict.concern() != concern { continue }
+            if !titled {
+                out.line("\n${s.bold(concern.title())}")
+                titled = true
+            }
+            out.line("  ${verdict(a.verdict, s)} ${risk(a.risk, s)} ${s.bold(f.key)} ${version(f.component)}")
+            out.line("  ${s.dim(wrap(a.summary, 100, "  "))}")
+        }
+    }
+
+    let failing = r.checks.filter { c => !(c.status is .Pass) }
+    vigia.by_concern(mut failing)
+    if failing.is_empty() { out.line("\n${s.bold("Configuration")} ${s.green("all ${r.checks.len()} checks pass")}") }
+    let current: Option<vigia.Concern> = .None
+    for c in failing {
+        let concern = c.check.category.concern()
+        if current != .Some(concern) {
+            out.line("\n${s.bold(concern.title())}")
+            current = .Some(concern)
+        }
+        out.line(check_line(c, s))
+    }
+
+    let waiting = r.findings.filter { f => f.awaits_analysis() }
+    let vulnerable = waiting.filter { f => !f.vulnerabilities.is_empty() }.len()
+    let stale = assessed.filter { f => f.stale }.len()
+    if !waiting.is_empty() || stale > 0 {
+        out.line("\n${s.bold("Queue")} ${waiting.len()} awaiting analysis${when(vulnerable > 0, " ($vulnerable with known vulnerabilities)")}${when(stale > 0, ", $stale due for re-check")}")
+    }
+    if all {
+        out.line("\n${s.bold("Assessed")}")
+        let rest = assessed.filter { f => f.is_current() && !f.acts_now() }
+        rest.sort_by { a, b => rank(a).cmp(rank(b)).then(a.key.cmp(b.key)) }
+        for f in rest { if f.assessment is .Some(a) { out.line("  ${verdict(a.verdict, s)} ${risk(a.risk, s)} ${f.key} ${s.dim(version(f.component))}") } }
+    }
+    out.text.clone()
+}
+
+priv fn rank(f: vigia.Finding) -> u64 { if f.assessment is .Some(a) { a.verdict.rank() } else { 9 } }
+
+pub fn component(d: vigia.ComponentDetail, s: Style) -> str needs { std.sys.Clock } {
+    let f = d.finding
+    let c = f.component
+    let out = Out {}
+    out.line("${s.bold(f.key)} ${version(c)}")
+    let way = f.upgrade_way()
+    let installed = c.installed_by()
+    for row in [
+        ("description", c.description.clone()), ("homepage", c.homepage.clone()), ("repository", c.repository.clone()), ("location", c.location.clone()),
+        ("installed", if installed is .Some(by) { Option<str>.Some("with $by") } else { .None }), ("upgrade", if way is .Some(w) { w.command() } else { .None }),
+    ] { if row.1 is .Some(value) { out.line("  ${s.dim(pad(row.0, 12))} $value") } }
+    out.line("  ${s.dim(pad("coverage", 12))} ${if f.coverage is .Scanned { "Scanned" } else { "None" }}${when(!c.requested, " · dependency")}")
+    c.attributes.for_each { name, value => out.line("  ${s.dim(pad(name, 12))} $value") }
+    if !f.vulnerabilities.is_empty() {
+        out.line("\n${s.bold("Known vulnerabilities (scanners)")}")
+        for v in f.vulnerabilities { out.line("  ${v.id} ${s.dim(vigia.wire(v.severity))} ${v.summary}${s.dim(when(!v.fixed.is_empty(), " · fixed: ${std.text.join(v.fixed, ", ")}"))}") }
+    }
+    if !f.accepted.is_empty() { out.line("  ${s.dim("accepted:")} ${std.text.join(f.accepted, ", ")}") }
+    if f.ignored is .Some(entry) { out.line("  ${s.dim("verdict ignored:")} ${entry.reason}") }
+    if f.assessment is .Some(a) { out.assessment(f, a, s) } else { out.line("\n${s.dim("Not assessed yet.")}") }
+    if !d.checks.is_empty() {
+        out.line("\n${s.bold("Configuration checks")}")
+        for check in d.checks { out.line(check_line(check, s)) }
+    }
+    if d.history.len() > 1 {
+        out.line("\n${s.bold("History")}")
+        for a in d.history {
+            let cost = if a.usage is .Some(u) { " · ${u.brief()}" } else { "" }
+            out.line("  ${local(a.assessed_at)} ${verdict(a.verdict, s)} v${a.version} ${s.dim("${a.made_with()}$cost")}")
+        }
+    }
+    out.text.clone()
+}
+
+priv fn Out.assessment(mut out: Out, f: vigia.Finding, a: vigia.Assessment, s: Style) needs { std.sys.Clock } {
+    let note = if f.superseded() { " · ${f.component.version} is installed now; re-check pending" } else { when(f.stale, " · due again") }
+    out.line("\n${s.bold("Assessment")} ${verdict(a.verdict, s)} ${risk(a.risk, s)} ${s.dim("${ago(a.assessed_at)} · ${a.made_with()} · v${a.version}$note")}")
+    out.line("  ${wrap(a.summary, 100, "  ")}")
+    for v in a.vulnerabilities {
+        let applies = match v.applies {
+            .Yes => s.red("applies")
+            .No => s.green("does not apply")
+            .Uncertain => s.yellow("uncertain")
+        }
+        out.line("  - ${v.id} $applies ${s.dim(vigia.wire(v.severity))}${if v.fixed_in is .Some(fixed) { " · fixed in $fixed" } else { "" }}")
+        out.line("    ${wrap(v.rationale, 96, "    ")}")
+        for url in v.sources { out.line("    ${s.dim(url)}") }
+    }
+    if a.upgrade is .Some(u) {
+        out.line("  ${s.bold("Upgrade to")} ${u.target_version}: ${wrap(u.recommendation, 90, "    ")}")
+        for fix in u.security_fixes { out.line("    security: $fix") }
+        for r in u.regressions { out.line("    regression: ${r.description} ${s.dim(r.source)}") }
+    }
+    if !a.sources.is_empty() {
+        out.line("  ${s.dim("sources:")}")
+        for url in a.sources { out.line("    $url") }
+    }
+    if a.usage is .Some(u) { out.line("  ${s.dim("used:")} ${u.brief()} (${u.breakdown()})") }
+}
+
+pub fn inventory(items: Vec<vigia.InventoryItem>, source: Option<str>, s: Style) -> str {
+    if items.is_empty() { return "The inventory is empty: run `vigia run` first.\n" }
+    let out = Out {}
+    let shown = items.filter { i => source.is_none() || source == .Some(i.component.source.clone()) }
+    let width: u64 = 0
+    for i in shown { width = std.num.max(width, std.num.min(i.key.len(), 60)) }
+    for i in shown {
+        let c = i.component
+        let latest = if c.is_outdated() { " → ${c.latest_version ?? ""}" } else { "" }
+        let coverage = if c.is_missing() { s.yellow("  not on disk") } else if i.coverage is .None { s.dim("  unscanned") } else { "" }
+        let known = if i.vulnerabilities.is_empty() { "" } else { s.red("  ${i.vulnerabilities.len()} vulns") }
+        out.line("${pad(i.key, width)}  ${c.version}${s.yellow(latest)}$known$coverage")
+    }
+    out.line(s.dim("${shown.len()} components"))
+    out.text.clone()
+}
+
+pub fn plan(r: vigia.RunResponse, s: Style) -> str {
+    let out = Out {}
+    if r.plan.is_empty() { out.line("Nothing is due for analysis.") }
+    for job in r.plan { out.line("${s.bold(job.key)} ${job.version}  ${s.dim(job.reason)}  ${s.dim(std.text.join(job.tasks.map { t => vigia.wire(t) }, ","))}") }
+    if r.deferred > 0 { out.line(s.dim("${r.deferred} more due, left for later runs (cap).")) }
+    out.text.clone()
+}
+
+pub fn event(e: vigia.Event, s: Style) -> Option<str> {
+    match e {
+        .RunProgress { message, .. } => .Some(s.dim("· $message"))
+        .RunStarted { planned, deferred, .. } => .Some("· analyzing ${vigia.counted(planned, "component")}${when(deferred > 0, " ($deferred more left for later runs)")}")
+        .ComponentStarted { key, version, .. } => .Some(s.dim("  … $key $version"))
+        .ComponentAnalyzed { key, verdict: v, summary, usage, .. } => {
+            let cost = if usage is .Some(u) { "\n               ${u.brief()}" } else { "" }
+            .Some("  ${verdict(v, s)} ${s.bold(key)}  ${s.dim("${wrap(summary, 90, "               ")}$cost")}")
+        }
+        .ComponentFailed { key, error, .. } => .Some("  ${s.red("failed     ")} $key: $error")
+        .RunFinished { summary: r, .. } => {
+            let errors = if r.errors.is_empty() { "" } else { "\n${s.dim(std.text.join(r.errors.map { e => "  ! $e" }, "\n"))}" }
+            .Some("${s.bold("Run #${r.id}")} ${r.status.label()} · ${r.analyzed} analyzed, ${r.failed} failed${used(r.usage)}$errors")
+        }
+        .NoticeCreated(_) => .None
+    }
+}
+
+pub fn notices(all: Vec<vigia.Notice>, s: Style) -> str {
+    if all.is_empty() { return "" }
+    let out = Out {}
+    out.line("\n${s.bold("vigia: security notice")}")
+    for n in all {
+        for item in n.items {
+            let label = match item.kind {
+                "verdict" => s.yellow("●")
+                "run" => s.red("!")
+                _ => s.yellow("⚙ ${item.kind}")
+            }
+            out.line("  $label ${s.bold(item.subject)}: ${wrap(item.message, 100, "    ")}")
+        }
+    }
+    out.line("  ${s.dim("Details: vigia status")}\n")
+    out.text.clone()
+}
+
+pub fn settings(r: vigia.SettingsResponse, s: Style) -> str {
+    let out = Out {}
+    let agent = r.settings.agent
+    out.line(s.bold("Analysis"))
+    for p in r.providers {
+        let mine = p.provider == agent.provider
+        // Only the one in use has to work.
+        let state = if p.problem() is .Some(why) { if mine { s.red(why) } else { s.dim(why) } } else { s.dim(p.ready()) }
+        let name = pad(p.provider.name(), 14)
+        out.line("  ${pad(when(mine, "provider"), 12)} ${if mine { s.bold(name) } else { s.dim(name) }} $state")
+    }
+    out.line("  model        ${agent.model}, ${if agent.effort is .Some(effort) { "$effort effort" } else { "its default effort" }}")
+    out.line("  language     ${vigia.language_native(agent.language)}")
+    out.line("  per run      ${agent.max_per_run} components, ${agent.concurrency} at a time, ${agent.timeout_minutes} min timeout${when(!agent.enabled, " (agent disabled)")}")
+    out.line("  schedule     ${if r.settings.schedule.enabled { "daily at ${r.settings.schedule.time}" } else { "off" }}")
+    out.line("  ${s.dim("change the provider with `vigia settings use`, anything else with `vigia settings set <key> <value>` (`vigia settings keys` lists them), the desktop app or ${r.config_file}")}")
+    out.text.clone()
+}
+
+priv fn duration(seconds: i64) -> str {
+    let s = std.num.max(seconds, 0)
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m ${s % 60}s" } else { "${s / 3600}h ${s % 3600 / 60}m" }
+}
+
+pub fn runs(all: Vec<vigia.RunSummary>, s: Style) -> str needs { std.sys.Clock } {
+    if all.is_empty() { return "No runs yet. Start one with `vigia run`.\n" }
+    let out = Out {}
+    for run in all {
+        // Pad before painting: escape codes would count towards the width.
+        let padded = pad(run.status.label(), 10)
+        let state = match run.status {
+            .Succeeded => s.green(padded)
+            .Failed => s.red(padded)
+            _ => s.yellow(padded)
+        }
+        let took = if run.finished_at is .Some(end) { "in ${duration((vigia.instant(end).ns - vigia.instant(run.started_at).ns) / 1_000_000_000)}" } else { "" }
+        out.line("#${pad("${run.id}", 5)} $state${pad(vigia.wire(run.trigger), 9)} ${local(run.started_at)}${s.dim(" ${pad(took, 10)}")} ${s.dim("${run.components} components · ${run.analyzed}/${run.planned} analyzed${when(run.failed > 0, " · ${run.failed} failed")}${used(run.usage)}")}")
+        for i in 0..std.num.min(run.errors.len(), 3) { out.line("       ${s.dim(run.errors[i])}") }
+    }
+    out.text.clone()
+}
+
+/// A provider's models, with the one in use marked.
+pub fn models(provider: vigia.Provider, all: Vec<vigia.ModelInfo>, current: Option<str>, s: Style) -> str {
+    let out = Out {}
+    out.line(s.bold(provider.name()))
+    let ids: u64 = 0
+    let names: u64 = 0
+    for m in all {
+        ids = std.num.max(ids, m.id.len())
+        let count: u64 = 0
+        for _ in m.name.chars() { count += 1 }
+        names = std.num.max(names, count)
+    }
+    for m in all {
+        let mine = current == .Some(m.id.clone())
+        let id = pad(m.id, ids)
+        out.line("${if mine { s.green("●") } else { " " }} ${if mine { s.bold(id) } else { id }}  ${pad(m.name, names)}  ${s.dim(if m.efforts.is_empty() { "effort not adjustable" } else { std.text.join(m.efforts, ", ") })}")
+    }
+    out.line(s.dim("use one with `vigia settings use ${vigia.wire(provider)} <model> [--effort <level>]`"))
+    out.text.clone()
+}

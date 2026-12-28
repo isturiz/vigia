@@ -1,0 +1,96 @@
+/// What the menu bar and the keyboard can do. One table drives both, and the list the
+/// shortcuts panel shows.
+namespace vigia.desktop
+
+@derive(Copy, Eq, Show)
+enum Command {
+    Settings, Overview, Attention, Fixed, Ignored, Components, Checks, Runs, Refresh, Find, RunNow, StopRun, Reanalyze, Chat, Recheck, Shortcuts
+}
+
+struct Shortcut {
+    command: Command
+    title: str
+    /// Menu it is in, by its name in English; the app's own when empty.
+    menu: str
+    key: u8
+    shift: bool = false
+    option: bool = false
+    /// The keys as the menu shows them.
+    label: str
+}
+
+const SHORTCUTS: [Shortcut; 16] = [
+    Shortcut { command: .Settings, title: "Settings…", menu: "", key: ',', label: "⌘," }
+    Shortcut { command: .Overview, title: "Overview", menu: "View", key: '1', label: "⌘1" }
+    Shortcut { command: .Attention, title: "Attention", menu: "View", key: '2', label: "⌘2" }
+    Shortcut { command: .Fixed, title: "Fixed [view]", menu: "View", key: '3', label: "⌘3" }
+    Shortcut { command: .Ignored, title: "Ignored [view]", menu: "View", key: '4', label: "⌘4" }
+    Shortcut { command: .Components, title: "Components", menu: "View", key: '5', label: "⌘5" }
+    Shortcut { command: .Checks, title: "Checks", menu: "View", key: '6', label: "⌘6" }
+    Shortcut { command: .Runs, title: "Runs", menu: "View", key: '7', label: "⌘7" }
+    Shortcut { command: .Refresh, title: "Refresh", menu: "View", key: 'r', label: "⌘R" }
+    Shortcut { command: .Find, title: "Find…", menu: "Edit", key: 'f', label: "⌘F" }
+    Shortcut { command: .RunNow, title: "Run Now", menu: "Analysis", key: 'r', shift: true, label: "⇧⌘R" }
+    Shortcut { command: .StopRun, title: "Stop Run", menu: "Analysis", key: '.', label: "⌘." }
+    Shortcut { command: .Reanalyze, title: "Re-analyze Selection", menu: "Analysis", key: 'r', option: true, label: "⌥⌘R" }
+    Shortcut { command: .Chat, title: "Chat About This", menu: "Analysis", key: 'c', shift: true, label: "⇧⌘C" }
+    Shortcut { command: .Recheck, title: "Check Settings Again", menu: "Analysis", key: 'k', shift: true, label: "⇧⌘K" }
+    Shortcut { command: .Shortcuts, title: "Keyboard Shortcuts", menu: "Help", key: '/', label: "⌘/" }
+]
+
+/// Keys that work in the window but have no menu item.
+const WINDOW_KEYS: [(str, str); 5] = [
+    ("↑ ↓  or  K J", "Move through the list or the settings")
+    ("Return", "Confirm a fix or a reason")
+    ("⌘S", "Save settings")
+    ("Esc", "Close a dialog, the filter or the settings")
+    ("Right-click", "Actions for a row")
+]
+
+/// What AppKit and `ui` name, to say it in the language of the window.
+const SYSTEM_TITLES: [str; 16] = [
+    "Enter Full Screen", "Edit", "View", "Window", "Analysis", "Help", "Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "Hide Others", "Show All", "Minimize", "Close"
+]
+
+/// Every shortcut with what it does, as the window lists them.
+fn State.shortcuts(s: State) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for c in SHORTCUTS { all.push((c.label.clone(), s.in_sentence(s.t(c.title)))) }
+    for (keys, what) in WINDOW_KEYS { all.push((s.t(keys), s.t(what))) }
+    all
+}
+
+fn State.command(mut s: State, command: Command) {
+    match command {
+        .Settings => s.open_settings()
+        .Overview => s.select_tab(.Overview)
+        .Attention => s.select_tab(.Attention)
+        .Fixed => s.select_tab(.Fixed)
+        .Ignored => s.select_tab(.Ignored)
+        .Components => s.select_tab(.Components)
+        .Checks => s.select_tab(.Configuration)
+        .Runs => s.select_tab(.Runs)
+        .Refresh => s.refresh()
+        .Find => s.focus_search()
+        .RunNow => s.start_run(vigia.RunRequest {})
+        .StopRun => s.cancel_run()
+        .Reanalyze => if s.shown_component() is .Some(key) { s.reanalyze(key) }
+        // Nothing is selected where the user can see it while the settings are open.
+        .Chat => if s.page is .Findings { if s.selected.clone() is .Some(about) { s.chat_about(about) } }
+        .Recheck => s.recheck()
+        .Shortcuts => s.shortcuts_open = !s.shortcuts_open
+    }
+}
+
+/// Binds the keyboard. While something is being typed the letters are not commands.
+fn bind_keys(s: State, mut v: ui.View<Msg>) {
+    for c in SHORTCUTS { v.key(.Char { ch: c.key.to_u32() }, ui.Mods { cmd: true, shift: c.shift, opt: c.option }, .Command(c.command)) }
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .SaveSettings)
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    if s.typing { return }
+    if s.marked.is_some() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyMarked) }
+    v.key(.Up, ui.Mods {}, .Step(false))
+    v.key(.Down, ui.Mods {}, .Step(true))
+    v.key(.Char { ch: 'k' }, ui.Mods {}, .Step(false))
+    v.key(.Char { ch: 'j' }, ui.Mods {}, .Step(true))
+}

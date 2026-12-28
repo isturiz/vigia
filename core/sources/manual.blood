@@ -1,0 +1,53 @@
+/// Components the user tracks by hand (`manual:<name>`), from `[[watch]]` entries.
+namespace vigia
+
+const DEFAULT_VERSION: str = r"\bv?(\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)*)"
+
+priv fn read_watched(entry: WatchEntry, answers: Answers, tooling: Tooling) -> Option<Component> needs { std.sys.Fs } fails { SourceError } {
+    let said = answers.said.lookup("manual:${entry.name}") ?? return .None
+    let ended = match said {
+        .Ok(ended) => ended
+        .Err(e) => fail SourceError.Exec(e)
+    }
+    if !ended.success() { fail SourceError.Command(ended.failure()) }
+    let c = watched_component(entry, extract_version(entry, "${ended.stdout}\n${ended.stderr}")?)
+    if tooling.resolve(entry.command[0]) is .Some(path) { record_installer(mut c, path, tooling) }
+    .Some(c)
+}
+
+pub fn extract_version(entry: WatchEntry, output: str) -> str fails { SourceError } {
+    let pattern = entry.regex ?? DEFAULT_VERSION
+    let matcher = try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch { _ => fail SourceError.Parse("invalid regex $pattern") }
+    let .Some(captures) = matcher.captures(output) else {
+        fail SourceError.Parse("no version found in output of \"${std.text.join(entry.command, " ")}\"")
+    }
+    let version = captures.text(output, 1)
+    if version.is_none() { version = captures.text(output, 0) }
+    let text = (version ?? "").trim()
+    if text.is_empty() { fail SourceError.Parse("empty version") }
+    text
+}
+
+pub fn watched_component(entry: WatchEntry, version: str) -> Component {
+    let ecosystem: Ecosystem = match std.text.ascii_lower_str(entry.ecosystem ?? "") {
+        "npm" => .Npm
+        "pypi" => .PyPi
+        "crates.io" | "cargo" => .CratesIo
+        _ => .Other
+    }
+    let c = new_component("manual", entry.name, version, ecosystem)
+    c.homepage = entry.homepage.clone()
+    c.repository = entry.repository.clone()
+    set_attribute(mut c, "version_command", std.text.join(entry.command, " "))
+    c
+}
+
+test "the version is the first dotted number, or what the regex says" {
+    let entry = WatchEntry { name: "x", command: ["x", "--version"] }
+    for pair in [("node v24.1.0\n", "24.1.0"), ("rustc 1.93.0-nightly (abc 2026-01-01)", "1.93.0-nightly"), ("tool version 2.0+build.5, ok", "2.0+build.5")] {
+        assert extract_version(entry, pair.0)? == pair.1
+    }
+    assert (try extract_version(entry, "no numbers 7 here")).is_err()
+    let custom = WatchEntry { regex: .Some(r"NVIM v(\S+)"), ..entry }
+    assert extract_version(custom, "NVIM v0.12.0-dev\nBuild 1.2.3")? == "0.12.0-dev"
+}

@@ -1,0 +1,23 @@
+/// The parts of this machine the engine works with, under one name.
+namespace vigia
+
+/// Files, programs, the clock, randomness and threads. Everything here can be used from any thread;
+/// the environment cannot, so it is read once into [[vigia.Tooling]].
+pub bundle System = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks }
+
+/// What reaching other machines takes, on top of [[vigia.System]].
+pub bundle Network = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, http.DnsLookup }
+
+/// Commands that clean up after something else, once whoever needed it is gone. Nobody
+/// waits for them.
+pub shareable service Cleanup default Cleanup.Never { fn later(command: Exec, seconds: u64) }
+pub layer Cleanup.Never: Cleanup { fn later(_command: Exec, _seconds: u64) {} }
+
+/// Waits, unless someone asks to stop.
+pub fn pause(ns: u64) needs { std.tasks.Tasks, std.sys.Clock, Halt } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until && !Halt.requested() {
+        let left = until - std.sys.Clock.now()
+        if (try std.tasks.sleep(std.time.millis((std.num.min(left, 100_000_000) / 1_000_000 + 1).to_i64()))).is_err() { return }
+    }
+}

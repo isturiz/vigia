@@ -1,0 +1,295 @@
+/// The settings page: the app's own preferences, which apply at once, and the analysis
+/// settings, edited as a draft and saved to the service's `config.toml`.
+namespace vigia.desktop
+
+/// Levels offered for a model that is not in the list, whose own are unknown.
+const USUAL_EFFORTS: [str; 3] = ["low", "medium", "high"]
+
+fn provider_place(p: vigia.Provider) -> u64 {
+    for i in 0..vigia.PROVIDERS.len() { if vigia.PROVIDERS[i] == p { return i } }
+    0
+}
+
+/// A change to the draft of the analysis settings.
+@derive(Copy, Eq, Show)
+enum Edit {
+    AgentEnabled
+    ScheduleEnabled
+    /// Up or down.
+    MaxPerRun(bool)
+    Concurrency(bool)
+    Timeout(bool)
+    Homebrew
+    Npm
+    Pnpm
+    Bun
+    Uv
+    Pipx
+    CargoPackages
+    Apps
+    AppleApps
+    BuiltinChecks
+}
+
+/// Changes the language of the interface; `None` follows the system.
+fn State.set_language(mut s: State, language: Option<str>) {
+    s.prefs.language = language.clone()
+    s.deeds.push(.SavePrefs)
+    let spoken = negotiate(language, s.system_languages)
+    if spoken == s.speech.language { return }
+    s.speech = Speech.of(spoken)
+    s.deeds.push(.NameMenus)
+}
+
+fn State.set_appearance(mut s: State, appearance: Appearance) {
+    s.prefs.appearance = appearance
+    s.wear()
+    s.deeds.push(.SavePrefs)
+}
+
+/// Puts on the colours that go with the preference and the system.
+fn State.wear(mut s: State) {
+    let dark = s.prefs.appearance.dark(s.system_dark)
+    if s.theme.dark != dark { s.theme = Theme.of(dark) }
+}
+
+/// Opens the settings where they were left. Changes that were not saved stay.
+fn State.open_settings(mut s: State) {
+    s.page = .Settings
+    s.settings_error = .None
+    if s.settings_dirty() { return }
+    if !s.connected && !s.fixture { s.settings_error = .Some(NOT_RUNNING) }
+    s.ask(.Settings)
+}
+
+fn State.close_settings(mut s: State) {
+    s.close_menus()
+    s.settings_search = ""
+    s.page = .Findings
+}
+
+fn State.show_section(mut s: State, section: Section) {
+    s.close_menus()
+    s.settings_search = ""
+    s.section = section
+}
+
+/// The next section of the side panel, or the previous one.
+fn State.step_section(mut s: State, down: bool) {
+    let at: u64 = 0
+    for i in 0..SECTIONS.len() { if SECTIONS[i] == s.section { at = i } }
+    let next = if down { std.num.min<u64>(at + 1, SECTIONS.len() - 1) } else if at > 0 { at - 1 } else { 0 }
+    s.show_section(SECTIONS[next])
+}
+
+fn State.close_menus(mut s: State) {
+    s.menu = .None
+    s.model_search = ""
+}
+
+/// Whether the draft changes something of a section.
+fn State.section_edited(s: State, section: Section) -> bool {
+    let .Some(response) = s.settings else { return false }
+    let .Some(new) = s.edited_settings() else { return false }
+    let old = response.settings
+    let a = old.agent.clone()
+    let b = new.agent.clone()
+    match section {
+        .Analysis => a.enabled != b.enabled || a.provider != b.provider || a.model != b.model || a.effort != b.effort || a.language != b.language
+        .Runs => a.max_per_run != b.max_per_run || a.concurrency != b.concurrency || a.timeout_minutes != b.timeout_minutes || old.schedule != new.schedule
+        .Sources => old.sources != new.sources || old.checks != new.checks
+        _ => false
+    }
+}
+
+fn State.load_settings(mut s: State, move response: vigia.SettingsResponse) {
+    let settings = response.settings.clone()
+    s.custom_language = true
+    for (code, _, _) in vigia.LANGUAGES { if code == settings.agent.language { s.custom_language = false } }
+    s.language_edit = if s.custom_language { settings.agent.language.clone() } else { "" }
+    s.custom_model = false
+    s.close_menus()
+    s.left = [.None, .None, .None]
+    s.time_edit = settings.schedule.time.clone()
+    let provider = settings.agent.provider
+    s.draft = .Some(move settings)
+    s.settings = .Some(move response)
+    s.settings_error = .None
+    s.want_models(provider)
+}
+
+/// The draft with the text fields folded in.
+fn State.edited_settings(s: State) -> Option<vigia.Settings> {
+    let .Some(draft) = s.draft.clone() else { return .None }
+    if s.custom_model { draft.agent.model = s.model_edit.trim() }
+    if s.custom_language { draft.agent.language = s.language_edit.trim() }
+    draft.schedule.time = s.time_edit.trim()
+    .Some(move draft)
+}
+
+/// Why the draft cannot be saved yet.
+fn State.settings_problem(s: State) -> Option<str> {
+    let .Some(edited) = s.edited_settings() else { return .None }
+    if edited.agent.model == "" { return .Some("Choose a model to save") }
+    if edited.agent.provider.expected_model(edited.agent.model).is_some() { return .Some("The model ID does not look right") }
+    .None
+}
+
+fn State.settings_dirty(s: State) -> bool {
+    let .Some(saved) = s.settings else { return false }
+    if s.edited_settings() is .Some(edited) { saved.settings != edited } else { false }
+}
+
+/// One less or one more, within limits.
+priv fn stepped(value: u64, up: bool, by: u64, least: u64, most: u64) -> u64 {
+    if up { std.num.min<u64>(value + by, most) } else if value >= least + by { value - by } else { least }
+}
+
+fn State.edit(mut s: State, edit: Edit) {
+    let .Some(d) = s.draft.clone() else { return }
+    match edit {
+        .AgentEnabled => d.agent.enabled = !d.agent.enabled
+        .ScheduleEnabled => d.schedule.enabled = !d.schedule.enabled
+        .MaxPerRun(up) => d.agent.max_per_run = stepped(d.agent.max_per_run, up, 1, 0, 200)
+        .Concurrency(up) => d.agent.concurrency = stepped(d.agent.concurrency, up, 1, 1, 8)
+        .Timeout(up) => d.agent.timeout_minutes = stepped(d.agent.timeout_minutes, up, 5, 5, 120)
+        .Homebrew => d.sources.homebrew = !d.sources.homebrew
+        .Npm => d.sources.npm = !d.sources.npm
+        .Pnpm => d.sources.pnpm = !d.sources.pnpm
+        .Bun => d.sources.bun = !d.sources.bun
+        .Uv => d.sources.uv = !d.sources.uv
+        .Pipx => d.sources.pipx = !d.sources.pipx
+        .CargoPackages => d.sources.cargo = !d.sources.cargo
+        .Apps => d.sources.apps = !d.sources.apps
+        .AppleApps => d.sources.apps_include_apple = !d.sources.apps_include_apple
+        .BuiltinChecks => d.checks.builtin = !d.checks.builtin
+    }
+    s.draft = .Some(move d)
+}
+
+/// Asks for a provider's models, unless they are there or on their way. Without an API key
+/// there is nobody to ask.
+priv fn State.want_models(mut s: State, provider: vigia.Provider) {
+    let known = s.models[provider_place(provider)] is .Loading | .Ready(_)
+    let signed_in = if s.provider_status(provider) is .Some(status) { status.signed_in == .Some(true) } else { false }
+    if !known && (provider != .Anthropic || signed_in) { s.load_models(provider, false) }
+}
+
+fn State.load_models(mut s: State, provider: vigia.Provider, refresh: bool) {
+    s.models[provider_place(provider)] = .Loading
+    s.ask(.Models { provider, refresh })
+}
+
+fn State.provider_status(s: State, provider: vigia.Provider) -> Option<vigia.ProviderStatus> {
+    if s.settings is .Some(response) { for p in response.providers { if p.provider == provider { return .Some(p.clone()) } } }
+    .None
+}
+
+/// The models of the draft's provider, once they are known.
+fn State.listed_models(s: State) -> Vec<vigia.ModelInfo> {
+    if s.draft is .Some(d) { if s.models[provider_place(d.agent.provider)] is .Ready(models) { return models.clone() } }
+    []
+}
+
+/// A model of the draft's provider, as the provider described it.
+priv fn State.model_info(s: State, id: str) -> Option<vigia.ModelInfo> {
+    for m in s.listed_models() { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+/// The effort levels to choose from for the draft's model. Empty when it has none.
+fn State.efforts(s: State) -> Vec<str> {
+    let .Some(d) = s.draft else { return [] }
+    if !s.custom_model { if s.model_info(d.agent.model) is .Some(m) { return m.efforts.clone() } }
+    let efforts: Vec<str> = []
+    for e in USUAL_EFFORTS { efforts.push(e.clone()) }
+    if d.agent.effort is .Some(e) { if !efforts.contains(e) { efforts.push(e.clone()) } }
+    efforts
+}
+
+/// Switches the draft to a provider, with the model it had there before or the provider's
+/// usual one.
+fn State.choose_provider(mut s: State, provider: vigia.Provider) {
+    let .Some(d) = s.draft.clone() else { return }
+    if d.agent.provider == provider { return }
+    s.left[provider_place(d.agent.provider)] = .Some(Left { model: d.agent.model.clone(), effort: d.agent.effort.clone() })
+    let before = s.left[provider_place(provider)].clone()
+    d.agent.use_provider(provider, if before is .Some(l) { .Some(l.model.clone()) } else { .None })
+    d.agent.effort = if before is .Some(l) { l.effort.clone() } else { .None }
+    s.draft = .Some(move d)
+    s.custom_model = false
+    s.close_menus()
+    s.want_models(provider)
+}
+
+/// Picks a model from the list, or (`None`) starts typing one. The effort stays if the
+/// model has that level.
+fn State.choose_model(mut s: State, id: Option<str>) {
+    s.close_menus()
+    let .Some(d) = s.draft.clone() else { return }
+    let .Some(model) = id else {
+        s.model_edit = d.agent.model.clone()
+        s.custom_model = true
+        s.deeds.push(.Focus(.Model))
+        return
+    }
+    s.custom_model = false
+    let info = s.model_info(model)
+    d.agent.model = model.clone()
+    if info is .Some(m) { if d.agent.effort is .Some(e) { if !m.efforts.contains(e) { d.agent.effort = .None } } }
+    s.draft = .Some(move d)
+}
+
+fn State.choose_effort(mut s: State, effort: Option<str>) {
+    let .Some(d) = s.draft.clone() else { return }
+    d.agent.effort = effort.clone()
+    s.draft = .Some(move d)
+}
+
+fn State.save_api_key(mut s: State) {
+    let key = s.key_edit.value.trim()
+    if key == "" || s.key_busy { return }
+    s.key_busy = true
+    s.ask(.ApiKey { provider: .Anthropic, key: .Some(vigia.Secret.new(key)) })
+}
+
+fn State.forget_api_key(mut s: State) {
+    if s.key_busy { return }
+    s.key_busy = true
+    s.ask(.ApiKey { provider: .Anthropic, key: .None })
+}
+
+/// The key was saved or forgotten: the rest of the draft stays as it is.
+fn State.api_key_changed(mut s: State, move status: vigia.ProviderStatus) {
+    let provider = status.provider
+    s.key_edit = ui.TextField {}
+    s.models[provider_place(provider)] = .Unasked
+    if s.settings.clone() is .Some(response) {
+        let providers: Vec<vigia.ProviderStatus> = []
+        for p in response.providers { providers.push(if p.provider == provider { status.clone() } else { p.clone() }) }
+        s.settings = .Some(vigia.SettingsResponse { providers: move providers, ..response })
+    }
+    s.want_models(provider)
+}
+
+fn State.choose_language(mut s: State, code: Option<str>) {
+    let .Some(chosen) = code else {
+        s.custom_language = true
+        s.deeds.push(.Focus(.Language))
+        return
+    }
+    s.custom_language = false
+    let .Some(d) = s.draft.clone() else { return }
+    d.agent.language = chosen.clone()
+    s.draft = .Some(move d)
+}
+
+fn State.save_settings(mut s: State) {
+    if s.saving || s.page is .Findings || !s.settings_dirty() { return }
+    let .Some(settings) = s.edited_settings() else { return }
+    if s.settings_problem().is_some() { return }
+    s.saving = true
+    s.ask(.SaveSettings(move settings))
+}
+
+fn State.discard_settings(mut s: State) { if s.settings.clone() is .Some(saved) { s.load_settings(move saved) } }

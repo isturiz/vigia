@@ -1,0 +1,644 @@
+/// The detail pane: one component (assessment, vulnerabilities, upgrade, checks, history),
+/// one configuration check, one ignored risk or one past run.
+namespace vigia.desktop
+
+/// Lines longer than this are hard to read.
+const DETAIL_MEASURE: f32 = 720.0
+
+/// A page of its own for each selection: it starts at the top.
+fn State.page_name(s: State) -> str { if s.selected is .Some(about) { "page:${about.key()}" } else { "page" } }
+
+fn detail(s: State, mut v: ui.View<Msg>, pane: f32) {
+    let w = std.num.min<f32>(pane, DETAIL_MEASURE) - 56.0
+    v.scroll(s.page_name(), ui.Box.fill()) { mut v =>
+        let arrives = v.style(ui.Style { fade_enter: true, enter_dy: 6.0 })
+        v.col("content", ui.Box { w: .Fixed { pt: w + 56.0 }, gap: 24.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 24.0, bottom: 40.0 }, style: arrives }) { mut v => content(s, mut v, w) }
+    }
+}
+
+priv fn content(s: State, mut v: ui.View<Msg>, w: f32) {
+    let .Some(about) = s.selected else {
+        if s.tab is .Attention && s.count(.Attention) == .Some(0) { all_clear(s, mut v, w) }
+        // An empty list already says why.
+        else if !s.groups().is_empty() { nothing(s, mut v, "nothing", s.tab.icon(), s.t("Nothing selected"), s.t("Select a row to see its details."), w) }
+        return
+    }
+    match about {
+        .Component(key) => if s.finding(key) is .Some(f) { component_page(s, mut v, f, w) } else { gone(s, mut v, "This component is no longer installed.", w) }
+        .Check(id) => if s.check(id) is .Some(c) { check_page(s, mut v, c, w) } else { gone(s, mut v, "This check is no longer evaluated.", w) }
+        .Ignored { component, finding } => if s.ignored_entry(component, finding) is .Some(i) { ignored_page(s, mut v, i, w) } else { gone(s, mut v, "It is no longer ignored.", w) }
+        .Run(id) => if s.past_run(id) is .Some(r) { run_page(s, mut v, r, w) } else { gone(s, mut v, "This run is no longer in the history.", w) }
+    }
+}
+
+priv fn gone(s: State, mut v: ui.View<Msg>, words: str, w: f32) { nothing(s, mut v, "gone", "shippingbox", s.t("Nothing to show"), s.t(words), w) }
+
+/// Nothing needs attention: how much of this Mac that covers.
+priv fn all_clear(s: State, mut v: ui.View<Msg>, w: f32) {
+    let .Some(d) = s.data else { return }
+    let t = s.theme
+    let analyzed = s.analyzed_count()
+    let (safe, unread): (u64, u64) = (0, 0)
+    for c in d.checks { if c.status is .Pass { safe += 1 } else if c.status is .Unknown { unread += 1 } }
+    let components = s.f("{done} of {total} analyzed", [("done", "$analyzed"), ("total", "${d.findings.len()}")])
+    if d.findings.len() > analyzed { components.push(s.f(" · {count} waiting for a run", [("count", "${d.findings.len() - analyzed}")])) }
+    let checks = s.f("{done} of {total} pass", [("done", "$safe"), ("total", "${d.checks.len()}")])
+    if unread > 0 { checks.push(s.f(" · {count} could not be read", [("count", "$unread")])) }
+    let facts: Vec<(str, str)> = [(s.t("Components"), components), (s.t("Checks"), checks)]
+    if !d.ignored.is_empty() { facts.push((s.t("Ignored"), s.n("findings", d.ignored.len()))) }
+    if s.health is .Some(h) {
+        if h.last_run is .Some(run) { facts.push((s.t("Last run"), capitalize(s.ago(run.started_at)))) }
+        if h.next_scheduled is .Some(next) { facts.push((s.t("Next run"), s.local(next))) }
+    }
+    v.col("clear", ui.Box { gap: 8.0 }) { mut v =>
+        symbol(mut v, Tab.Fixed.icon(), 28.0, t.success.icon)
+        paragraph(s, mut v, "title", .Title, s.t("Nothing needs attention"), t.text, w)
+        say(mut v, .Caption, s.t("This is what it is based on."), t.muted)
+    }
+    facts_card(s, mut v, "facts", facts, w)
+}
+
+fn facts_card(s: State, mut v: ui.View<Msg>, key: str, facts: Vec<(str, str)>, w: f32) {
+    card(s, mut v, key) { mut v => for i in 0..facts.len() { fact(s, mut v, i, facts[i].0, facts[i].1, w) } }
+}
+
+// --- Parts of a page -------------------------------------------------------------------------
+
+/// The top of a page: its title, tags and a line about it.
+priv fn header(s: State, mut v: ui.View<Msg>, name: str, tags: Vec<Pill>, about: str, w: f32) {
+    v.col("header", ui.Box { gap: 8.0 }) { mut v =>
+        passage(s, mut v, "name", .Title, name, w)
+        pills(s, mut v, "tags", tags, w)
+        if about != "" { paragraph(s, mut v, "about", .Ui, about, s.theme.muted, w) }
+    }
+}
+
+/// Something to know before the rest of the page, in the colour of its state.
+priv fn note(s: State, mut v: ui.View<Msg>, key: str, icon: str, tint: Tint, words: str, move end: Option<Button>, w: f32) {
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(tint.bg)) })
+    let end_w: f32 = if end is .Some(b) { b.width(s) + 10.0 } else { 0.0 }
+    let g = v.open_row(key, ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 10.0), style: st })
+    symbol(mut v, icon, 14.0, tint.fg)
+    paragraph(s, mut v, "words", .Ui, words, s.theme.text, w - 24.0 - 26.0 - end_w)
+    if move end is .Some(b) { button(s, mut v, move b) }
+    v.end(move g)
+}
+
+priv fn quiet(s: State) -> Tint { Tint { fg: s.theme.icon, bg: s.theme.layer1, icon: s.theme.icon } }
+
+fn stop_ignoring_button(s: State, entry: vigia.AcceptEntry) -> Button {
+    Button {
+        key: "stop-ignoring", label: s.t(if s.restoring { "Restoring…" } else { "Stop ignoring" }), disabled: !s.can_act() || s.restoring
+        does: .StopIgnoring { component: entry.component.clone(), finding: entry.finding.clone() }
+    }
+}
+
+/// A titled part, with something at the end of its title.
+@inline
+priv fn part(s: State, mut v: ui.View<Msg>, key: str, title: str, tag: Option<Pill>, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.row("title", ui.Box { min_h: 20.0, align: .Center }) { mut v =>
+            say(mut v, .UiStrong, title, s.theme.text)
+            v.space()
+            if tag is .Some(p) { pill(s, mut v, "tag", p) }
+        }
+        body(mut v)
+    }
+}
+
+// --- Components ------------------------------------------------------------------------------
+
+priv fn component_page(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) {
+    let t = s.theme
+    let c = f.component
+    let tags: Vec<Pill> = []
+    if f.verdict() is .Some(verdict) {
+        tags.push(s.verdict_pill(verdict))
+        if f.assessment is .Some(a) { tags.push(s.risk_pill(a.risk)) }
+        if verdict.is_actionable() { tags.push(s.origin_pill(origin_of_finding(f))) }
+    }
+    else if c.is_missing() { tags.push(Pill { words: s.t("Not on disk"), tint: t.warning }) }
+    else { tags.push(s.plain_pill(if f.assessment.is_some() { "Re-check due" } else { "Not analyzed" })) }
+    // An app's description is its name, which is the title already.
+    let name = c.display_name()
+    let about = if c.description is .Some(d) { if d == name { "" } else { capitalize(d) } } else { "" }
+    header(s, mut v, name, tags, about, w)
+
+    if f.ignored is .Some(entry) { note(s, mut v, "ignored", "eye.slash", t.neutral, s.f("Ignored: {why}", [("why", entry.reason.clone())]), move Option<Button>.Some(stop_ignoring_button(s, entry)), w) }
+    if f.fixed is .Some(past) { fixed_note(s, mut v, f, past, w) }
+    if c.missing() is .Some(path) {
+        let words = s.f("{manager} still lists it, but nothing is left at {path}. vigia does not analyze it.", [("manager", c.manager()), ("path", path.clone())])
+        note(s, mut v, "missing", "questionmark.circle", t.warning, words, move s.record_check_button(f), w)
+    }
+    buttons(s, mut v, "actions", s.component_actions(f), w)
+    if s.is_accepting(f.key, vigia.CURRENT_VERDICT) {
+        part(s, mut v, "ignoring", s.t("Ignore this component"), .None) { mut v =>
+            paragraph(s, mut v, "words", .Caption, s.t("It moves to Ignored and keeps being analyzed. It comes back when its version, its verdict or its vulnerabilities change."), t.muted, w)
+            reason_form(s, mut v, s.t("Ignore"), ["I accept the risk", "Waiting for a fix", "Only used with trusted input"], w)
+        }
+    }
+    if f.assessment is .Some(a) {
+        // What the analysis concluded.
+        let heading = if f.superseded() { s.f("Previous analysis, of {version}", [("version", a.version.clone())]) } else { s.t("Analysis") }
+        part(s, mut v, "analysis", heading, .Some(s.origin_pill(.Ai))) { mut v => prose(s, mut v, "summary", a.summary, w) }
+    } else if !c.is_missing() {
+        part(s, mut v, "analysis", s.t("Analysis"), .None) { mut v =>
+            paragraph(s, mut v, "words", .Caption, s.t("Not analyzed yet. It is in the queue for the next runs, or use Re-analyze."), t.muted, w)
+        }
+    }
+    upgrade_part(s, mut v, f, w)
+    if f.assessment is .Some(a) { triage_part(s, mut v, f, a, w) }
+    reported_part(s, mut v, f, w)
+    part(s, mut v, "details", s.t("Details"), .None) { mut v => component_facts(s, mut v, f, w) }
+    history_part(s, mut v, f, w)
+    if f.assessment is .Some(a) {
+        if !a.sources.is_empty() { part(s, mut v, "sources", s.t("Sources"), .None) { mut v => links(s, mut v, "assessment", a.sources, w) } }
+    }
+}
+
+/// Upgrading is not being fixed until the analysis of the new version says so.
+priv fn fixed_note(s: State, mut v: ui.View<Msg>, f: vigia.Finding, past: vigia.Assessment, w: f32) {
+    let t = s.theme
+    let was = s.f("{before} was “{verdict}”. {now} is installed now", [("before", past.version.clone()), ("verdict", s.t(past.verdict.title())), ("now", f.component.version.clone())])
+    let (icon, tint, key) = match f.verdict() {
+        .Some(.Unknown) => ("questionmark.circle", t.warning, "{was}, but the analysis could not confirm that it is safe.")
+        .Some(_) => ("checkmark.circle", t.success, "{was}, with nothing to act on.")
+        .None => ("clock.arrow.circlepath", t.neutral, "{was}; the next run checks it.")
+    }
+    note(s, mut v, "fixed", icon, tint, s.f(key, [("was", was)]), move Option<Button>.None, w)
+}
+
+/// The way to the check that clears the record, unless it is ignored.
+priv fn State.record_check_button(s: State, f: vigia.Finding) -> Option<Button> {
+    let .Some(d) = s.data else { return .None }
+    for i in s.failing_checks() {
+        for probe in d.checks[i].check.probes {
+            if probe is .Record { source, name, .. } {
+                if source == f.component.source && name == f.component.name {
+                    return .Some(Button { key: "show-record-check", label: s.t("What to do"), does: .Select(.Check(d.checks[i].check.id.clone())) })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn State.component_actions(s: State, f: vigia.Finding) -> Vec<Button> {
+    let all: Vec<Button> = []
+    if s.upgrade_button(f) is .Some(b) { all.push(move b) }
+    let leads_home = f.upgrade_way().is_none() && f.verdict() == .Some(.UpgradeNow)
+    if leads_home { if f.component.homepage is .Some(url) { all.push(Button { key: "homepage", label: s.t("Get the new version"), look: .Contrast, help: url.clone(), does: .Open(url.clone()) }) } }
+    all.push(Button {
+        key: "reanalyze", label: s.t("Re-analyze"), help: s.t("Run the analysis on this component now, ignoring the cache  ⌥⌘R")
+        disabled: s.running() || !s.can_act() || f.component.is_missing(), does: .Reanalyze(f.key.clone())
+    })
+    all.push(chat_button(s, .Component(f.key.clone())))
+    if f.needs_attention() && !s.is_accepting(f.key, vigia.CURRENT_VERDICT) {
+        all.push(Button {
+            key: "ignore-verdict", label: s.t("Ignore…"), look: .Ghost, help: s.t("Stop asking for attention until something about it changes")
+            disabled: !s.can_act(), does: .IgnoreVerdict(f.key.clone())
+        })
+    }
+    if !leads_home { if f.component.homepage is .Some(url) { all.push(Button { key: "homepage", label: s.t("Homepage"), look: .Ghost, help: url.clone(), does: .Open(url.clone()) }) } }
+    all
+}
+
+/// What to do about it, when that is running a command: vigia never upgrades by itself.
+fn State.upgrade_button(s: State, f: vigia.Finding) -> Option<Button> {
+    let look: Look = match f.verdict() {
+        .Some(.UpgradeNow) => .Contrast
+        .Some(.UpgradeOk) => .Neutral
+        _ => return .None
+    }
+    // Not when the analysis recommends a version that the manager does not have yet.
+    if f.component.installed_by().is_none() && f.assessment is .Some(a) {
+        if a.upgrade is .Some(u) { if f.component.latest_version != .Some(u.target_version.clone()) { return .None } }
+    }
+    let .Some(way) = f.upgrade_way() else { return .None }
+    let .Some(line) = way.command() else { return .None }
+    let key = "copy-upgrade-now"
+    .Some(Button { key: key.clone(), label: s.t(if s.just_copied(key) { "Copied" } else { "Copy upgrade command" }), look, help: line.clone(), does: .Copy { key: key.clone(), words: line.clone() } })
+}
+
+priv fn component_facts(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) {
+    let c = f.component
+    let gone = c.is_missing()
+    let facts: Vec<(str, str)> = [(s.t(if gone { "On record" } else { "Installed" }), c.version.clone())]
+    if c.is_outdated() { if c.latest_version is .Some(latest) { facts.push((s.t("Available"), latest.clone())) } }
+    for (name, words) in c.bundle_facts() { facts.push((s.t(name), s.told(words))) }
+    facts.push((s.t("Source"), if c.requested { s.t(c.source_name()) } else { s.f("{source}, as a dependency", [("source", s.t(c.source_name()))]) }))
+    if c.installed_by() is .Some(by) { facts.push((s.t("Installed by"), s.t(by))) }
+    if !gone {
+        let n = f.vulnerabilities.len()
+        facts.push((s.t("Scanners"), if f.coverage is .None { s.t("None covers it: the AI researches it") }
+            else if n == 0 { s.t("No open vulnerabilities reported") }
+            else if n == 1 { s.t("1 open vulnerability reported") }
+            else { s.f("{count} open vulnerabilities reported", [("count", "$n")]) }))
+    }
+    if f.assessment is .Some(a) {
+        let words = s.f("{when} with {what}", [("when", s.ago(a.assessed_at)), ("what", s.made_with(a))])
+        if f.stale && !f.superseded() { words.push(s.t(", due again")) }
+        facts.push((s.t("AI analysis"), capitalize(words)))
+    }
+    card(s, mut v, "facts") { mut v =>
+        for i in 0..facts.len() { fact(s, mut v, i, facts[i].0, facts[i].1, w) }
+        let next = facts.len()
+        if f.assessment is .Some(a) {
+            if a.usage is .Some(usage) {
+                used_fact(s, mut v, next, usage, w)
+                next += 1
+            }
+        }
+        fact_with(s, mut v, next, s.t("Name")) { mut v => copyable(s, mut v, "copy-name", f.key, fact_room(w)) }
+    }
+}
+
+/// What an analysis or a run used: the total and its cost over where it went.
+priv fn used_fact(s: State, mut v: ui.View<Msg>, i: u64, usage: vigia.Usage, w: f32) {
+    let words = s.breakdown(usage)
+    // Claude Code reports it even when the user's plan covers it.
+    if usage.cost_usd.is_some() { words.push(s.t(". The cost is an estimate at API prices.")) }
+    fact_with(s, mut v, i, s.t("Used")) { mut v =>
+        v.col("used", ui.Box { gap: 2.0 }) { mut v =>
+            passage(s, mut v, "total", .Ui, usage.brief(), fact_room(w))
+            paragraph(s, mut v, "where", .Caption, words, s.theme.muted, fact_room(w))
+        }
+    }
+}
+
+/// The vulnerabilities the analysis looked into, and whether they matter here.
+priv fn triage_part(s: State, mut v: ui.View<Msg>, f: vigia.Finding, a: vigia.Assessment, w: f32) {
+    if a.vulnerabilities.is_empty() { return }
+    let t = s.theme
+    part(s, mut v, "triage", s.t("Vulnerabilities"), .None) { mut v =>
+        card(s, mut v, "card") { mut v =>
+            for i in 0..a.vulnerabilities.len() {
+                let x = a.vulnerabilities[i]
+                if i > 0 { rule(s, mut v, "rule$i") }
+                v.col_at("vulnerability", i, ui.Box { gap: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        say(mut v, .Mono, x.id, t.text)
+                        pill(s, mut v, "applies", match x.applies {
+                            .Yes => Pill { words: s.t("Applies"), tint: t.danger }
+                            .No => Pill { words: s.t("Does not apply"), tint: t.success }
+                            .Uncertain => Pill { words: s.t("Uncertain"), tint: t.warning }
+                        })
+                        pill(s, mut v, "severity", Pill { words: capitalize(s.t(vigia.wire(x.severity))), tint: t.neutral })
+                        if x.fixed_in is .Some(version) { say(mut v, .Caption, s.f("Fixed in {version}", [("version", version.clone())]), t.muted) }
+                        v.space()
+                        chat_about_vulnerability(s, mut v, "triage", f.key, x.id)
+                    }
+                    prose(s, mut v, "rationale", x.rationale, w - 24.0)
+                    if !x.sources.is_empty() { links(s, mut v, "vuln$i", x.sources, w - 24.0) }
+                }
+            }
+        }
+    }
+}
+
+/// How to upgrade, and what the analysis says about doing it.
+priv fn upgrade_part(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) {
+    let t = s.theme
+    let c = f.component
+    let advice: Option<vigia.UpgradeAssessment> = if f.assessment is .Some(a) { a.upgrade.clone() } else { .None }
+    let way = f.upgrade_way()
+    let target = if advice is .Some(u) { u.target_version.clone() } else if way.is_some() && c.latest_version is .Some(latest) { latest.clone() } else { return }
+    part(s, mut v, "upgrade", s.f("Upgrade to {target}", [("target", target.clone())]), .None) { mut v =>
+        if advice is .Some(u) { prose(s, mut v, "advice", u.recommendation, w) }
+        if way is .Some(.Command(line)) {
+            if c.installed_by() is .Some(by) {
+                paragraph(s, mut v, "by", .Caption, s.f("The way it was installed here: {by}", [("by", s.t(by))]), t.muted, w)
+            } else if c.latest_version is .Some(latest) {
+                // The analysis may recommend a version the package manager does not have yet.
+                if latest != target {
+                    paragraph(s, mut v, "offers", .Caption, s.f("{source} installs {offered}, not {target}:", [("source", s.t(c.source_name())), ("offered", latest.clone()), ("target", target.clone())]), t.muted, w)
+                }
+            }
+            command_box(s, mut v, "copy-upgrade", line, w)
+            let left = s.global_node_packages()
+            if c.leaves_global_packages() && !left.is_empty() {
+                note(s, mut v, "global", "questionmark.circle", quiet(s), s.f("What npm installed globally belongs to one version of Node. Install it again after upgrading: {names}.", [("names", std.text.join(left, ", "))]), move Option<Button>.None, w)
+            }
+        } else {
+            let words = if way is .Some(.AppStore) { s.t("It came from the App Store: update it there.") }
+                else if way is .Some(.InApp) { s.t("It updates itself: open it and look for updates in its menu.") }
+                else if way is .Some(.MacOs) { s.t("It is part of macOS or its developer tools: a system update brings the new version.") }
+                else if c.attributes.contains(vigia.DISABLED) { s.f("{manager} disabled it and no longer upgrades it: get the new version from its own site.", [("manager", c.manager())]) }
+                else { "" }
+            // They explain; the verdict already carries the alarm.
+            if words != "" { note(s, mut v, "how", "questionmark.circle", quiet(s), words, move Option<Button>.None, w) }
+        }
+        if advice is .Some(u) {
+            if !u.security_fixes.is_empty() || !u.regressions.is_empty() {
+                card(s, mut v, "points") { mut v =>
+                    for i in 0..u.security_fixes.len() {
+                        if i > 0 { rule(s, mut v, "fix-rule$i") }
+                        v.col_at("fix", i, ui.Box { gap: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                            pill(s, mut v, "tag", Pill { words: s.t("Security fix"), tint: t.success })
+                            prose(s, mut v, "words", u.security_fixes[i], w - 24.0)
+                        }
+                    }
+                    for i in 0..u.regressions.len() {
+                        if i > 0 || !u.security_fixes.is_empty() { rule(s, mut v, "regression-rule$i") }
+                        v.col_at("regression", i, ui.Box { gap: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                            pill(s, mut v, "tag", Pill { words: s.t("Regression"), tint: t.warning })
+                            prose(s, mut v, "words", u.regressions[i].description, w - 24.0)
+                            link(s, mut v, "regression$i", u.regressions[i].source, w - 24.0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the scanners report, and what was accepted of it.
+priv fn reported_part(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) {
+    let t = s.theme
+    if !f.vulnerabilities.is_empty() {
+        part(s, mut v, "reported", s.t("Reported by scanners"), .Some(s.origin_pill(.Static))) { mut v =>
+            card(s, mut v, "card") { mut v =>
+                for i in 0..f.vulnerabilities.len() {
+                    let x = f.vulnerabilities[i]
+                    if i > 0 { rule(s, mut v, "rule$i") }
+                    v.col_at("vulnerability", i, ui.Box { gap: 8.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                        let severity = Pill { words: capitalize(s.t(vigia.wire(x.severity))), tint: t.neutral }
+                        let accept = Button {
+                            key: "accept", label: s.t("Accept…"), look: .Ghost, help: s.t("Accept this risk so it stops raising verdicts and notices"), disabled: !s.can_act()
+                            does: .BeginAccept { component: f.key.clone(), finding: x.id.clone() }
+                        }
+                        let room = w - 24.0 - s.metrics.width(.Mono, x.id) - severity.width(s) - accept.width(s) - 24.0 - 5.0 * 8.0 - 4.0
+                        v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            say(mut v, .Mono, x.id, t.text)
+                            pill(s, mut v, "severity", severity)
+                            say_in(s, mut v, "summary", .Caption, x.summary, t.muted, room)
+                            v.space()
+                            chat_about_vulnerability(s, mut v, "report", f.key, x.id)
+                            button(s, mut v, move accept)
+                        }
+                        if s.is_accepting(f.key, x.id) { reason_form(s, mut v, s.t("Accept"), ["I accept the risk", "Not reachable from how I use it", "Waiting for a fix"], w - 24.0) }
+                    }
+                }
+            }
+        }
+    }
+    let .Some(d) = s.data else { return }
+    let accepted: Vec<vigia.AcceptEntry> = []
+    for i in d.ignored { if i.entry.component == f.key && i.subject is .Some(.Vulnerability(_)) { accepted.push(i.entry.clone()) } }
+    if accepted.is_empty() { return }
+    part(s, mut v, "accepted", s.t("Accepted risks"), .None) { mut v =>
+        card(s, mut v, "card") { mut v =>
+            for i in 0..accepted.len() {
+                if i > 0 { rule(s, mut v, "rule$i") }
+                let restore = stop_ignoring_button(s, accepted[i])
+                v.row_at("entry", i, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                    say(mut v, .Mono, accepted[i].finding, t.text)
+                    say_in(s, mut v, "reason", .Caption, accepted[i].reason, t.muted, w - 24.0 - s.metrics.width(.Mono, accepted[i].finding) - restore.width(s) - 26.0)
+                    v.space()
+                    button(s, mut v, move restore)
+                }
+            }
+        }
+    }
+}
+
+/// The component's configuration checks and its past analyses.
+priv fn history_part(s: State, mut v: ui.View<Msg>, f: vigia.Finding, w: f32) {
+    let t = s.theme
+    let .Some(d) = s.detail else {
+        if s.detail_loading { say(mut v, .Caption, s.t("Loading history…"), t.muted) }
+        return
+    }
+    if d.finding.key != f.key { return }
+    if !d.checks.is_empty() {
+        part(s, mut v, "checks", s.t("Configuration checks"), .None) { mut v =>
+            card(s, mut v, "card") { mut v =>
+                for i in 0..d.checks.len() {
+                    let c = d.checks[i]
+                    if i > 0 { rule(s, mut v, "rule$i") }
+                    let name = s.headline(c.check, c.status)
+                    let tag = s.check_pill(c)
+                    let g = open_row_to(s, mut v, "component-check:${c.check.id}", name, 8.0, .Select(.Check(c.check.id.clone())))
+                    say_in(s, mut v, "name", .Ui, name, t.text, w - 28.0 - tag.width(s) - 12.0 - 36.0)
+                    v.space()
+                    pill(s, mut v, "tag", tag)
+                    symbol(mut v, "chevron.right", 10.0, t.icon_faint)
+                    v.end(move g)
+                }
+            }
+        }
+    }
+    if d.history.len() > 1 {
+        part(s, mut v, "history", s.t("History"), .None) { mut v =>
+            card(s, mut v, "card") { mut v =>
+                for i in 0..d.history.len() {
+                    let a = d.history[i]
+                    if i > 0 { rule(s, mut v, "rule$i") }
+                    let tag = s.verdict_pill(a.verdict)
+                    let version = s.metrics.fitted(.Ui, a.version, 140.0)
+                    let words = if a.usage is .Some(usage) { "${s.made_with(a)} · ${usage.brief()}" } else { s.made_with(a) }
+                    v.row_at("analysis", i, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                        say_in(s, mut v, "when", .Caption, s.local(a.assessed_at), t.muted, 64.0)
+                        say(mut v, .Ui, version, t.text)
+                        say_in(s, mut v, "made", .Caption, words, t.muted, w - 24.0 - 64.0 - s.metrics.width(.Ui, version) - tag.width(s) - 52.0)
+                        v.space()
+                        pill(s, mut v, "tag", tag)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The reason asked for before accepting a risk or ignoring something, with common ones a
+/// press away.
+priv fn reason_form(s: State, mut v: ui.View<Msg>, action: str, common: [str; 3], w: f32) {
+    let confirm = Button { key: "confirm-accept", label: action.clone(), look: .Contrast, does: .ConfirmAccept }
+    let cancel = Button { key: "cancel-accept", label: s.t("Cancel"), look: .Ghost, does: .CancelAccept }
+    v.col("form", ui.Box { gap: 8.0 }) { mut v =>
+        let room = w - confirm.width(s) - cancel.width(s) - 16.0
+        v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            field(s, mut v, "reason", .Reason, s.t("Why? You will read this later."), s.reason, .Fixed { pt: room }, "")
+            button(s, mut v, move confirm)
+            button(s, mut v, move cancel)
+        }
+        let presets: Vec<Button> = []
+        for i in 0..common.len() {
+            let words = s.t(common[i])
+            presets.push(Button { key: "reason-$i", label: words.clone(), look: .Outline, size: .Small, does: .SuggestReason(words) })
+        }
+        buttons(s, mut v, "presets", move presets, w)
+    }
+}
+
+// --- Runs ------------------------------------------------------------------------------------
+
+/// How far the run in progress is, and what it is on.
+priv fn live_part(s: State, mut v: ui.View<Msg>, run: RunView, w: f32) {
+    let t = s.theme
+    let words = s.f("{done} of {total} analyzed", [("done", "${run.done}"), ("total", "${run.planned}")])
+    if run.failed > 0 { words.push(s.f(" · {count} failed", [("count", "${run.failed}")])) }
+    if run.deferred > 0 { words.push(s.f(" · {count} left for the next runs", [("count", "${run.deferred}")])) }
+    part(s, mut v, "live", s.t("In progress"), .None) { mut v =>
+        card(s, mut v, "card") { mut v =>
+            v.col("head", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                say(mut v, .Ui, words, t.text)
+                progress(s, mut v, "progress", run.done, run.planned, w - 24.0)
+            }
+            for i in 0..run.current.len() {
+                rule(s, mut v, "rule$i")
+                v.row_at("current", i, ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                    ui.kit.spinner(mut v, "turning", 14.0, rgb(t.muted))
+                    say(mut v, .Ui, s.metrics.fitted(.Ui, s.name_of(run.current[i]), w - 200.0), t.text)
+                    v.space()
+                    say(mut v, .Caption, s.t("Being analyzed"), t.muted)
+                }
+            }
+        }
+    }
+}
+
+priv fn run_page(s: State, mut v: ui.View<Msg>, r: vigia.RunSummary, w: f32) {
+    let live: Option<RunView> = if s.run is .Some(run) { if run.id == r.id && run.planned > 0 { .Some(run.clone()) } else { .None } } else { .None }
+    header(s, mut v, s.run_title(r.id), [s.run_pill(r.status)], "", w)
+    if live is .Some(run) { live_part(s, mut v, run, w) }
+    let facts: Vec<(str, str)> = [
+        (s.t("Started"), "${s.local(r.started_at)}, ${s.ago(r.started_at)}")
+        (s.t("Started by"), s.t(if r.trigger is .Manual { "You" } else { "The daily schedule" }))
+    ]
+    if r.finished_at is .Some(end) { facts.push((s.t("Took"), s.took(r.started_at, end))) }
+    // The history learns the figures of a run when it ends.
+    if live.is_none() {
+        facts.push((s.t("Components"), "${r.components}"))
+        facts.push((s.t("Due"), "${r.planned}"))
+        facts.push((s.t("Analyzed"), "${r.analyzed}"))
+        facts.push((s.t("Failed"), "${r.failed}"))
+    }
+    card(s, mut v, "facts") { mut v =>
+        for i in 0..facts.len() { fact(s, mut v, i, facts[i].0, facts[i].1, w) }
+        if !r.usage.is_empty() { used_fact(s, mut v, facts.len(), r.usage, w) }
+    }
+    if r.errors.is_empty() { return }
+    part(s, mut v, "problems", s.t("Problems"), .None) { mut v =>
+        card(s, mut v, "card") { mut v =>
+            for i in 0..r.errors.len() {
+                if i > 0 { rule(s, mut v, "rule$i") }
+                v.row_at("problem", i, ui.Box { pad: ui.Insets.xy(12.0, 8.0) }) { mut v => passage(s, mut v, "words", .Mono, r.errors[i], w - 24.0) }
+            }
+        }
+    }
+}
+
+// --- Checks ----------------------------------------------------------------------------------
+
+priv fn check_page(s: State, mut v: ui.View<Msg>, c: vigia.CheckResult, w: f32) {
+    let t = s.theme
+    let check = c.check
+    header(s, mut v, s.headline(check, c.status), [s.check_pill(c), s.plain_pill(check.category.concern().title()), s.origin_pill(origin_of_check(check.origin))], "", w)
+    let ignoring = if s.accepting is .Some(a) { a.finding == check.id } else { false }
+    buttons(s, mut v, "actions", s.check_actions(c, ignoring), w)
+    if ignoring {
+        part(s, mut v, "ignoring", s.t("Ignore this check"), .None) { mut v =>
+            paragraph(s, mut v, "words", .Caption, s.t("It moves to Ignored and is not evaluated until you take it back."), t.muted, w)
+            reason_form(s, mut v, s.t("Ignore"), ["I want it this way", "Does not matter on this Mac", "Managed somewhere else"], w)
+        }
+    }
+    let facts: Vec<(str, str)> = [(s.t("Found"), s.observed(c)), (s.t("Expected"), s.expected(check.expect))]
+    if c.failing_since is .Some(since) { facts.push((s.t("Failing since"), capitalize(s.ago(since)))) }
+    if c.resolved is .Some(resolved) { facts.push((s.t("Fixed"), s.resolution(resolved))) }
+    facts.push((s.t("Last checked"), capitalize(s.ago(c.evaluated_at))))
+    check_facts(s, mut v, facts, check.id, w)
+    if c.status is .Fail && check.fix is .Some(fix) {
+        part(s, mut v, "fix", s.t("Fix"), .None) { mut v =>
+            command_box(s, mut v, "copy-fix", fix.action.command(), w)
+            if fix.action.other_shells() is .Some(other) { prose(s, mut v, "shells", s.f("That is for fish; in other shells, `{other}`.", [("other", other.clone())]), w) }
+        }
+    }
+    if !(c.status is .Pass) { by_hand(s, mut v, check, w) }
+    how_checked(s, mut v, check, w)
+}
+
+/// Facts that end in the id of a check, which copies itself.
+priv fn check_facts(s: State, mut v: ui.View<Msg>, facts: Vec<(str, str)>, id: str, w: f32) {
+    card(s, mut v, "facts") { mut v =>
+        for i in 0..facts.len() { fact(s, mut v, i, facts[i].0, facts[i].1, w) }
+        fact_with(s, mut v, facts.len(), s.t("Check ID")) { mut v => copyable(s, mut v, "copy-check-id", id, fact_room(w)) }
+    }
+}
+
+priv fn State.check_actions(s: State, c: vigia.CheckResult, ignoring: bool) -> Vec<Button> {
+    let all: Vec<Button> = []
+    let id = c.check.id.clone()
+    if c.status is .Fail && c.check.fix is .Some(fix) {
+        let busy = s.fixing == .Some(id.clone())
+        all.push(Button {
+            key: "apply-fix", label: if busy { s.t("Applying…") } else { s.told_check(c.check, fix.label) }, look: .Contrast, busy, disabled: !s.can_act() || s.fixing.is_some(), does: .Fix(id.clone())
+        })
+    }
+    all.push(Button {
+        key: "recheck", label: s.t(if s.rechecking { "Checking…" } else { "Check again" }), help: s.t("Evaluate every check again, without AI  ⇧⌘K")
+        disabled: !s.can_act() || s.rechecking, does: .Command(.Recheck)
+    })
+    all.push(chat_button(s, .Check(id.clone())))
+    // The way out for a check that does not apply here.
+    if !(c.status is .Pass) && !ignoring {
+        all.push(Button { key: "ignore-check", label: s.t("Ignore…"), look: .Ghost, help: s.t("Stop evaluating this check, with a reason on record"), disabled: !s.can_act(), does: .IgnoreCheck(id) })
+    }
+    all
+}
+
+priv fn by_hand(s: State, mut v: ui.View<Msg>, check: vigia.ConfigCheck, w: f32) {
+    let remedy = s.told_check(check, check.remediation)
+    let key = "copy-remediation"
+    v.col("by-hand", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("title", ui.Box { min_h: 24.0, align: .Center }) { mut v =>
+            say(mut v, .UiStrong, s.t(if check.fix.is_some() { "By hand" } else { "How to fix it" }), s.theme.text)
+            v.space()
+            button(s, mut v, Button { key: key.clone(), label: s.t(if s.just_copied(key) { "Copied" } else { "Copy" }), look: .Ghost, size: .Small, does: .Copy { key: key.clone(), words: remedy.clone() } })
+        }
+        prose(s, mut v, "remedy", remedy, w)
+    }
+}
+
+/// Where the check comes from, what it reads and its sources.
+priv fn how_checked(s: State, mut v: ui.View<Msg>, check: vigia.ConfigCheck, w: f32) {
+    part(s, mut v, "how", s.t("How it is checked"), .None) { mut v =>
+        if check.origin is .Agent { component } {
+            let name = s.name_of(component)
+            prose(s, mut v, "words", s.f("The AI proposed this check when it analyzed {name}. vigia evaluates it on this Mac, without AI, and the AI never sees the result.", [("name", name.clone())]), w)
+            button(s, mut v, Button { key: "show-component", label: s.f("Show {name}", [("name", name)]), does: .Select(.Component(component.clone())) })
+        } else {
+            prose(s, mut v, "words", s.t(if check.category is .Records {
+                "A check built into vigia. It looks for the files on this Mac and asks the package manager, without AI."
+            } else { "A check built into vigia. It reads the setting on this Mac, without AI." }), w)
+        }
+        for i in 0..check.probes.len() { command_box(s, mut v, "copy-probe$i", check.probes[i].describe(), w) }
+        if check.probes.len() > 1 { say(mut v, .Caption, s.t("It passes when any of these does."), s.theme.muted) }
+    }
+    if !check.sources.is_empty() { part(s, mut v, "sources", s.t("Sources"), .None) { mut v => links(s, mut v, "check", check.sources, w) } }
+}
+
+// --- Ignored risks ---------------------------------------------------------------------------
+
+priv fn ignored_page(s: State, mut v: ui.View<Msg>, i: vigia.Ignored, w: f32) {
+    if i.subject is .Some(.Check(check)) {
+        header(s, mut v, s.headline(check, .Fail), [
+            s.plain_pill("Ignored"), s.risk_pill(check.severity), s.plain_pill(check.category.concern().title()), s.origin_pill(origin_of_check(check.origin))
+        ], "", w)
+        buttons(s, mut v, "actions", [stop_ignoring_button(s, i.entry), chat_button(s, .Ignored { component: i.entry.component.clone(), finding: i.entry.finding.clone() })], w)
+        check_facts(s, mut v, [(s.t("Reason"), i.entry.reason.clone()), (s.t("Expected"), s.expected(check.expect))], check.id, w)
+        by_hand(s, mut v, check, w)
+        how_checked(s, mut v, check, w)
+        return
+    }
+    // Both are part of their component: its page, which says what is ignored.
+    if i.subject.is_some() {
+        if s.finding(i.entry.component) is .Some(f) {
+            component_page(s, mut v, f, w)
+            return
+        }
+    }
+    header(s, mut v, i.entry.component, [s.plain_pill("Lapsed")], s.t("This no longer hides anything: what it was about changed or is gone. You can remove it."), w)
+    buttons(s, mut v, "actions", [stop_ignoring_button(s, i.entry)], w)
+    facts_card(s, mut v, "facts", [(s.t("Reason"), i.entry.reason.clone()), (s.t("It was about"), i.entry.finding.clone())], w)
+}

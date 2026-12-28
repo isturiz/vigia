@@ -1,0 +1,55 @@
+/// Small additions to `std.json.Value` for documents whose shape is not known.
+namespace vigia
+
+/// A JSON array.
+pub fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { std.buf.push(mut out, move item) }
+    .List { items: out }
+}
+
+/// A JSON object with these members, in this order.
+pub fn json_object(members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for m in members { out.push(m.0, m.1) }
+    out.finish()
+}
+
+pub fn json_text(text: str) -> std.json.Value { .Str(text.clone()) }
+
+/// The value a JSON pointer such as `/section/key` or `/items/0` names, if there is one.
+pub fn json_at(document: std.json.Value, pointer: str) -> Option<std.json.Value> {
+    if pointer.is_empty() { return .Some(document.clone()) }
+    if !pointer.starts_with("/") { return .None }
+    let here = document.clone()
+    for part in "${pointer[1..]}".split("/") {
+        let key = part.replace("~1", "/").replace("~0", "~")
+        let next: Option<std.json.Value> = if here.is_array() {
+            // An index is written without leading zeros.
+            let index = std.num.parse_u64(key) ?? std.u64.MAX
+            if "$index" == key { (try here.at(index)).ok() } else { .None }
+        } else {
+            (try here.get(key)).ok()
+        }
+        let .Some(found) = next else { return .None }
+        here = found
+    }
+    .Some(here)
+}
+
+/// The text a pointer names.
+pub fn json_str(document: std.json.Value, pointer: str) -> Option<str> {
+    if json_at(document, pointer) is .Some(v) { v.as_str() } else { .None }
+}
+
+/// The whole number a pointer names, or zero.
+pub fn json_count(document: std.json.Value, pointer: str) -> u64 {
+    if json_at(document, pointer) is .Some(v) { v.as_u64() ?? (v.as_f64() ?? 0.0).to_u64() } else { 0 }
+}
+
+test "pointers walk objects and arrays" {
+    let doc = std.json.Value.parse(r#"{"a":{"b/c":[1,"x"]},"":true}"#)?
+    assert json_str(doc, "/a/b~1c/1") == .Some("x")
+    assert json_at(doc, "/").is_some() && json_at(doc, "/a/b~1c/01") == .None && json_at(doc, "/a/z") == .None
+    assert json_at(doc, "a") == .None && json_list([.Null, .Bool(true)]).encode() == "[null,true]"
+}

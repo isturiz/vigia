@@ -1,0 +1,94 @@
+namespace vigia
+
+const SAMPLE: str = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>CFBundleIdentifier</key>
+        <string>com.example.r&amp;d</string>
+        <key>Ünïcode</key>
+        <string>señal 🚨</string>
+        <key>On</key>
+        <true/>
+        <key>Off</key>
+        <false/>
+        <key>Count</key>
+        <integer>-42</integer>
+        <key>Big</key>
+        <integer>70000</integer>
+        <key>Ratio</key>
+        <real>1.5</real>
+        <key>Empty</key>
+        <array/>
+        <key>List</key>
+        <array>
+            <string>a</string>
+            <dict>
+                <key>deep</key>
+                <string></string>
+            </dict>
+        </array>
+        <key>Data</key>
+        <data>aGk=</data>
+        <key>When</key>
+        <date>2026-12-23T10:00:00Z</date>
+    </dict>
+    </plist>
+    """
+
+const EXPECTED: str = r#"{"CFBundleIdentifier":"com.example.r&d","Ünïcode":"señal 🚨","On":true,"Off":false,"Count":-42,"Big":70000,"Ratio":1.5,"Empty":[],"List":["a",{"deep":""}],"Data":"aGk=","When":"2026-12-23T10:00:00Z"}"#
+
+/// Whether two documents say the same whatever the order of their keys.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if !a.is_object() || !b.is_object() { return a == b }
+    if a.len() != b.len() { return false }
+    let equal = true
+    match a {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if !(if b.get_view(keys[i]) is .Some(other) { same(values[i], other) } else { false }) { equal = false }
+        }
+        _ => {}
+    }
+    equal
+}
+
+test "XML property lists" {
+    assert parse_plist(std.bytes.of_str(SAMPLE))?.encode() == EXPECTED
+    assert parse_plist(std.bytes.of_str("<plist><array/></plist>"))?.encode() == "[]"
+    for broken in ["", "hello", "<plist>", "<plist><dict><string>x</string></dict></plist>", "<plist><dict><key>a</key>"] {
+        assert (try parse_plist(std.bytes.of_str(broken))).is_err()
+    }
+}
+
+test "binary property lists, as macOS writes them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("plist")?
+        defer dir.close()?
+        let file = "${dir.path()}/sample.plist"
+        std.sys.write_text(file, SAMPLE)?
+        assert Exec { program: "/usr/bin/plutil", args: ["-convert", "binary1", file.clone()] }.run()?.success()
+        let bytes = std.sys.Fs.read(file)?
+        assert bytes.view_of().starts_with("bplist00")
+        assert same(parse_plist(bytes)?, std.json.Value.parse(EXPECTED)?)
+        // Damaged anywhere, it fails or reads as something else, and never traps.
+        for at in 8..bytes.len() {
+            let damaged = bytes.clone()
+            damaged[at] = 0xff
+            let _ = (try parse_plist(damaged)).ok()
+            let _ = (try parse_plist(bytes.view_of()[..at])).ok()
+        }
+    }
+}
+
+test "what vigia writes is what macOS reads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("plist")?
+        defer dir.close()?
+        let file = "${dir.path()}/out.plist"
+        let text = r#"{"Label":"a & <b>","Args":["x","y"],"Run":true,"Every":30,"Env":{"PATH":"/bin"}}"#
+        std.sys.write_text(file, plist_xml(std.json.Value.parse(text)?))?
+        assert Exec { program: "/usr/bin/plutil", args: ["-lint", file.clone()] }.run()?.success()
+        assert read_plist(file)?.encode() == text
+    }
+}

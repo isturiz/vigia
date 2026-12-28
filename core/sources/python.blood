@@ -1,0 +1,69 @@
+/// Python tools installed with uv (`uv:`) and pipx (`pipx:`).
+namespace vigia
+
+priv fn pypi_package(source: str, name: str, version: str) -> Listed {
+    let c = new_component(source, name, version, .PyPi)
+    c.homepage = .Some("https://pypi.org/project/$name/")
+    Listed { component: c }
+}
+
+/// Parses `uv tool list`: `name vX.Y.Z` headers followed by `- entrypoint` lines.
+pub fn parse_uv(output: str) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    for line in output.lines() {
+        if line.starts_with("-") || line.starts_with(" ") { continue }
+        let words = line.split_whitespace()
+        if words.len() < 2 || !words[1].starts_with("v") { continue }
+        out.push(pypi_package("uv", words[0], "${words[1][1..]}"))
+    }
+    out
+}
+
+/// Parses `uv tool list --outdated`: `name vX.Y.Z [latest: A.B.C]` headers.
+pub fn parse_uv_outdated(output: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in output.lines() {
+        let rest = (line.split_once("[latest: ") ?? continue).after
+        let latest = rest.split("]")[0].trim()
+        let words = line.split_whitespace()
+        if !latest.is_empty() && !words.is_empty() { out.insert(words[0].clone(), latest) }
+    }
+    out
+}
+
+@derive(std.Json)
+struct PipxList { @std.Json(default: true) venvs: Map<str, PipxVenv> }
+
+@derive(std.Json)
+struct PipxVenv { metadata: PipxMetadata }
+
+@derive(std.Json)
+struct PipxMetadata { main_package: PipxPackage }
+
+@derive(std.Json)
+struct PipxPackage {
+    package: str
+    package_version: str
+}
+
+/// pipx exits 1 when an environment lost its interpreter but still lists the healthy ones.
+pub fn parse_pipx(output: str) -> Vec<Listed> fails { SourceError } {
+    let list = try { std.json.decode<PipxList>(output)? } catch { e => fail SourceError.Parse(json_problem(e)) }
+    let out: Vec<Listed> = []
+    list.venvs.for_each { _, venv =>
+        out.push(pypi_package("pipx", venv.metadata.main_package.package, venv.metadata.main_package.package_version))
+    }
+    out
+}
+
+test "uv tools and their newer versions" {
+    let listed = parse_uv("ruff v0.14.1\n- ruff\nblack v25.9.0\n- black\n- blackd\nwarning: x\n")
+    assert listed.len() == 2 && listed[1].component.key() == "uv:black" && listed[1].component.version == "25.9.0"
+    let newer = parse_uv_outdated("ruff v0.14.1 [latest: 0.14.2]\n- ruff\n")
+    assert newer.lookup("ruff") == .Some("0.14.2") && newer.len() == 1
+}
+
+test "pipx environments" {
+    let listed = parse_pipx(r#"{"venvs":{"httpie":{"metadata":{"main_package":{"package":"httpie","package_version":"3.2.4"}}}}}"#)?
+    assert listed[0].component.key() == "pipx:httpie" && listed[0].component.homepage == .Some("https://pypi.org/project/httpie/")
+}

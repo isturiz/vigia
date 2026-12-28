@@ -1,0 +1,100 @@
+namespace vigia
+
+layer HaltAt(ns: u64): Halt needs { std.sys.Clock } { fn requested() -> bool { std.sys.Clock.now() >= ns } }
+
+priv fn sh(script: str, seconds: u64) -> Exec { Exec { program: "/bin/sh", args: ["-c", script.clone()], seconds } }
+
+test "input, output, errors and exit code" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never } {
+        let out = Exec { stdin: .Some("hello"), ..sh("cat; echo err >&2; exit 3", 5) }.run()?
+        assert out.stdout == "hello" && out.code == .Some(3) && out.failure() == "exit 3: err"
+        let missing = try { let _ = Exec { program: "/nowhere/tool" }.run()?; false } catch { ExecError.NotFound(p) => p == "/nowhere/tool", _ => false }
+        assert missing
+    }
+}
+
+test "large input and output do not block each other" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never } {
+        let big = std.text.repeat("0123456789abcde\n", 200_000)
+        let out = Exec { stdin: .Some(big.clone()), ..Exec { program: "/bin/cat", seconds: 20 } }.run()?
+        assert out.stdout.len() == big.len() && out.success()
+        // It may end without reading its input.
+        assert Exec { stdin: .Some(big.clone()), ..sh("echo no >&2; exit 2", 5) }.run()?.failure() == "exit 2: no"
+    }
+}
+
+test "the time limit covers a child that never reads its input" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never } {
+        let started = std.sys.Clock.now()
+        let input = std.text.repeat("x", 4_000_000)
+        let late = try { let _ = Exec { program: "/bin/sleep", args: ["30"], stdin: .Some(input), seconds: 1 }.run()?; false } catch {
+            ExecError.TimedOut { seconds, .. } => seconds == 1
+            _ => false
+        }
+        assert late && std.sys.Clock.now() - started < 3 * SECOND
+    }
+}
+
+test "stopping kills the command and what it started" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        provide { HaltAt(started + SECOND / 2) } {
+            let halted = try { let _ = sh("sleep 31 & sleep 31", 20).run()?; false } catch { ExecError.Halted => true, _ => false }
+            assert halted && std.sys.Clock.now() - started < 2 * SECOND
+        }
+        provide { Halt.Never } { assert Exec { program: "/usr/bin/pgrep", args: ["-f", "sleep 31"] }.run()?.code == .Some(1) }
+    }
+}
+
+test "something left running does not hold the output open" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never } {
+        let started = std.sys.Clock.now()
+        assert sh("sleep 32 & echo done", 20).run()?.stdout == "done\n"
+        assert std.sys.Clock.now() - started < 2 * SECOND
+    }
+}
+
+priv fn chat(mut session: Session) -> Vec<str> needs { std.sys.Process, std.sys.Clock, Halt } fails { ExecError } {
+    let said: Vec<str> = []
+    for word in ["a", "b"] {
+        session.send("$word\n")?
+        said.push(session.line()? ?? "nothing")
+    }
+    session.finish_input()
+    said.push(session.line()? ?? "end")
+    said
+}
+
+test "a session exchanges lines" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never } {
+        let session = Session.open(sh("while read -r line; do echo \"got $$line\"; done", 5))?
+        let said = try chat(mut session)
+        assert session.end()?.success()
+        assert said?  == ["got a", "got b", "end"]
+    }
+}
+
+test "commands run at the same time" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never, std.tasks.PoolTasks } {
+        let started = std.sys.Clock.now()
+        let out = run_all([sh("sleep 0.6; echo 1", 5), sh("sleep 0.6; echo 2", 5), sh("sleep 0.6; echo 3", 5)])
+        let said: Vec<str> = []
+        for r in out { if r is .Ok(ended) { said.push(ended.stdout.clone()) } }
+        assert said == ["1\n", "2\n", "3\n"] && std.sys.Clock.now() - started < 3 * SECOND / 2
+    }
+}
+
+priv fn hear(mut session: Session, mut said: Vec<str>) needs { std.sys.Process, std.sys.Clock, Halt } fails { ExecError } {
+    session.finish_input()
+    while session.line()? is .Some(line) { said.push(line) }
+}
+
+test "lines said before the time limit are kept" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Halt.Never } {
+        let session = Session.open(sh("echo one; echo two; exec sleep 34", 1))?
+        let said: Vec<str> = []
+        let ended = try hear(mut session, mut said)
+        session.kill()
+        assert ended is .Err(ExecError.TimedOut { .. }) && said == ["one", "two"]
+    }
+}

@@ -1,0 +1,48 @@
+/// Binaries installed with `cargo install` (`cargo:`).
+namespace vigia
+
+/// Where `cargo install` puts binaries, as far as the environment tells.
+priv fn cargo_root(tooling: Tooling) -> str {
+    tooling.variable("CARGO_INSTALL_ROOT") ?? tooling.variable("CARGO_HOME") ?? std.path.join(tooling.home, ".cargo")
+}
+
+/// Parses `name vX.Y.Z:` or `name vX.Y.Z (path or git):` headers. Crates built from a path
+/// or git checkout are not on crates.io, so OSV cannot scan them.
+///
+/// The indented lines under a header are its binaries, in the `bin` of `root`. They count
+/// only when `record` (`.crates.toml`) shows that the crate was installed there: the
+/// configuration can send it anywhere else.
+pub fn parse_cargo(output: str, root: str, record: str) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    let bin = std.path.join(root, "bin")
+    for line in output.lines() {
+        if line.starts_with(" ") {
+            if out.is_empty() { continue }
+            let last = out.len() - 1
+            if record.contains("\"${out[last].component.name} ${out[last].component.version} (") { out[last].files.push(std.path.join(bin, line.trim())) }
+            continue
+        }
+        let header = line.trim_end().strip_suffix(":") ?? continue
+        let words = header.split(" ")
+        if words.len() < 2 || !words[1].starts_with("v") { continue }
+        let version = "${words[1][1..]}"
+        if words.len() == 2 {
+            let c = new_component("cargo", words[0], version, .CratesIo)
+            c.homepage = .Some("https://crates.io/crates/${words[0]}")
+            out.push(Listed { component: c })
+            continue
+        }
+        let c = new_component("cargo", words[0], version, .Other)
+        set_attribute(mut c, "origin", std.text.join(words.slice(2, words.len()), " ").trim_matches("()"))
+        out.push(Listed { component: c })
+    }
+    out
+}
+
+test "cargo tells crates.io from a local build and trusts only its own record" {
+    let output = "ripgrep v15.1.0:\n    rg\nvigia-cli v0.1.0 (/src/vigia cli):\n    vigia\n"
+    let listed = parse_cargo(output, "/u/.cargo", "\"ripgrep 15.1.0 (registry+https://x)\" = [\"rg\"]")
+    assert listed[0].component.ecosystem is .CratesIo && listed[0].files == ["/u/.cargo/bin/rg"]
+    assert listed[1].component.ecosystem is .Other && listed[1].files.is_empty()
+    assert listed[1].component.attributes.lookup("origin") == .Some("/src/vigia cli")
+}

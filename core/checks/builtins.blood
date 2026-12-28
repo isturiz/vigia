@@ -1,0 +1,116 @@
+/// The checks vigia brings, which do not depend on the agent.
+namespace vigia
+
+/// Built-in check plus the binary it needs; checks for absent tools are skipped.
+pub struct Builtin {
+    pub check: ConfigCheck
+    /// The program it is about.
+    pub tool: Option<str>
+}
+
+priv fn exact(value: str, pass_if_missing: bool) -> Expectation { Expectation { matcher: .Exact, values: [value.clone()], pass_if_missing } }
+
+/// What most of them share: `probe` must read `expect`, and `action` makes it so.
+priv fn baseline(id: str, tool: Option<str>, category: CheckCategory, severity: Risk, probe: Probe, expect: Expectation, label: str, action: FixAction, source: str) -> Builtin {
+    let check = ConfigCheck {
+        id: "builtin:$id", title: "", category, severity, probes: [probe.clone()], expect: expect.clone(), remediation: "",
+        fix: .Some(Fix { label: label.clone(), action: action.clone() }), sources: [source.clone()], origin: .Builtin,
+    }
+    Builtin { check, tool: tool.clone() }
+}
+
+priv fn worded(b: Builtin, title: str, problem: str, remediation: str) -> Builtin {
+    let check = ConfigCheck { title: title.clone(), problem: problem.clone(), remediation: remediation.clone(), ..b.check.clone() }
+    Builtin { check, tool: b.tool.clone() }
+}
+
+pub fn builtins() -> Vec<Builtin> {
+    [
+        worded(
+            baseline(
+                "do-not-track", .None, .Telemetry, .Low, .Env("DO_NOT_TRACK"), Expectation { values: ["1", "true"] },
+                "Set DO_NOT_TRACK=1", .Env { name: "DO_NOT_TRACK", value: "1" }, "https://consoledonottrack.com/",
+            ),
+            "DO_NOT_TRACK is set for command-line tools",
+            "DO_NOT_TRACK is not set, so CLIs that honor it still send telemetry",
+            "Export `DO_NOT_TRACK=1` from your login shell (fish: `set -Ux DO_NOT_TRACK 1`). Many CLIs honor it; tools that do not still need their own opt-out.",
+        ),
+        worded(
+            baseline(
+                "homebrew-analytics", .Some("brew"), .Telemetry, .Low, .Command { program: "brew", args: ["analytics", "state"] },
+                Expectation { matcher: .Contains, values: ["disabled"] },
+                "Turn off analytics", .Command { program: "brew", args: ["analytics", "off"] }, "https://docs.brew.sh/Analytics",
+            ),
+            "Homebrew analytics are disabled",
+            "Homebrew analytics are enabled",
+            "Run `brew analytics off` (or export `HOMEBREW_NO_ANALYTICS=1`).",
+        ),
+        worded(
+            baseline(
+                "gh-telemetry", .Some("gh"), .Telemetry, .Low, .ConfigGet { tool: .Gh, key: "telemetry" }, exact("disabled", false),
+                "Turn off telemetry", .ConfigSet { tool: .Gh, key: "telemetry", value: "disabled" }, "https://cli.github.com/manual/gh_config",
+            ),
+            "GitHub CLI telemetry is disabled",
+            "GitHub CLI telemetry is enabled",
+            "Run `gh config set telemetry disabled`.",
+        ),
+        worded(
+            baseline(
+                "npm-ignore-scripts", .Some("npm"), .InstallScripts, .Medium, .ConfigGet { tool: .Npm, key: "ignore-scripts" }, exact("true", false),
+                "Block install scripts", .ConfigSet { tool: .Npm, key: "ignore-scripts", value: "true" }, "https://docs.npmjs.com/cli/using-npm/config#ignore-scripts",
+            ),
+            "npm does not run dependency install scripts",
+            "npm runs the install scripts of every dependency",
+            "Run `npm config set ignore-scripts true`; rebuild the few packages that need a build step explicitly (`npm rebuild <pkg>`).",
+        ),
+        worded(
+            baseline(
+                "pnpm-allow-all-builds", .Some("pnpm"), .InstallScripts, .High, .ConfigGet { tool: .Pnpm, key: "dangerously-allow-all-builds" }, exact("false", true),
+                "Require build approval", .ConfigSet { tool: .Pnpm, key: "dangerously-allow-all-builds", value: "false" }, "https://pnpm.io/settings#dangerouslyallowallbuilds",
+            ),
+            "pnpm does not allow every dependency build script",
+            "pnpm allows every dependency build script",
+            "Remove `dangerously-allow-all-builds` and approve builds per package (`pnpm approve-builds`).",
+        ),
+        worded(
+            baseline(
+                "pnpm-minimum-release-age", .Some("pnpm"), .InstallScripts, .Low, .ConfigGet { tool: .Pnpm, key: "minimum-release-age" }, Expectation { matcher: .Present },
+                "Wait 24 h for new versions", .ConfigSet { tool: .Pnpm, key: "minimum-release-age", value: "1440" }, "https://pnpm.io/settings#minimumreleaseage",
+            ),
+            "pnpm waits before installing freshly published versions",
+            "pnpm installs versions minutes after they are published",
+            "Set `minimumReleaseAge` (minutes, e.g. 1440) in pnpm's global config to sidestep compromised releases that are usually pulled within hours.",
+        ),
+    ]
+}
+
+const ON_DISK: str = "on disk"
+const NOT_LISTED: str = "no longer listed"
+
+/// The check for a component that its package manager lists and is not there.
+pub fn leftover_check(c: Component) -> Option<ConfigCheck> {
+    let path = c.missing()?
+    let name = c.name.clone()
+    let manager = c.manager()
+    let fix: Option<Fix> = .None
+    let cleanup = match c.source {
+        "cask" => {
+            let action = FixAction.Command { program: "brew", args: ["uninstall", "--cask", "--force", name.clone()] }
+            fix = .Some(Fix { label: "Clear the record", action: action.clone() })
+            "clear the record with `${action.command()}` (Homebrew refuses without `--force` because the app is missing)"
+        }
+        // `cargo uninstall` stops at the first binary it does not find.
+        "cargo" => "install it again and then remove it with `cargo uninstall $name`, which fails while its binaries are missing"
+        _ => "clear the record with `${c.source} remove --global $name`"
+    }
+    .Some(ConfigCheck {
+        id: "record:${c.key()}",
+        title: "What $manager has on record about $name is right",
+        problem: "$manager still lists $name, which is gone",
+        category: .Records, severity: .Low,
+        probes: [.Record { source: c.source.clone(), name: name.clone(), path: path.clone() }],
+        expect: Expectation { values: [ON_DISK, NOT_LISTED] },
+        remediation: "Nothing is left at `$path`, so it was deleted without $manager, which goes on offering upgrades for it. If you do not want it back, $cleanup. If you only moved it, ignore this check.",
+        fix, sources: [], origin: .Builtin,
+    })
+}

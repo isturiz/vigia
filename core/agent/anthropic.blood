@@ -1,0 +1,319 @@
+/// Claude through Anthropic's Messages API, paid per token with the user's API key.
+///
+/// Searching and reading pages run on Anthropic's side (server tools), so the model reaches
+/// nothing on this machine. It hands its answer over by calling `report_assessment`, a tool
+/// whose input is [[vigia.OUTPUT_SCHEMA]], and what does not match goes back to it to be
+/// corrected. Structured outputs (`output_config.format`) would be the other way, but the
+/// API rejects them along with citations, which web search always has on.
+///
+/// Blood's TLS is not audited yet, and the API key travels over it: see the README before
+/// using this provider.
+namespace vigia
+
+const ANTHROPIC: str = "https://api.anthropic.com/v1"
+const ANTHROPIC_VERSION: str = "2026-10-21"
+/// Lets the API answer with the model Anthropic recommends when a safety classifier declines
+/// a request, which reading about vulnerabilities can trigger.
+const FALLBACK_BETA: str = "server-side-fallback-2026-07-01"
+
+const REPORT: str = "report_assessment"
+const HOW_TO_REPORT: str = "\nGive the result by calling `report_assessment` once, when the assessment is complete. Its input is the structured result; write nothing else.\n"
+const REMINDER: str = "Call `report_assessment` now with your result."
+
+const MAX_TOKENS: u64 = 64_000
+/// Bounds on what one analysis can look up, so a confused one cannot run up the bill.
+const MAX_SEARCHES: u64 = 15
+const MAX_FETCHES: u64 = 25
+const MAX_PAGE_TOKENS: u64 = 40_000
+/// Requests of one analysis: the first, resumed pauses and corrections.
+const MAX_REQUESTS: u64 = 12
+const MAX_CORRECTIONS: u64 = 2
+/// Attempts per request when the API is busy or out of reach.
+const ATTEMPTS: u64 = 3
+const MAX_WAIT_SECONDS: u64 = 60
+
+/// A model as `GET /v1/models` describes it. What it supports decides the request, so a new
+/// model works without a new vigia.
+@derive(std.Json)
+pub struct ApiModel {
+    pub id: str = ""
+    display_name: str = ""
+    max_tokens: Option<u64> = .None
+    retires_at: Option<str> = .None
+    capabilities: std.json.Value = .Null
+    allowed_fallback_models: Option<Vec<std.json.Value>> = .None
+}
+
+@derive(std.Json)
+struct ApiModelPage {
+    data: Vec<ApiModel>
+    has_more: bool = false
+    last_id: Option<str> = .None
+}
+
+priv fn ApiModel.supports(m: ApiModel, capability: str) -> bool {
+    if json_at(m.capabilities, "/$capability/supported") is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+priv fn ApiModel.falls_back(m: ApiModel) -> bool { if m.allowed_fallback_models is .Some(list) { !list.is_empty() } else { false } }
+
+pub fn ApiModel.efforts(m: ApiModel) -> Vec<str> {
+    let out: Vec<str> = []
+    for level in ["low", "medium", "high", "xhigh", "max"] { if m.supports("effort/$level") { out.push(level.clone()) } }
+    out
+}
+
+priv fn ApiModel.info(m: ApiModel) -> ModelInfo {
+    let at = m.retires_at ?? ""
+    ModelInfo { id: m.id.clone(), name: m.display_name.clone(), description: if at.len() >= 10 { "Retires on ${at[..10]}" } else { "" }, efforts: m.efforts() }
+}
+
+/// The request of an analysis, without its messages. The instructions are the same for every
+/// component: they go first and are cached, along with the tools.
+pub fn ApiModel.request(m: ApiModel, config: AgentConfig) -> Vec<(str, std.json.Value)> fails { AnalyzeError } {
+    // Since Claude 4.6 the model filters what it finds with code before reading it, which
+    // saves most of the tokens; the older tools load everything.
+    let filters = m.supports("code_execution")
+    let search: Vec<(str, std.json.Value)> = [
+        ("type", json_text(if filters { "web_search_20260318" } else { "web_search_20250305" })), ("name", json_text("web_search")), ("max_uses", std.json.Value.from_u64(MAX_SEARCHES)),
+    ]
+    let fetch: Vec<(str, std.json.Value)> = [
+        ("type", json_text(if filters { "web_fetch_20260318" } else { "web_fetch_20250910" })), ("name", json_text("web_fetch")), ("max_uses", std.json.Value.from_u64(MAX_FETCHES)),
+        ("max_content_tokens", std.json.Value.from_u64(MAX_PAGE_TOKENS)),
+    ]
+    if filters {
+        // Raw results its code already went through: billed the same, never read.
+        search.push(("response_inclusion", json_text("excluded")))
+        fetch.push(("response_inclusion", json_text("excluded")))
+    }
+    let report = json_object([
+        ("name", json_text(REPORT)), ("description", json_text("Reports the finished assessment of the component. Call it exactly once, at the end.")),
+        ("input_schema", std.json.Value.parse(OUTPUT_SCHEMA) ?? .Null),
+    ])
+    let instructions = json_object([("type", json_text("text")), ("text", .Str("$PROMPT$HOW_TO_REPORT")), ("cache_control", json_object([("type", json_text("ephemeral"))]))])
+    let body: Vec<(str, std.json.Value)> = [
+        ("model", json_text(m.id)), ("max_tokens", std.json.Value.from_u64(std.num.min(m.max_tokens ?? MAX_TOKENS, MAX_TOKENS))), ("stream", .Bool(true)),
+        ("system", json_list([instructions])), ("tools", json_list([json_object(search), json_object(fetch), report])),
+    ]
+    if m.supports("thinking/types/adaptive") { body.push(("thinking", json_object([("type", json_text("adaptive"))]))) }
+    if config.effort is .Some(effort) {
+        let efforts = m.efforts()
+        if efforts.is_empty() { fail .Process("the effort of ${m.id} cannot be chosen") }
+        if !efforts.contains(effort) { fail .Process("${m.id} has no \"$effort\" effort, only ${std.text.join(efforts, ", ")}") }
+        body.push(("output_config", json_object([("effort", json_text(effort))])))
+    }
+    if m.falls_back() { body.push(("fallbacks", json_text("default"))) }
+    body
+}
+
+priv fn anthropic_request(method: http.Method, path: str, key: Secret, beta: bool, seconds: u64) -> http.ClientRequest fails { AnalyzeError } {
+    let timeout = http.ClientTimeout {
+        connect_ms: 15_000, total_ms: seconds * 1000,
+        // The API sends pings while it works: silence means a dead connection.
+        headers_ms: 300_000, idle_ms: 300_000,
+    }
+    try {
+        let request = http.ClientRequest.new(method, "$ANTHROPIC/$path").with_timeout(timeout)
+            .with_header("x-api-key", key.expose())?.with_header("anthropic-version", ANTHROPIC_VERSION)?.with_header("User-Agent", user_agent())?
+        if beta { request.with_header("anthropic-beta", FALLBACK_BETA)? } else { request }
+    } catch { _ => fail AnalyzeError.Process("the API key cannot be sent") }
+}
+
+/// What went wrong with a request, without its URL.
+priv fn unreachable(e: http.ClientError) -> AnalyzeError {
+    .Process(if e is .Request { kind, .. } { "cannot reach the Anthropic API: $kind" } else { "cannot reach the Anthropic API: the answer was cut short" })
+}
+
+priv fn api_error(status: u16, body: str) -> AnalyzeError {
+    if status == 401 { return .Agent("Anthropic rejected the API key") }
+    let message = json_str(std.json.Value.parse(body) ?? .Null, "/error/message") ?? head(body)
+    .Agent("Anthropic API, $status ${http.reason(status)}: $message")
+}
+
+/// Sends a request and hands over the body of its answer as it comes. It tries again when
+/// the API is busy or out of reach; an error the API explains is final. `each` answers
+/// whether to go on reading.
+priv fn anthropic_send(request: http.ClientRequest, each: ([u8]) -> bool) needs { System, Halt, std.Log, http.Client } fails { AnalyzeError } {
+    let attempt: u64 = 1
+    loop {
+        let opened = try http.Client.open(request)
+        let wait: Option<u64> = .None
+        let error = match move opened {
+            .Ok(response) => {
+                let status = response.status
+                wait = response.retry_after_secs()
+                let (_, _, body) = move response.into_parts()
+                defer body.close_quiet()
+                if status >= 200 && status < 300 {
+                    loop {
+                        let chunk = try { http.Client.read_body(mut body, 65_536)? } catch { e => fail unreachable(e) }
+                        if !each(chunk.data) || chunk.done { return }
+                    }
+                }
+                let text = std.bytes.Bytes.new()
+                loop {
+                    let chunk = try { http.Client.read_body(mut body, 65_536)? } catch { _ => break }
+                    text.push_bytes(chunk.data)
+                    if chunk.done || text.len() > 1_000_000 { break }
+                }
+                let explained = api_error(status, std.text.from_utf8_lossy(text.view_of()))
+                if status < 500 && status != 429 && status != 408 { fail explained }
+                explained
+            }
+            .Err(e) => unreachable(e)
+        }
+        if attempt == ATTEMPTS || Halt.requested() { fail error }
+        let seconds = std.num.min(wait ?? 1 << attempt, MAX_WAIT_SECONDS)
+        std.Log.debug("trying the Anthropic API again in ${seconds}s: ${error.message()}")
+        pause(seconds * SECOND)
+        attempt += 1
+    }
+}
+
+priv fn anthropic_read<T: std.Json>(path: str, key: Secret) -> T needs { System, Halt, std.Log, http.Client } fails { AnalyzeError } {
+    let body = std.bytes.Bytes.new()
+    // The beta adds a model's fallbacks to its description.
+    let request = anthropic_request(.Get, path, key, true, 30)?
+    anthropic_send(request, { chunk =>
+        body.push_bytes(chunk)
+        true
+    })?
+    try { std.json.decode<T>(std.text.from_utf8_lossy(body.view_of()))? } catch { e => fail AnalyzeError.Output(json_problem(e)) }
+}
+
+priv fn anthropic_key() -> Secret needs { Keychain } fails { AnalyzeError } {
+    let saved = try { Keychain.get(.Anthropic)? } catch { SecretError { message } => fail AnalyzeError.Process(message) }
+    saved ?? fail AnalyzeError.Process("no Anthropic API key; save one in Settings or with `vigia api-key set`")
+}
+
+pub fn anthropic_status() -> ProviderStatus needs { Keychain } {
+    let status = ProviderStatus.new(.Anthropic)
+    match (try Keychain.get(.Anthropic)) {
+        .Ok(key) => status.signed_in = .Some(key.is_some())
+        .Err(e) => status.error = .Some(e.message.clone())
+    }
+    status
+}
+
+/// The models the key can use that can search the web, newest first.
+pub fn anthropic_models() -> Vec<ModelInfo> needs { System, Halt, std.Log, http.Client, Keychain } fails { AnalyzeError } {
+    let key = anthropic_key()?
+    let out: Vec<ModelInfo> = []
+    let path = "models?limit=100"
+    loop {
+        let page = anthropic_read<ApiModelPage>(path, key)?
+        for m in page.data { if m.supports("server_tools/web_search") { out.push(m.info()) } }
+        let .Some(last) = page.last_id else { return out }
+        if !page.has_more { return out }
+        path = "models?limit=100&after_id="
+        std.url.encode_component(mut path, last)
+    }
+}
+
+/// Saves the key once the API accepts it; `None` forgets it.
+pub fn anthropic_set_key(key: Option<Secret>) needs { System, Halt, std.Log, http.Client, Keychain } fails { AnalyzeError } {
+    try {
+        let .Some(new) = key else {
+            Keychain.remove(.Anthropic)?
+            return
+        }
+        // Rejects what could not be a key before sending it anywhere.
+        if !well_formed_key(new) { fail SecretError { message: "that does not look like an API key" } }
+        let _ = anthropic_read<ApiModelPage>("models?limit=1", new)?
+        Keychain.set(.Anthropic, new)?
+    } catch {
+        SecretError { message } => fail AnalyzeError.Process(message)
+        _ => ?
+    }
+}
+
+pub fn anthropic_analyze(job: Job, config: AgentConfig) -> Analysis needs { System, Halt, std.Log, http.Client, Keychain } fails { Failure } {
+    let used = Usage {}
+    let result = try converse(job, config, mut used)
+    let usage: Option<Usage> = if used.is_empty() { .None } else { .Some(used) }
+    match result {
+        .Ok(done) => Analysis { output: done.0.clone(), model: .Some(done.1.clone()), usage }
+        .Err(e) => fail Failure { error: e.clone(), usage }
+    }
+}
+
+priv fn turn(role: str, move content: std.json.Value) -> std.json.Value { json_object([("role", json_text(role)), ("content", content)]) }
+
+/// Goes on until the model reports a valid result: resumes the turns the API pauses and
+/// sends back answers that do not match the schema. `used` adds up every request, whatever
+/// the outcome.
+priv fn converse(job: Job, config: AgentConfig, mut used: Usage) -> (AgentOutput, str) needs { System, Halt, std.Log, http.Client, Keychain } fails { AnalyzeError } {
+    let deadline = std.sys.Clock.now() + config.timeout_minutes * 60 * SECOND
+    let key = anthropic_key()?
+    let path = "models/"
+    std.url.encode_component(mut path, config.model.trim())
+    let model = anthropic_read<ApiModel>(path, key)?
+    let fixed = model.request(config)?
+    let messages: Vec<std.json.Value> = [turn("user", .Str(agent_input(job, config.language)))]
+    let container: Option<str> = .None
+    let corrections: u64 = 0
+    for _ in 0..MAX_REQUESTS {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Process("the Anthropic API took longer than ${config.timeout_minutes} minutes") }
+        let body = fixed.clone()
+        body.push(("messages", json_list(messages.clone())))
+        // Pages the model filters with code live there between requests.
+        if container is .Some(id) { body.push(("container", json_text(id))) }
+        let request = anthropic_request(.Post, "messages", key, model.falls_back(), (deadline - now) / SECOND + 1)?.with_json_body(json_object(body).encode())
+        let reply = anthropic_ask(request, mut used)?
+        if reply.container.is_some() { container = reply.container.clone() }
+        let answers: Vec<std.json.Value> = []
+        let stopped = reply.stop_reason ?? "nothing"
+        match stopped {
+            "pause_turn" => {
+                messages.push(turn("assistant", json_list(reply.replay())))
+                continue
+            }
+            "tool_use" => for call in reply.tool_calls() {
+                let input = json_at(call, "/input") ?? .Null
+                let error = if json_str(call, "/name") != .Some(REPORT) { "there is no such tool" } else {
+                    match (try std.json.decode<AgentOutput>(input.encode())) {
+                        .Ok(output) => return (output.clone(), reply.model.clone())
+                        .Err(e) => "the result does not match the schema: ${json_problem(e)}"
+                    }
+                }
+                std.Log.debug("${job.item.key}: report sent back: $error")
+                answers.push(json_object([
+                    ("type", json_text("tool_result")), ("tool_use_id", json_at(call, "/id") ?? .Null), ("is_error", .Bool(true)), ("content", json_text(error)),
+                ]))
+            }
+            "end_turn" | "stop_sequence" => {
+                if (try parse_answer(reply.text())) is .Ok(output) { return (output.clone(), reply.model.clone()) }
+                answers.push(json_object([("type", json_text("text")), ("text", json_text(REMINDER))]))
+            }
+            "refusal" => fail .Agent("${reply.model} declined the request (${reply.refusal ?? "no category given"})")
+            "max_tokens" | "model_context_window_exceeded" => fail .Output("the answer was cut short ($stopped)")
+            _ => fail .Output("the model stopped for an unknown reason: $stopped")
+        }
+        if corrections == MAX_CORRECTIONS || answers.is_empty() { fail .Output("the model gave no valid result: ${head(reply.text())}") }
+        corrections += 1
+        messages.push(turn("assistant", json_list(reply.replay())))
+        messages.push(turn("user", json_list(answers)))
+    }
+    fail .Output("no result after $MAX_REQUESTS requests")
+}
+
+/// One request, read to its end.
+priv fn anthropic_ask(request: http.ClientRequest, mut used: Usage) -> Message needs { System, Halt, std.Log, http.Client } fails { AnalyzeError } {
+    let reader = StreamReader.new()
+    let broken: Option<StreamError> = .None
+    let sent = try anthropic_send(request, { chunk =>
+        broken = (try reader.feed(chunk)).err()
+        broken.is_none()
+    })
+    let message = reader.message()
+    used.add(message.usage)
+    match broken {
+        .Some(.Api { kind, message: words }) => fail .Agent("$kind: $words")
+        .Some(.Malformed(why)) => fail .Output(why.clone())
+        .None => {}
+    }
+    sent?
+    if !message.finished { fail .Process("the Anthropic API closed the connection before finishing") }
+    message
+}

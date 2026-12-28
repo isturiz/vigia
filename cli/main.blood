@@ -1,0 +1,186 @@
+/// `vigia`: command-line client of the vigia service, plus `vigia serve`, the service
+/// itself.
+namespace vigia.cli
+
+/// Local software and configuration security analyzer
+@derive(cli.Command)
+@cli.Command(name: "vigia")
+pub enum Command {
+    @cli.Command(help: "Run the vigia service in the foreground (launchd runs this)")
+    Serve { @cli.Command(help: "Do not run the daily schedule") no_scheduler: bool }
+    @cli.Command(help: "Manage the launchd service")
+    Service { action: ServiceAction }
+    @cli.Command(help: "Start an analysis run and follow its progress")
+    Run {
+        @cli.Command(value_name: "KEY", help: "Only analyze this component key (repeatable); ignores the per-run cap") only: Vec<str>
+        @cli.Command(help: "Ignore cached assessments") force: bool
+        @cli.Command(help: "Show what would be analyzed, without analyzing anything") dry_run: bool
+        @cli.Command(help: "Override the number of components analyzed in this run") max: Option<u64>
+        @cli.Command(help: "Return as soon as the run starts") detach: bool
+    }
+    @cli.Command(help: "Stop the run in progress; finished analyses stay")
+    Cancel
+    @cli.Command(help: "List recent runs")
+    Runs { @cli.Command(short: "n", default: "10", help: "How many, newest first") limit: u64 }
+    @cli.Command(help: "Show what needs attention")
+    Status { @cli.Command(help: "Also list every assessed component") all: bool }
+    @cli.Command(help: "Show everything known about one component")
+    Show { @cli.Command(positional: true, help: "Component key, e.g. brew:ffmpeg") key: str }
+    @cli.Command(help: "Print a finding as a prompt for an AI chat, to pipe or paste anywhere")
+    Brief {
+        @cli.Command(positional: true, help: "Component key or check ID, as `vigia status` prints them") name: str
+        @cli.Command(positional: true, help: "Only this vulnerability of the component (CVE, GHSA, OSV)") vulnerability: Option<str>
+    }
+    @cli.Command(help: "List detected components")
+    Inventory { @cli.Command(help: "Only this source (brew, cask, npm, pnpm, bun, uv, pipx, cargo, app, manual)") source: Option<str> }
+    @cli.Command(help: "Print the full report")
+    Report { @cli.Command(help: "JSON instead of Markdown") json: bool }
+    @cli.Command(help: "Track components by hand")
+    Watch { action: WatchAction }
+    @cli.Command(help: "Accept a risk so it stops raising verdicts and notices")
+    Accept { action: AcceptAction }
+    @cli.Command(help: "Show pending notices; with --claim, print them once and mark them shown")
+    Notice { claim: bool }
+    @cli.Command(help: "Check that vigia's dependencies and service are in place")
+    Doctor
+    @cli.Command(help: "Open the desktop app (installed with scripts/install-desktop.sh)")
+    Desktop
+    @cli.Command(help: "Apply a configuration check's fix (shows the command first)")
+    Fix {
+        @cli.Command(positional: true, help: "Check ID, as `vigia status` prints it") id: str
+        @cli.Command(short: "y", help: "Do not ask for confirmation") yes: bool
+    }
+    @cli.Command(help: "Evaluate every configuration check again (no AI)")
+    Recheck
+    @cli.Command(help: "Show the analysis settings, or change one")
+    Settings { action: SettingsAction }
+    @cli.Command(help: "List the models a provider offers, with their effort levels")
+    Models {
+        @cli.Command(positional: true, help: "claude, anthropic or opencode (default: the one in use)") provider: Option<ProviderName>
+        @cli.Command(help: "Ask the provider again instead of showing a recent list") refresh: bool
+    }
+    @cli.Command(help: "Manage the Anthropic API key, kept in the macOS keychain")
+    ApiKey { action: ApiKeyAction }
+    @cli.Command(hidden: true, help: "Print the JSON Schema the agent must answer with")
+    AgentSchema
+}
+
+@derive(cli.Command)
+pub enum ServiceAction {
+    @cli.Command(help: "Install and start the launchd agent")
+    Install
+    @cli.Command(help: "Stop and remove the launchd agent")
+    Uninstall
+    @cli.Command(help: "Show the launchd and server state")
+    Status
+    @cli.Command(help: "Print the end of the server log")
+    Logs { @cli.Command(short: "n", default: "40") lines: u64 }
+}
+
+@derive(cli.Command)
+pub enum ApiKeyAction {
+    @cli.Command(help: "Save a key, read from the terminal or from stdin, once Anthropic accepts it")
+    Set
+    @cli.Command(help: "Forget the saved key")
+    Remove
+}
+
+/// A provider as it is written in commands.
+@derive(cli.Value, Copy, Eq, Show)
+pub enum ProviderName {
+    Claude
+    Anthropic
+    Opencode
+}
+
+pub fn ProviderName.provider(p: ProviderName) -> vigia.Provider {
+    match p {
+        .Claude => .Claude
+        .Anthropic => .Anthropic
+        .Opencode => .Opencode
+    }
+}
+
+@derive(cli.Command)
+pub enum SettingsAction {
+    @cli.Command(root: true, help: "Show the settings")
+    Show
+    @cli.Command(help: "Choose who analyzes, with which model and how hard it thinks")
+    Use {
+        @cli.Command(positional: true, help: "claude, anthropic or opencode") provider: ProviderName
+        @cli.Command(positional: true, help: "As `vigia models` lists it (default: the provider's usual one)") model: Option<str>
+        @cli.Command(help: "One of the model's effort levels (default: the model decides)") effort: Option<str>
+    }
+    @cli.Command(help: "Change one setting, e.g. `vigia settings set agent.language \"Brazilian Portuguese\"`")
+    Set {
+        @cli.Command(positional: true, help: "Dotted key, as `vigia settings keys` prints it") key: str
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "New value: true/false, a number, comma-separated items or text") value: str
+    }
+    @cli.Command(help: "Every setting with its current value")
+    Keys
+}
+
+@derive(cli.Command)
+pub enum WatchAction {
+    @cli.Command(help: "Track a component; the command after `--` prints its version")
+    Add {
+        @cli.Command(positional: true) name: str
+        @cli.Command(help: "Regex whose first group is the version (default: first dotted version)") regex: Option<str>
+        @cli.Command(help: "OSV ecosystem (npm, PyPI, crates.io) if the package lives in one") ecosystem: Option<str>
+        repository: Option<str>
+        homepage: Option<str>
+        @cli.Command(positional: true, help: "Command that prints the version, after `--`") command: Vec<str>
+    }
+    @cli.Command(help: "Stop tracking a component")
+    Rm { @cli.Command(positional: true) name: str }
+    @cli.Command(help: "List tracked components")
+    Ls
+}
+
+@derive(cli.Command)
+pub enum AcceptAction {
+    @cli.Command(help: "Accept a vulnerability, ignore a check, or ignore a component's verdict")
+    Add {
+        @cli.Command(positional: true, help: "Component key, e.g. brew:libyaml (`builtin` for a built-in check)") key: str
+        @cli.Command(positional: true, help: "Vulnerability ID (CVE, GHSA, OSV), check ID, or `verdict` for the current verdict, which comes back if the version, the verdict or its vulnerabilities change") finding: str
+        reason: str
+    }
+    @cli.Command(help: "Take an accepted risk back, as `vigia accept ls` prints it")
+    Rm {
+        @cli.Command(positional: true) key: str
+        @cli.Command(positional: true) finding: str
+    }
+    @cli.Command(help: "List accepted risks")
+    Ls
+}
+
+/// Why a command did not do what it was asked, ready to show.
+@derive(Eq, Show)
+pub struct Failed {
+    pub why: str
+    /// What the program ends with: 2 when it was asked the wrong way.
+    pub code: u8 = 1
+}
+
+pub fn failed(why: str) -> Failed { Failed { why: why.clone() } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == vigia.APART {
+            return try { apart()? } catch { _ => 1 }
+        }
+        let command = try { cli.parse_versioned<Command>("vigia", vigia.VERSION, std.os.args())? } catch { usage => return cli.report(usage) }
+        try {
+            dispatch(command)?
+            0
+        } catch {
+            Failed { why, code } => {
+                std.sys.Stdio.eprintln("vigia: $why")
+                code
+            }
+            // Whoever was reading went away, as `head` does.
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

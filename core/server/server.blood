@@ -1,0 +1,207 @@
+/// The vigia service: carries out runs, keeps the daily schedule and serves the HTTP API
+/// (JSON and Server-Sent Events) on a Unix domain socket.
+namespace vigia
+
+@derive(Copy)
+pub struct ServerOptions {
+    /// Run the daily schedule (off for tests and one-off servers).
+    pub scheduler: bool = true
+    /// How long to wait before the first look at the schedule: the machine needs a moment
+    /// after login or wake.
+    pub first_tick: u64 = 30_000_000_000
+    /// How often the scheduler checks whether a run is due.
+    pub tick: u64 = 600_000_000_000
+}
+
+/// Why the server does not start, ready to show.
+@derive(Eq, Show)
+pub struct ServeError { pub message: str }
+
+priv fn cannot(message: str) -> ServeError { ServeError { message: message.clone() } }
+
+/// Group and other permission bits of `st_mode`.
+const SHARED_BITS: u16 = 0o077
+/// The file type bits of `st_mode`, and their value for a socket.
+const TYPE_BITS: u16 = 0o170000
+const SOCKET: u16 = 0o140000
+
+/// Only the user connects.
+const SOCKET_MODE: u32 = 0o600
+
+/// Whether the socket can be ours: there is none, or a crash left it behind. Refuses to
+/// take it from a live server or to replace anything that is not a socket. Nothing else is
+/// touched before knowing: what a live server uses is not ours either.
+///
+/// Access control is the directory, which must be private to the user, and then the mode of
+/// the socket: see [[SOCKET_MODE]].
+pub fn claim_socket(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { ServeError } {
+    if path.len() > SOCKET_MAX {
+        fail cannot("socket path $path is too long for a Unix socket (${path.len()} bytes, max $SOCKET_MAX); set VIGIA_SOCKET to a shorter path")
+    }
+    try {
+        let dir = std.path.parent(path) ?? "."
+        if std.sys.Fs.stat(if dir.is_empty() { "." } else { dir })?.mode & SHARED_BITS != 0 {
+            fail cannot("$dir must be private to you (chmod 700): whoever reaches the socket controls vigia")
+        }
+        if std.sys.Fs.exists(path)? {
+            if std.sys.Fs.stat(path)?.mode & TYPE_BITS != SOCKET { fail cannot("$path exists and is not a socket; refusing to replace it") }
+            let live = try { std.sys.Net.close_quiet(std.sys.Unix.connect(path)?); true } catch {
+                std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNREFUSED => false
+                _ => ?
+            }
+            if live { fail cannot("another vigia server is already listening on $path") }
+            std.sys.Fs.remove(path)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail cannot("socket $path: ${describe(kind)}")
+        ServeError { message } => fail ServeError { message }
+    }
+}
+
+/// Binds the socket. From then on it is ours, to remove it at the end.
+fn bind_socket(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { ServeError } {
+    claim_socket(path)?
+    try {
+        let fd = std.sys.Unix.listen_with_mode(path, 128, SOCKET_MODE)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        fd
+    } catch { std.sys.IoError { kind, .. } => fail cannot("socket $path: ${describe(kind)}") }
+}
+
+/// Tells the followers what happens, and wakes the server so they hear it at once.
+layer Events.ToFollowers(server: http.ServerHandle): Events needs { http.SseHub } {
+    fn emit(event: Event) {
+        let _ = http.SseHub.publish(RUN_EVENTS, http.SseFrame { event: event.name(), data: std.json.encode(event) })
+        server.wake()
+    }
+}
+
+/// A clean-up that waits for its time.
+struct Later {
+    command: Exec
+    at: u64
+}
+
+/// Clean-ups are done by a thread of the server, so nobody waits for them.
+service Chores { fn next(ns: u64) -> Option<Later> }
+priv fn release_chores(move queue: std.sync.Channel<Later>) { std.sync.Channel.release<Later>(move queue) }
+
+layer Cleanup.Queue: Cleanup, Chores needs { std.sys.Clock } {
+    let queue: std.sync.Channel<Later> = std.sync.Channel.new<Later>(0)
+    defer release_chores(move queue)
+    fn later(command: Exec, seconds: u64) { let _ = queue.send(Later { command: command.clone(), at: std.sys.Clock.now() + seconds * SECOND }) }
+    fn next(ns: u64) -> Option<Later> { queue.recv_timeout(ns).ok() }
+}
+
+/// Does the clean-ups as they come. Once the server closes it finishes what is waiting.
+priv fn chore_worker() needs { System, std.Log, Chores, Runs } {
+    loop {
+        let closing = Runs.closing()
+        let next = Chores.next(if closing { 0 } else { SECOND })
+        if next is .Some(chore) {
+            while std.sys.Clock.now() < chore.at { let _ = Runs.wait_closing(std.num.min(chore.at - std.sys.Clock.now(), SECOND / 4)) }
+            provide { Halt.Never } {
+                match (try chore.command.run()) {
+                    .Ok(ended) => if !ended.success() { std.Log.debug("cleaning up: ${ended.failure()}") }
+                    .Err(e) => std.Log.warn("cannot clean up: ${e.message()}")
+                }
+            }
+        } else if closing { return }
+    }
+}
+
+/// Looks at the schedule now and then.
+priv fn scheduler(options: ServerOptions, db: str) needs { std.sys.Fs, std.sys.Clock, std.Log, ConfigFile, Runs, Zone } {
+    if Runs.wait_closing(options.first_tick) { return }
+    loop {
+        let started = try {
+            provide { sql.sqlite.Open(db, busy_ms: 10_000) } { schedule_tick()? }
+        } catch {
+            StoreError { message } => { std.Log.warn("cannot look at the schedule: $message"); .None }
+            ConfigError { message } => { std.Log.warn("cannot look at the schedule: $message"); .None }
+            _ => { std.Log.warn("cannot look at the schedule: the database does not open"); .None }
+        }
+        if started is .Some(id) { std.Log.info("scheduled run #$id started") }
+        if Runs.wait_closing(options.tick) { return }
+    }
+}
+
+/// Has runs carried out, with its own connection to the database.
+priv fn runner(m: Machine) needs { System, std.Log, Events, Runs, Cleanup } {
+    provide { Halt.WithRun } {
+        while !Runs.closing() {
+            let opened: Option<()> = try { provide { sql.sqlite.Open(m.paths.db(), busy_ms: 10_000) } { run_apart_worker(m.paths, m.program) } }
+            if opened.is_none() {
+                std.Log.error("runs wait: the database does not open")
+                let _ = Runs.wait_closing(5 * SECOND)
+            }
+        }
+    }
+}
+
+/// Workers for the slow requests: checks, dry runs and the providers' status and models.
+const SLOW_WORKERS: u64 = 4
+
+/// Answers the slow requests until the pool closes.
+priv fn slow_workers(pool: http.WorkerPool, m: Machine) needs { System, std.Log, Runs, http.Client, http.SseHub, Cleanup, LocalHttp, ConfigFile } {
+    provide { Halt.WithServer, Keychain.Login, Analyst.Live(m.tooling, m.work_dir, m.paths.opencode_config_dir()), SlowApi(m) } { pool.run() }
+}
+
+/// Serves until a signal arrives. `program` is this one: see [[vigia.APART]].
+pub fn serve(paths: Paths, tooling: Tooling, program: str, options: ServerOptions, signals: std.sys.SignalWatcher)
+    needs { System, Network, std.sys.Unix, std.sys.Signals, std.Log, Zone } fails { ServeError } {
+    try { paths.ensure()? } catch { std.sys.IoError { path, kind } => fail cannot("cannot create $path: ${describe(kind)}") }
+    claim_socket(paths.socket)?
+    let m = Machine { paths: paths.clone(), tooling: tooling.clone(), work_dir: tooling.work_dir(), program: program.clone() }
+    try {
+        provide {
+            sql.sqlite.Open(paths.db(), busy_ms: 10_000), ConfigFile.At(paths.config_file), http.SseHub.Memory(http.SseHubConfig {}),
+            http.Client.Live, LocalHttp.Live, Runs.Live, Cleanup.Queue
+        } {
+            let _ = ConfigFile.load()?
+            open_engine()?
+            attend(m, options, signals)?
+        }
+    } catch {
+        ConfigError { message } => fail cannot(message)
+        StoreError { message } => fail cannot(message)
+        ServeError { message } => fail ServeError { message }
+        _ => fail cannot("cannot open ${paths.db()}")
+    }
+}
+
+/// Everything the service does at the same time, until a signal ends it.
+priv fn attend(m: Machine, options: ServerOptions, signals: std.sys.SignalWatcher)
+    needs { System, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.Log, Zone, ConfigFile, sql.Db, http.SseHub, http.Client, LocalHttp, Runs, Cleanup, Chores }
+    fails { ServeError } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: SLOW_WORKERS }) ?? fail cannot("not enough threads")
+    defer pool.release()
+    let listener = bind_socket(m.paths.socket)?
+    defer { std.sys.Fs.remove(m.paths.socket) ?? () }
+    let (server, handle) = http.BoundServer.from_listener(move listener, .Unix(m.paths.socket.clone()), http.ServerConfig { drain_ms: 2_000 })
+    defer handle.release()
+    // Whether a signal ended it, and not a failure.
+    let asked = false
+    provide { Events.ToFollowers(handle) } {
+        scope {
+            let runs = fork { runner(m) }
+            let slow = fork { slow_workers(pool, m) }
+            let chores = fork { chore_worker() }
+            let schedule = fork { if options.scheduler { scheduler(options, m.paths.db()) } }
+            std.Log.info("vigia $VERSION listening on ${m.paths.socket}")
+            let done: Option<()> = try {
+                provide { Api(m), http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None } { server.run_unix_on_signals(signals)? }
+            }
+            asked = done.is_some()
+            std.Log.info("vigia is stopping")
+            Runs.close()
+            pool.close()
+            std.tasks.Task.join_ok<()>(move schedule)
+            std.tasks.Task.join_ok<()>(move slow)
+            std.tasks.Task.join_ok<()>(move runs)
+            std.tasks.Task.join_ok<()>(move chores)
+        }
+    }
+    if !asked { fail cannot("the server on ${m.paths.socket} stopped") }
+}

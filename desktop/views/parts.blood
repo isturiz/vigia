@@ -1,0 +1,500 @@
+/// The pieces every view is made of: text, buttons, tags, cards, facts and commands that
+/// copy themselves when pressed. What takes the room that is left is told how much that is,
+/// because text is cut and broken here and not by `ui`.
+namespace vigia.desktop
+
+/// Height of the bar across the top of every column, the window's titlebar.
+const BAR: f32 = 52.0
+
+// --- Text ------------------------------------------------------------------------------------
+
+priv fn ink(mut v: ui.View<Msg>, t: Type, color: u32) -> ui.StyleId { v.style(ui.Style { font: t.font(), color: .Some(rgb(color)), pad: ui.Insets.zero() }) }
+
+/// One line, as wide as its words.
+fn say(mut v: ui.View<Msg>, t: Type, words: str, color: u32) {
+    let st = ink(mut v, t, color)
+    v.label_styled(words, st)
+}
+
+/// One line that takes `w` and is cut where that ends.
+fn say_in(s: State, mut v: ui.View<Msg>, key: str, t: Type, words: str, color: u32, w: f32) {
+    let st = ink(mut v, t, color)
+    v.text_box(key, s.metrics.fitted(t, words, w), .Fixed { pt: w }, .Fixed { pt: t.line() }, st)
+}
+
+/// Text on as many lines as it takes, or `most` of them.
+fn paragraph(s: State, mut v: ui.View<Msg>, key: str, t: Type, words: str, color: u32, w: f32, most: u16 = 0) { flowed(s, mut v, key, t, words, color, w, most, false, false) }
+
+/// The same for what the user may want to copy a part of.
+fn passage(s: State, mut v: ui.View<Msg>, key: str, t: Type, words: str, w: f32) { flowed(s, mut v, key, t, words, s.theme.text, w, 0, false, true) }
+
+/// Running text; what is between backticks is set as code.
+fn prose(s: State, mut v: ui.View<Msg>, key: str, words: str, w: f32) { flowed(s, mut v, key, .Ui, words, s.theme.text, w, 0, true, true) }
+
+priv fn flowed(s: State, mut v: ui.View<Msg>, key: str, t: Type, words: str, color: u32, w: f32, most: u16, code: bool, marks: bool) {
+    let lines = s.metrics.lines(t, words, w, most, code)
+    let plain = ink(mut v, t, color)
+    let mono = ink(mut v, .Mono, color)
+    let set_apart = v.style(ui.Style { bg: .Some(rgb(s.theme.layer3)), radius: 3.0 })
+    let place = v.scope_id().child(key).bits
+    let marked: Option<Marked> = if !marks { .None } else if s.marked is .Some(m) { if m.place == place { .Some(m.clone()) } else { .None } } else { .None }
+    v.col(key, ui.Box { w: .Fixed { pt: w } }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: t.line() }, align: .Center }) { mut v =>
+                if marked is .Some(m) {
+                    if m.part(i) is .Some((begins, ends)) {
+                        let left = s.metrics.reach(t, lines[i], begins)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 0.0, s.metrics.reach(t, lines[i], ends) - left, t.line()), fill: s.theme.veil(s.theme.accent, 0.3) })
+                    }
+                }
+                for j in 0..lines[i].len() {
+                    let piece = lines[i][j]
+                    if piece.code { v.row_at("code", j, ui.Box { w: .Hug, h: .Fixed { pt: 17.0 }, align: .Center, style: if marked.is_some() { ui.StyleId.none() } else { set_apart } }) { mut v => v.label_styled(piece.text, mono) } }
+                    else { v.label_styled(piece.text, plain) }
+                }
+            }
+        }
+    }
+    if !marks { return }
+    let dragging = if marked is .Some(m) { m.dragging } else { false }
+    v.on_input(|move e| match e.kind {
+        .Down { button, clicks } => if button is .Left && !e.mods.ctrl {
+            let flat: Vec<str> = []
+            for line in lines {
+                let text = ""
+                for piece in line { text.push(piece.text) }
+                flat.push(move text)
+            }
+            let spot = s.metrics.spot(t, lines, e.x, e.y)
+            // Twice marks it all.
+            let last = if flat.is_empty() { Spot {} } else { Spot { line: flat.len() - 1, at: flat[flat.len() - 1].len() } }
+            .Send(.Mark(if clicks == 2 { Marked { place, lines: flat, from_: Spot {}, to: last } } else { Marked { place, lines: flat, from_: spot, to: spot, dragging: true } }))
+        } else { .Pass }
+        .Move => if dragging { .Send(.MarkTo(s.metrics.spot(t, lines, e.x, e.y))) } else { .Pass }
+        .Up { .. } => .Send(.MarkDone)
+        .Cancel => .Send(.MarkDone)
+        _ => .Pass
+    })
+}
+
+// --- Room ------------------------------------------------------------------------------------
+
+fn gap(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .Fixed { pt }) }
+
+fn rule(s: State, mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(s.theme.rule()) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st })
+}
+
+fn upright_rule(s: State, mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(s.theme.rule()) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st })
+}
+
+/// How things of these widths fall in lines of `w`: the place of the first of each.
+fn falls(widths: Vec<f32>, between: f32, w: f32) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let from_: u64 = 0
+    let used: f32 = 0.0
+    for i in 0..widths.len() {
+        if i > from_ && used + between + widths[i] > w {
+            lines.push((from_, i))
+            from_ = i
+            used = widths[i]
+        } else {
+            used += (if i > from_ { between } else { 0.0 }) + widths[i]
+        }
+    }
+    if from_ < widths.len() { lines.push((from_, widths.len())) }
+    lines
+}
+
+/// A surface with a border, for rows with a rule between them.
+@inline
+fn card(s: State, mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(s.theme.layer1)), border_w: 1.0, border: .Some(s.theme.rule()), clip_children: true })
+    v.col(key, ui.Box { style: st }) { mut v => body(mut v) }
+}
+
+/// The title of a part of a page.
+fn section_title(s: State, mut v: ui.View<Msg>, title: str) {
+    v.row("title", ui.Box { min_h: 20.0, align: .Center }) { mut v => say(mut v, .UiStrong, title, s.theme.text) }
+}
+
+const FACT_NAME: f32 = 112.0
+
+/// Room for the value of a fact in a card `w` wide.
+fn fact_room(w: f32) -> f32 { w - 24.0 - FACT_NAME - 12.0 }
+
+/// A name and its value, in a card.
+fn fact(s: State, mut v: ui.View<Msg>, i: u64, name: str, words: str, w: f32) {
+    fact_with(s, mut v, i, name) { mut v => passage(s, mut v, "value", .Ui, words, fact_room(w)) }
+}
+
+@inline
+fn fact_with(s: State, mut v: ui.View<Msg>, i: u64, name: str, body: |mut ui.View<Msg>| -> ()) {
+    if i > 0 { rule(s, mut v, "rule$i") }
+    v.row_at("fact", i, ui.Box { gap: 12.0, pad: ui.Insets.xy(12.0, 7.0) }) { mut v =>
+        say_in(s, mut v, "name", .Ui, name, s.theme.muted, FACT_NAME)
+        body(mut v)
+    }
+}
+
+// --- What can be pressed ---------------------------------------------------------------------
+
+/// Makes the group just opened something that can be pressed.
+fn press(mut v: ui.View<Msg>, label: str, flags: u8, move msg: Msg) {
+    v.on_click(move msg)
+    v.describe(flags, label)
+}
+
+/// Makes the thing just closed part of the titlebar: what is empty in it moves the window.
+fn titlebar(mut v: ui.View<Msg>) {
+    v.on_input(|move e| match e.kind {
+        .Down { button, clicks } => if button is .Left && !e.mods.ctrl { .Send(.Titlebar(clicks)) } else { .Pass }
+        _ => .Pass
+    })
+}
+
+/// What the thing just closed says when the pointer rests on it. With `about`, the right
+/// button opens the actions of a row.
+fn listen(s: State, mut v: ui.View<Msg>, key: str, help: str, about: Option<Selection>) {
+    let resting = if s.tip is .Some(tip) { tip.key == key } else { false }
+    v.on_input(|move e| match e.kind {
+        .Down { button, .. } => if about is .Some(it) {
+            if button is .Right || e.mods.ctrl { .Send(.OpenContext { about: it.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass }
+        } else { .Pass }
+        .Move => if help == "" || resting { .Pass } else { .Send(.Rest { key: key.clone(), words: help.clone(), at: Anchor { x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h } }) }
+        .Leave => if resting { .Send(.Leave(key.clone())) } else { .Pass }
+        _ => .Pass
+    })
+}
+
+@derive(Copy, Eq, Show)
+enum Look { Contrast, Neutral, Outline, Ghost }
+
+@derive(Copy, Eq, Show)
+enum Size { Small, Medium, Large }
+
+struct Button {
+    key: str
+    label: str
+    look: Look = .Neutral
+    size: Size = .Medium
+    icon: str = ""
+    help: str = ""
+    disabled: bool = false
+    /// Something is under way: it turns, and cannot be pressed.
+    busy: bool = false
+    does: Msg
+}
+
+priv fn Size.height(z: Size) -> f32 { match z { .Small => 24.0, .Medium => 28.0, .Large => 34.0 } }
+priv fn Size.pad(z: Size) -> f32 { match z { .Small => 8.0, .Medium => 11.0, .Large => 14.0 } }
+
+fn Button.width(b: Button, s: State) -> f32 {
+    let words = if b.label == "" { 0.0 } else { std.f32.ceil(s.metrics.width(if b.size is .Small { .SmallStrong } else { .UiStrong }, b.label)) + 1.0 }
+    let mark: f32 = if b.icon != "" || b.busy { 14.0 } else { 0.0 }
+    let both: f32 = if mark > 0.0 && words > 0.0 { 6.0 } else { 0.0 }
+    if words == 0.0 { b.size.height() } else { b.size.pad() * 2.0 + words + mark + both }
+}
+
+/// The style of something to press, by how much it stands out.
+priv fn dressed(s: State, mut v: ui.View<Msg>, look: Look, off: bool) -> (ui.StyleId, u32) {
+    let t = s.theme
+    let (paper, words) = match look {
+        .Contrast => (t.contrast, 0xffffffu32)
+        .Neutral => (if t.dark { 0x2c2c2cu32 } else { 0xffffffu32 }, t.text)
+        _ => (t.base, if look is .Ghost { t.muted } else { t.text })
+    }
+    let solid = look is .Contrast | .Neutral
+    let st = v.style(ui.Style {
+        radius: 6.0
+        bg: .Some(if solid { rgb(paper) } else { ui.Color.clear() })
+        hover_bg: if off { .None } else if solid { .Some(ui.Color.over_srgb(rgb(paper), rgb(if look is .Contrast { 0xffffff } else { t.ink }), t.pressed)) } else { .Some(t.touched()) }
+        pressed_bg: if off { .None } else if solid { .Some(ui.Color.over_srgb(rgb(paper), rgb(if look is .Contrast { 0xffffff } else { t.ink }), t.pressed * 1.8)) } else { .Some(t.veil(t.ink, t.pressed)) }
+        border_w: if look is .Neutral | .Outline { 1.0 } else { 0.0 }
+        border: .Some(if t.dark { t.rule() } else { t.edge() })
+        opacity: if off { 0.5 } else { 1.0 }
+    })
+    (st, words)
+}
+
+fn button(s: State, mut v: ui.View<Msg>, move b: Button) {
+    let off = b.disabled || b.busy
+    let (st, color) = dressed(s, mut v, b.look, off)
+    let w = b.width(s)
+    let g = v.open_row(b.key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: b.size.height() }, gap: 6.0, align: .Center, justify: .Center, style: st })
+    if off { v.describe(ui.DISABLED, b.label) } else { press(mut v, b.label, 0, b.does) }
+    if b.busy { ui.kit.spinner(mut v, "busy", 13.0, rgb(color)) } else if b.icon != "" { symbol(mut v, b.icon, 14.0, color) }
+    if b.label != "" { say(mut v, if b.size is .Small { .SmallStrong } else { .UiStrong }, b.label, color) }
+    v.end(move g)
+    listen(s, mut v, b.key, b.help, .None)
+}
+
+/// A button that is only an icon; `label` says what it is.
+fn icon_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, help: str, look: Look, side: f32, disabled: bool, move does: Msg) {
+    let (st, color) = dressed(s, mut v, look, disabled)
+    let g = v.open_row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: st })
+    if disabled { v.describe(ui.DISABLED, label) } else { press(mut v, label, 0, move does) }
+    symbol(mut v, icon, if side < 26.0 { 12.0 } else { 14.0 }, color)
+    v.end(move g)
+    listen(s, mut v, key, if help == "" { label } else { help }, .None)
+}
+
+/// Buttons in as many lines as they need.
+fn buttons(s: State, mut v: ui.View<Msg>, key: str, move all: Vec<Button>, w: f32) {
+    let widths: Vec<f32> = []
+    for b in all { widths.push(b.width(s)) }
+    let lines = falls(widths, 8.0, w)
+    let rest = move all
+    rest.reverse()
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                for _ in lines[i].0..lines[i].1 {
+                    let b = rest.pop() catch { NotFound {} => break }
+                    button(s, mut v, move b)
+                }
+            }
+        }
+    }
+}
+
+/// An SF Symbol.
+fn symbol(mut v: ui.View<Msg>, name: str, size: f32, color: u32) { v.system_symbol("icon:$name", name, size + 2.0, size, 0, .Color { color: rgb(color) }) }
+
+// --- Copying and links -----------------------------------------------------------------------
+
+/// A command in a box that copies it when pressed anywhere.
+fn command_box(s: State, mut v: ui.View<Msg>, key: str, words: str, w: f32) {
+    let t = s.theme
+    let copied = s.just_copied(key)
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(rgb(t.layer1)), hover_bg: .Some(t.shaded(t.layer1, t.hover)), border_w: 1.0, border: .Some(t.rule()) })
+    let said = s.t("Copied")
+    let mark = if copied { s.metrics.width(.Caption, said) + 28.0 } else { 16.0 }
+    let g = v.open_row(key, ui.Box { min_h: 36.0, gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0), style: st })
+    press(mut v, s.f("Copy {what}", [("what", words.clone())]), 0, .Copy { key: key.clone(), words: words.clone() })
+    paragraph(s, mut v, "words", .Mono, words, t.text, w - 24.0 - 12.0 - mark)
+    if copied {
+        say(mut v, .Caption, said, t.success.fg)
+        symbol(mut v, "checkmark", 12.0, t.success.fg)
+    } else { symbol(mut v, "doc.on.doc", 12.0, t.icon) }
+    v.end(move g)
+    listen(s, mut v, key, s.t("Click to copy"), .None)
+}
+
+/// Short text that copies itself when pressed, set in line with others.
+fn copyable(s: State, mut v: ui.View<Msg>, key: str, words: str, w: f32) {
+    let t = s.theme
+    let copied = s.just_copied(key)
+    let st = v.style(ui.Style { radius: 4.0, hover_bg: .Some(t.touched()), bg: .Some(ui.Color.clear()) })
+    let g = v.open_row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 6.0, align: .Center, style: st })
+    press(mut v, s.f("Copy {what}", [("what", words.clone())]), 0, .Copy { key: key.clone(), words: words.clone() })
+    say(mut v, .Mono, s.metrics.fitted(.Mono, words, w - 70.0), t.text)
+    if copied {
+        say(mut v, .Caption, s.t("Copied"), t.success.fg)
+        symbol(mut v, "checkmark", 11.0, t.success.fg)
+    } else { symbol(mut v, "doc.on.doc", 11.0, t.icon) }
+    v.end(move g)
+    listen(s, mut v, key, s.t("Click to copy"), .None)
+}
+
+/// Copies `about` for an AI chat. It sits on the page of what it copies.
+fn chat_button(s: State, about: Selection) -> Button {
+    let copied = s.just_copied(CHAT)
+    Button {
+        key: CHAT, label: s.t(if copied { "Copied" } else { "Chat about this" }), icon: if copied { "checkmark" } else { "bubble.left" }
+        help: s.t("Copy what vigia knows about this, to paste in any AI chat  ⇧⌘C"), does: .Chat(about.clone())
+    }
+}
+
+/// The same for one vulnerability, where only an icon fits. `place` tells apart the lists
+/// that name the same one.
+fn chat_about_vulnerability(s: State, mut v: ui.View<Msg>, place: str, component: str, id: str) {
+    let key = "chat-$place:$id"
+    icon_button(s, mut v, key, if s.just_copied(key) { "checkmark" } else { "bubble.left" }, s.f("Chat about {id}", [("id", id.clone())])
+        s.t("Copy this vulnerability, to paste in any AI chat"), .Ghost, 24.0, false, .ChatVulnerability { key: key.clone(), component: component.clone(), id: id.clone() })
+}
+
+/// A URL that opens in the browser.
+fn link(s: State, mut v: ui.View<Msg>, key: str, url: str, w: f32) {
+    let t = s.theme
+    let shown = url.strip_prefix("https://") ?? url.clone()
+    if shown.ends_with("/") { shown = shown[0..shown.len() - 1].clone() }
+    let st = v.style(ui.Style { radius: 4.0, hover_bg: .Some(t.touched()), bg: .Some(ui.Color.clear()) })
+    let g = v.open_row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center, style: st })
+    press(mut v, url, 0, .Open(url.clone()))
+    say(mut v, .Ui, s.metrics.fitted(.Ui, shown, w - 20.0), t.accent_text)
+    symbol(mut v, "arrow.up.right", 10.0, t.icon)
+    v.end(move g)
+    listen(s, mut v, key, if shown.len() + 9 < url.len() || s.metrics.width(.Ui, shown) > w - 20.0 { url } else { "" }, .None)
+}
+
+fn links(s: State, mut v: ui.View<Msg>, prefix: str, urls: Vec<str>, w: f32) {
+    v.col("$prefix-links", ui.Box {}) { mut v => for i in 0..urls.len() { link(s, mut v, "$prefix-src$i", urls[i], w) } }
+}
+
+// --- Tags ------------------------------------------------------------------------------------
+
+/// A small coloured tag.
+@derive(Eq, Show)
+struct Pill { words: str, tint: Tint, icon: str = "", help: str = "" }
+
+fn Pill.width(p: Pill, s: State) -> f32 { std.f32.ceil(s.metrics.width(.SmallStrong, p.words)) + 13.0 + (if p.icon == "" { 0.0 } else { 17.0 }) }
+
+fn pill(s: State, mut v: ui.View<Msg>, key: str, p: Pill) {
+    let st = v.style(ui.Style { radius: 4.0, bg: .Some(rgb(p.tint.bg)) })
+    v.row(key, ui.Box { w: .Fixed { pt: p.width(s) }, h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        if p.icon != "" { symbol(mut v, p.icon, 10.0, p.tint.icon) }
+        say(mut v, .SmallStrong, p.words, p.tint.fg)
+    }
+    if p.help != "" { listen(s, mut v, key, p.help, .None) }
+}
+
+/// Tags in as many lines as they need.
+fn pills(s: State, mut v: ui.View<Msg>, key: str, all: Vec<Pill>, w: f32) {
+    let widths: Vec<f32> = []
+    for p in all { widths.push(p.width(s)) }
+    let lines = falls(widths, 6.0, w)
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v => for j in lines[i].0..lines[i].1 { pill(s, mut v, "tag$j", all[j]) } }
+        }
+    }
+}
+
+fn State.plain_pill(s: State, key: str) -> Pill { Pill { words: s.t(key), tint: s.theme.neutral } }
+
+fn State.verdict_pill(s: State, verdict: vigia.Verdict) -> Pill {
+    let t = s.theme
+    Pill { words: s.t(verdict.title()), tint: match verdict {
+        .UpgradeNow => t.danger
+        .Hold | .Watch => t.warning
+        .Clean => t.success
+        .UpgradeOk => t.info
+        .Unknown => t.neutral
+    } }
+}
+
+fn State.risk_pill(s: State, risk: vigia.Risk) -> Pill {
+    let t = s.theme
+    Pill {
+        words: if risk is .None { s.t("No risk") } else { capitalize(s.t(risk_words(risk))) }
+        tint: match risk { .Critical | .High => t.danger, .Medium => t.warning, _ => t.neutral }
+    }
+}
+
+fn State.run_pill(s: State, status: vigia.RunStatus) -> Pill {
+    let t = s.theme
+    Pill { words: capitalize(s.t(status.label())), tint: match status {
+        .Succeeded => t.success
+        .Partial | .Cancelled => t.warning
+        .Failed => t.danger
+        .Running => t.info
+    } }
+}
+
+/// Status of a check: the risk when it fails; when it passes, whether it was fixed.
+fn State.check_pill(s: State, c: vigia.CheckResult) -> Pill {
+    match c.status {
+        .Fail => s.risk_pill(if c.check.severity is .None { .Low } else { c.check.severity })
+        .Unknown => s.plain_pill("Can't check")
+        .Pass => Pill { words: if c.resolved.is_some() { s.t("Fixed") } else { "OK" }, tint: s.theme.success }
+    }
+}
+
+fn Origin.icon(o: Origin) -> str { if o is .Static { "shield" } else { "sparkles" } }
+fn State.explained(s: State, o: Origin) -> str { s.t(if o is .Static { "Found without AI: a vulnerability scanner or a built-in check" } else { "Found by the AI analysis" }) }
+
+/// What found something, as a tag.
+fn State.origin_pill(s: State, o: Origin) -> Pill { Pill { words: s.t(if o is .Static { "Static" } else { "AI" }), tint: s.theme.neutral, icon: o.icon(), help: s.explained(o) } }
+
+/// A thin bar with `done` of `total` filled.
+fn progress(s: State, mut v: ui.View<Msg>, key: str, done: u64, total: u64, w: f32) {
+    let part: f32 = if total == 0 { 0.0 } else { std.num.min<u64>(done, total).to_f32() / total.to_f32() }
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(s.theme.layer3)), clip_children: true })
+    let filled = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(s.theme.accent)) })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 4.0 }, style: track }) { mut v =>
+        v.rect("done", ui.Box { w: .Fixed { pt: w * part }, h: .Fill, style: filled })
+        v.spring_size()
+    }
+}
+
+fn dot(mut v: ui.View<Msg>, key: str, side: f32, color: u32) {
+    let st = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(color)) })
+    v.rect(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: st })
+}
+
+/// An empty place: what would be here, and why it is not.
+fn nothing(s: State, mut v: ui.View<Msg>, key: str, icon: str, title: str, words: str, w: f32) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        symbol(mut v, icon, 20.0, s.theme.icon_faint)
+        gap(mut v, "air", 2.0)
+        say(mut v, .UiStrong, title, s.theme.text)
+        paragraph(s, mut v, "words", .Caption, words, s.theme.muted, std.num.min<f32>(w, 300.0))
+    }
+}
+
+/// Where the user types, with its frame.
+fn field(s: State, mut v: ui.View<Msg>, key: str, which: Field, placeholder: str, value: str, w: ui.Sizing, icon: str) {
+    let st = framed(s, mut v)
+    // An empty field shows its name in the same style as what is typed.
+    let words = typed_ink(mut v, .Ui, if value == "" { s.theme.faint } else { s.theme.text })
+    v.row(key, ui.Box { w, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 1.0), style: st }) { mut v =>
+        if icon != "" { symbol(mut v, icon, 12.0, s.theme.icon) }
+        v.field("text", placeholder, value, ui.FieldSpec { h: .Fill, style: words }, |move text| .Typed { field: which, text })
+        if which is .Reason { v.on_key(.Enter, ui.Mods {}, .ConfirmAccept) }
+        if which is .ModelSearch {
+            v.on_key(.Enter, ui.Mods {}, .Choose(.None))
+            v.on_key(.Up, ui.Mods {}, .Step(false))
+            v.on_key(.Down, ui.Mods {}, .Step(true))
+        }
+    }
+}
+
+/// The style of what is typed: its frame is around it, so it paints nothing behind.
+priv fn typed_ink(mut v: ui.View<Msg>, t: Type, color: u32) -> ui.StyleId {
+    let clear = Option<ui.Color>.Some(ui.Color.clear())
+    v.style(ui.Style { font: t.font(), color: .Some(rgb(color)), pad: ui.Insets.zero(), bg: clear, hover_bg: clear, pressed_bg: clear })
+}
+
+priv fn framed(s: State, mut v: ui.View<Msg>) -> ui.StyleId {
+    let t = s.theme
+    v.style(ui.Style { radius: 6.0, bg: .Some(rgb(if t.dark { t.layer1 } else { t.base })), border_w: 1.0, border: .Some(if t.dark { t.rule() } else { t.edge() }) })
+}
+
+/// The API key: typed, never shown.
+fn secret_field(s: State, mut v: ui.View<Msg>, key: str, placeholder: str, w: f32) {
+    let st = framed(s, mut v)
+    let words = typed_ink(mut v, .Mono, if s.key_edit.value == "" { s.theme.faint } else { s.theme.text })
+    // The same state over as many bytes, so that places in one are places in the other.
+    let shown = ui.TextField { value: std.text.repeat("*", s.key_edit.value.len()), rev: s.key_edit.rev, selection: s.key_edit.selection }
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets.xy(8.0, 1.0), style: st }) { mut v =>
+        v.text_field("text", placeholder, shown, ui.FieldSpec { h: .Fixed { pt: 24.0 }, style: words }, |move change| .TypedKey(move change))
+        v.on_key(.Enter, ui.Mods {}, .SaveApiKey)
+    }
+}
+
+/// A choice between a few things, all of them in sight.
+fn segments(s: State, mut v: ui.View<Msg>, key: str, titles: Vec<str>, chosen: u64, w: f32, pick: |u64| -> Msg) {
+    let t = s.theme
+    let each = (w - 4.0) / titles.len().to_f32()
+    let track = v.style(ui.Style { radius: 7.0, bg: .Some(rgb(if t.dark { t.layer1 } else { t.layer3 })) })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, pad: ui.Insets.all(2.0), style: track }) { mut v =>
+        for i in 0..titles.len() {
+            let on = i == chosen
+            let st = v.style(ui.Style {
+                radius: 5.0, font: ui.Font.aligned(12.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center), color: .Some(rgb(if on { t.text } else { t.muted }))
+                bg: .Some(if on { rgb(if t.dark { t.layer3 } else { t.base }) } else { ui.Color.clear() }), hover_color: .Some(rgb(t.text)), pad: ui.Insets.zero()
+            })
+            v.button_box("segment$i", titles[i], .Fixed { pt: each }, .Fill, st, pick(i))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    }
+}
+
+test "things fall in as many lines as they need" {
+    assert falls([50.0, 50.0, 50.0], 10.0, 110.0) == [(0, 2), (2, 3)]
+    assert falls([200.0, 10.0], 10.0, 110.0) == [(0, 1), (1, 2)] && falls([], 1.0, 9.0).is_empty()
+}

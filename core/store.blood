@@ -1,0 +1,429 @@
+/// vigia's SQLite store. Rows keep their payload as JSON (schema types); the other columns
+/// are the ones queries filter or sort on.
+///
+/// It is the same database as the Rust version's, down to the record of its migrations:
+/// each one opens what the other left.
+namespace vigia
+
+/// Why the store could not answer.
+@derive(Eq, Show)
+pub struct StoreError { pub message: str }
+
+priv fn db_error(e: sql.Error) -> StoreError { StoreError { message: "database: $e" } }
+priv fn json_error(e: std.json.Bad) -> StoreError { StoreError { message: "stored JSON: ${json_problem(e)}" } }
+
+/// A step of the schema. A migration that was ever released never changes.
+struct Migration {
+    version: i64
+    name: str
+    /// What `sqlx` keeps to tell that it is the same one: the SHA-384 of the file with this
+    /// step in the Rust version.
+    checksum: str
+    /// Statements that end in `;`, without any other.
+    up: str
+}
+
+const MIGRATIONS: [Migration; 2] = [
+    Migration {
+        version: 1, name: "init",
+        checksum: "ee13f1c9613beb24f86f8a76b43f8bf9e802cf5894bc23ef65a869a0a4311a021b225437ba48b3810b3e40eb082f43fc",
+        up: """
+        CREATE TABLE components (
+            key TEXT PRIMARY KEY NOT NULL,
+            item TEXT NOT NULL,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            removed_at TEXT
+        );
+        CREATE TABLE assessments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER,
+            component_key TEXT NOT NULL,
+            version TEXT NOT NULL,
+            verdict TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            data TEXT NOT NULL,
+            assessed_at TEXT NOT NULL
+        );
+        CREATE INDEX assessments_by_component ON assessments (component_key, id);
+        CREATE TABLE check_results (
+            check_id TEXT PRIMARY KEY NOT NULL,
+            status TEXT NOT NULL,
+            data TEXT NOT NULL,
+            first_failed_at TEXT,
+            evaluated_at TEXT NOT NULL
+        );
+        CREATE TABLE runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trigger TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE notices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            claimed_at TEXT,
+            items TEXT NOT NULL
+        );
+        """,
+    },
+    // A check that failed and passes again stays listed as fixed: when, and whether vigia's
+    // own fix did it ('vigia') or something else ('elsewhere').
+    Migration {
+        version: 2, name: "resolutions",
+        checksum: "cde7e2815cfdd8773e3177bea294229c031b0530987b7c6e2b30258675b21c4e77de9f98af23475dc357664268ad2e1b",
+        up: """
+        ALTER TABLE check_results ADD COLUMN resolved_at TEXT;
+        ALTER TABLE check_results ADD COLUMN resolved_by TEXT;
+        """,
+    },
+]
+
+@derive(sql.Row)
+struct Applied {
+    version: i64
+    checksum: str
+    success: bool
+}
+
+/// A row with its JSON as it was written.
+@derive(sql.Row)
+struct Stored {
+    id: str
+    data: str
+}
+
+/// Brings the database up to date. [[sql.migrate]] would keep its own record, which the
+/// Rust version does not read.
+pub fn store_migrate() needs { sql.Db } fails { StoreError } { migrate_with(MIGRATIONS)? }
+
+priv fn migrate_with(migrations: [Migration]) needs { sql.Db } fails { StoreError } {
+    try {
+        let _ = sql.exec("CREATE TABLE IF NOT EXISTS _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)", [])?
+        let applied = sql.query_as<Applied>("SELECT version, lower(hex(checksum)) AS checksum, success FROM _sqlx_migrations", [])?
+        for done in applied {
+            let known = done.success && migrations.find_index({ m => m.version == done.version && m.checksum == done.checksum }).is_some()
+            if !known { fail StoreError { message: "the database is from another version of vigia" } }
+        }
+        for m in migrations {
+            if applied.find_index({ done => done.version == m.version }).is_some() { continue }
+            // All of it or nothing, so a step is never repeated.
+            sql.tx_write({ mut tx =>
+                for statement in m.up.split(";") {
+                    if !statement.trim().is_empty() { let _ = tx.exec(sql.unsafe_raw(statement))? }
+                }
+                if m.version == 2 { find_fixed_before(mut tx)? }
+                let _ = tx.exec(sql.unsafe_raw("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (${m.version}, '${m.name}', TRUE, x'${m.checksum}', -1)"))?
+            })?
+        }
+    } catch {
+        StoreError { message } => fail StoreError { message }
+        std.json.Bad { at, field, expected, found } => fail json_error(std.json.Bad { at, field, expected, found })
+        e => fail db_error(e)
+    }
+}
+
+/// Checks fixed before there was a record of it: they pass now, and a past notice reported
+/// them (by their title or, later, by the problem they describe). When exactly and by whom
+/// was not recorded, so the last evaluation stands in for the time.
+///
+/// The Rust version does it in SQL, with `json_each`. The SQLite of [[sql.sqlite]] has no
+/// table-valued functions.
+priv fn find_fixed_before(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let reported: Set<str> = Set.new()
+    for row in tx.query_as<Payload>(sql"SELECT items AS data FROM notices")? {
+        for item in std.json.decode<Vec<std.json.Value>>(row.data)? {
+            let kind = json_str(item, "/kind") ?? continue
+            if kind != "verdict" && kind != "run" { let _ = reported.insert(json_str(item, "/subject") ?? continue) }
+        }
+    }
+    // Only what is looked for is read: the rest may have changed its shape since.
+    for row in tx.query_as<Stored>(sql"SELECT check_id AS id, data FROM check_results WHERE status = 'pass'")? {
+        let result = std.json.Value.parse(row.data)?
+        let known = false
+        for words in ["/check/title", "/check/problem"] { if json_str(result, words) is .Some(text) { if reported.contains(text) { known = true } } }
+        if known { let _ = tx.exec(sql"UPDATE check_results SET resolved_at = evaluated_at WHERE check_id = ${row.id}")? }
+    }
+}
+
+/// Now, as the store writes it.
+pub fn now_text() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+/// One row with a single JSON column.
+@derive(sql.Row)
+struct Payload { data: str }
+
+priv fn payloads<T: std.Json>(query: str, params: [sql.Val]) -> Vec<T> needs { sql.Db } fails { StoreError } {
+    let rows = try { sql.query_as<Payload>(query, params)? } catch { e => fail db_error(e) }
+    let out: Vec<T> = Vec.with_capacity(rows.len())
+    for row in rows {
+        out.push(try { std.json.decode<T>(row.data)? } catch { e => fail json_error(e) })
+    }
+    out
+}
+
+pub fn store_inventory() -> Vec<InventoryItem> needs { sql.Db } fails { StoreError } {
+    payloads<InventoryItem>("SELECT item AS data FROM components WHERE removed_at IS NULL ORDER BY key", [])?
+}
+
+priv fn by_component(assessments: Vec<Assessment>) -> Map<str, Assessment> {
+    let out: Map<str, Assessment> = Map.new()
+    for a in assessments { out.insert(a.component.clone(), a.clone()) }
+    out
+}
+
+@derive(sql.Row)
+struct Id { id: i64 }
+
+/// Runs a statement that returns nothing.
+priv fn run(query: str, params: [sql.Val]) needs { sql.Db } fails { StoreError } {
+    try { let _ = sql.exec(query, params)? } catch { e => fail db_error(e) }
+}
+
+/// Latest assessment of every component, removed ones included.
+pub fn store_latest_assessments() -> Map<str, Assessment> needs { sql.Db } fails { StoreError } {
+    by_component(payloads<Assessment>(
+        "SELECT data FROM assessments WHERE id IN (SELECT MAX(id) FROM assessments GROUP BY component_key)",
+        [],
+    )?)
+}
+
+/// The last assessment of every component that called for action.
+pub fn store_latest_actionable() -> Map<str, Assessment> needs { sql.Db } fails { StoreError } {
+    // The same verdicts as `Verdict.is_actionable`.
+    by_component(payloads<Assessment>(
+        "SELECT data FROM assessments WHERE id IN (SELECT MAX(id) FROM assessments WHERE verdict IN ('upgrade_now', 'hold', 'watch') GROUP BY component_key)",
+        [],
+    )?)
+}
+
+pub fn store_history(key: str, limit: i64) -> Vec<Assessment> needs { sql.Db } fails { StoreError } {
+    payloads<Assessment>(
+        "SELECT data FROM assessments WHERE component_key = ?1 ORDER BY id DESC LIMIT ?2",
+        [sql.text(key), sql.int(limit)],
+    )?
+}
+
+@derive(sql.Row)
+struct CheckRow {
+    data: str
+    first_failed_at: Option<str>
+    resolved_at: Option<str>
+    resolved_by: Option<str>
+}
+
+/// The history columns are the source of truth; the payload only has the evaluation.
+priv fn CheckRow.result(row: CheckRow) -> CheckResult fails { StoreError } {
+    let result = try { std.json.decode<CheckResult>(row.data)? } catch { e => fail json_error(e) }
+    result.failing_since = if result.status == .Fail { row.first_failed_at.clone() } else { .None }
+    result.resolved = .None
+    if result.status == .Pass && row.resolved_at is .Some(at) {
+        let by: Option<ResolvedBy> = match row.resolved_by ?? "" {
+            "vigia" => .Some(.Vigia)
+            "elsewhere" => .Some(.Elsewhere)
+            _ => .None
+        }
+        result.resolved = .Some(Resolution { at: at.clone(), by })
+    }
+    result
+}
+
+pub fn store_check_results() -> Vec<CheckResult> needs { sql.Db } fails { StoreError } {
+    let rows = try {
+        sql.query_as<CheckRow>("SELECT data, first_failed_at, resolved_at, resolved_by FROM check_results ORDER BY check_id", [])?
+    } catch { e => fail db_error(e) }
+    let out: Vec<CheckResult> = []
+    for row in rows { out.push(row.result()?) }
+    out
+}
+
+/// The most recent runs, newest first.
+pub fn store_runs(limit: i64) -> Vec<RunSummary> needs { sql.Db } fails { StoreError } {
+    payloads<RunSummary>("SELECT data FROM runs ORDER BY id DESC LIMIT ?1", [sql.int(limit)])?
+}
+
+pub fn store_run(id: i64) -> Option<RunSummary> needs { sql.Db } fails { StoreError } {
+    let runs = payloads<RunSummary>("SELECT data FROM runs WHERE id = ?1", [sql.int(id)])?
+    runs.get_cloned(0)
+}
+
+pub fn store_has_unclaimed_notice() -> bool needs { sql.Db } fails { StoreError } {
+    let count = try { sql.scalar<i64>("SELECT COUNT(*) FROM notices WHERE claimed_at IS NULL", [])? } catch {
+        e => fail db_error(e)
+    }
+    count > 0
+}
+
+/// The last run, of one kind or of any.
+pub fn store_last_run(trigger: Option<RunTrigger>) -> Option<RunSummary> needs { sql.Db } fails { StoreError } {
+    let runs = if trigger is .Some(t) {
+        payloads<RunSummary>("SELECT data FROM runs WHERE trigger = ?1 ORDER BY id DESC LIMIT 1", [sql.text(wire(t))])?
+    } else { store_runs(1)? }
+    runs.get_cloned(0)
+}
+
+/// Replaces the current inventory: present items are upserted, missing ones are marked
+/// removed (their history stays).
+pub fn store_sync_inventory(items: [InventoryItem], now: str) needs { sql.Db } fails { StoreError } {
+    try {
+        sql.tx_write({ mut tx =>
+            let known: Vec<str> = []
+            for row in tx.query_as<Payload>(sql"SELECT key AS data FROM components WHERE removed_at IS NULL")? { known.push(row.data.clone()) }
+            let present: Set<str> = Set.new()
+            for item in items {
+                let _ = present.insert(item.key.clone())
+                let _ = tx.exec(sql"INSERT INTO components (key, item, first_seen, last_seen, removed_at) VALUES (${item.key}, ${std.json.encode(item)}, $now, $now, NULL) ON CONFLICT (key) DO UPDATE SET item = excluded.item, last_seen = excluded.last_seen, removed_at = NULL")?
+            }
+            for key in known {
+                if !present.contains(key) { let _ = tx.exec(sql"UPDATE components SET removed_at = $now WHERE key = $key")? }
+            }
+        })?
+    } catch { e => fail db_error(e) }
+}
+
+pub fn store_insert_assessment(run_id: i64, a: Assessment) needs { sql.Db } fails { StoreError } {
+    run(
+        "INSERT INTO assessments (run_id, component_key, version, verdict, fingerprint, data, assessed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        [sql.int(run_id), sql.text(a.component), sql.text(a.version), sql.text(wire(a.verdict)), sql.text(a.fingerprint), sql.text(std.json.encode(a)), sql.text(a.assessed_at)],
+    )?
+}
+
+/// Stores a result and follows its history: a check that passes after failing is resolved,
+/// one that fails (again) is not. One that could not be evaluated changes neither, so a fix
+/// is still noticed after it.
+priv fn upsert_check(mut tx: sql.Tx, result: CheckResult, by: ResolvedBy) needs { sql.Db } fails { sql.Error } {
+    let at = result.evaluated_at.clone()
+    let failed: Option<str> = if result.status is .Fail { .Some(at.clone()) } else { .None }
+    let _ = tx.exec(sql"""
+        INSERT INTO check_results (check_id, status, data, first_failed_at, evaluated_at)
+        VALUES (${result.check.id}, ${wire(result.status)}, ${std.json.encode(result)}, $failed, $at)
+        ON CONFLICT (check_id) DO UPDATE SET
+          status = excluded.status,
+          data = excluded.data,
+          evaluated_at = excluded.evaluated_at,
+          first_failed_at = CASE excluded.status
+            WHEN 'fail' THEN COALESCE(check_results.first_failed_at, excluded.first_failed_at)
+            WHEN 'pass' THEN NULL
+            ELSE check_results.first_failed_at END,
+          resolved_at = CASE
+            WHEN excluded.status = 'fail' THEN NULL
+            WHEN excluded.status = 'pass' AND check_results.first_failed_at IS NOT NULL THEN excluded.evaluated_at
+            ELSE check_results.resolved_at END,
+          resolved_by = CASE
+            WHEN excluded.status = 'fail' THEN NULL
+            WHEN excluded.status = 'pass' AND check_results.first_failed_at IS NOT NULL THEN ${wire(by)}
+            ELSE check_results.resolved_by END
+        """)?
+}
+
+@derive(sql.Row)
+struct CheckState {
+    check_id: str
+    status: str
+}
+
+/// Stores the latest results and drops checks that no longer exist. Returns the checks that
+/// just started failing.
+pub fn store_save_check_results(results: [CheckResult]) -> Vec<CheckResult> needs { sql.Db } fails { StoreError } {
+    try {
+        sql.tx_write({ mut tx =>
+            let before: Map<str, str> = Map.new()
+            for row in tx.query_as<CheckState>(sql"SELECT check_id, status FROM check_results")? { before.insert(row.check_id.clone(), row.status.clone()) }
+            let started: Vec<CheckResult> = []
+            for result in results {
+                if result.status is .Fail && before.lookup(result.check.id) != .Some("fail") { started.push(result.clone()) }
+                upsert_check(mut tx, result, .Elsewhere)?
+                let _ = before.remove(result.check.id)
+            }
+            for id in before.keys() { let _ = tx.exec(sql"DELETE FROM check_results WHERE check_id = $id")? }
+            started
+        })?
+    } catch { e => fail db_error(e) }
+}
+
+/// Stores one result without touching the others. `by` is who made the check pass, if it
+/// was failing and now does. Returns the result as stored.
+pub fn store_upsert_check_result(result: CheckResult, by: ResolvedBy) -> CheckResult needs { sql.Db } fails { StoreError } {
+    let row = try {
+        sql.tx_write({ mut tx =>
+            upsert_check(mut tx, result, by)?
+            tx.query_one<CheckRow>(sql"SELECT data, first_failed_at, resolved_at, resolved_by FROM check_results WHERE check_id = ${result.check.id}")?
+        })?
+    } catch { e => fail db_error(e) }
+    row.result()?
+}
+
+/// Forgets a check's result (an accepted check stops being evaluated).
+pub fn store_delete_check_result(id: str) needs { sql.Db } fails { StoreError } {
+    run("DELETE FROM check_results WHERE check_id = ?1", [sql.text(id)])?
+}
+
+pub fn store_create_run(trigger: RunTrigger, now: str) -> RunSummary needs { sql.Db } fails { StoreError } {
+    let id = try {
+        sql"INSERT INTO runs (trigger, status, started_at, data) VALUES (${wire(trigger)}, 'running', $now, '{}') RETURNING id".returning_one<Id>()?.id
+    } catch { e => fail db_error(e) }
+    let summary = RunSummary {
+        id, trigger, status: .Running, started_at: now.clone(), finished_at: .None,
+        components: 0, planned: 0, analyzed: 0, failed: 0,
+    }
+    store_update_run(summary)?
+    summary
+}
+
+pub fn store_update_run(s: RunSummary) needs { sql.Db } fails { StoreError } {
+    let finished = s.finished_at.clone()
+    try {
+        let _ = sql"UPDATE runs SET status = ${wire(s.status)}, finished_at = $finished, data = ${std.json.encode(s)} WHERE id = ${s.id}".exec()?
+    } catch { e => fail db_error(e) }
+}
+
+/// Bounds the history: the newest `assessments` per component, the newest `runs` runs and
+/// claimed notices. Nothing current is touched.
+pub fn store_prune(assessments: i64, runs: i64) needs { sql.Db } fails { StoreError } {
+    run("DELETE FROM assessments WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY component_key ORDER BY id DESC) AS n FROM assessments) WHERE n > ?1)", [sql.int(assessments)])?
+    run("DELETE FROM runs WHERE status != 'running' AND id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT ?1)", [sql.int(runs)])?
+    run("DELETE FROM notices WHERE claimed_at IS NOT NULL AND id NOT IN (SELECT id FROM notices ORDER BY id DESC LIMIT ?1)", [sql.int(runs)])?
+}
+
+/// Runs left `running` by a previous process that died are marked failed.
+pub fn store_fail_interrupted_runs(now: str) needs { sql.Db } fails { StoreError } {
+    for summary in payloads<RunSummary>("SELECT data FROM runs WHERE status = 'running'", [])? {
+        let closed = summary.clone()
+        closed.status = .Failed
+        closed.finished_at = .Some(now.clone())
+        closed.errors.push("interrupted: the server stopped during the run")
+        store_update_run(closed)?
+    }
+}
+
+pub fn store_create_notice(run_id: i64, items: Vec<NoticeItem>, now: str) -> Notice needs { sql.Db } fails { StoreError } {
+    let id = try {
+        sql"INSERT INTO notices (run_id, created_at, items) VALUES ($run_id, $now, ${std.json.encode(items)}) RETURNING id".returning_one<Id>()?.id
+    } catch { e => fail db_error(e) }
+    Notice { id, run_id, created_at: now.clone(), items: items.clone() }
+}
+
+@derive(sql.Row)
+struct NoticeRow {
+    id: i64
+    run_id: i64
+    created_at: str
+    items: str
+}
+
+/// Claims every unclaimed notice at once; concurrent callers never get the same one.
+pub fn store_claim_notices(now: str) -> Vec<Notice> needs { sql.Db } fails { StoreError } {
+    let rows = try {
+        sql"UPDATE notices SET claimed_at = $now WHERE claimed_at IS NULL RETURNING id, run_id, created_at, items".returning_all<NoticeRow>()?
+    } catch { e => fail db_error(e) }
+    let out: Vec<Notice> = []
+    for row in rows {
+        let items = try { std.json.decode<Vec<NoticeItem>>(row.items)? } catch { e => fail json_error(e) }
+        out.push(Notice { id: row.id, run_id: row.run_id, created_at: row.created_at.clone(), items })
+    }
+    out.sort_by_key { n => n.id }
+    out
+}

@@ -1,0 +1,265 @@
+/// Work done apart, by another process of this same program.
+///
+/// A trap (an index out of range, an overflow) ends the process it happens in, and Blood has
+/// no way back from it. So each run has a process of its own, and each analysis of the run
+/// another one: what traps is lost, and nothing else.
+///
+/// The one that asks writes an [[vigia.Order]] in one line and listens. The other tells what
+/// happens, one [[vigia.Told]] per line, and ends. In between, the line `cancel` asks it to
+/// stop, and so does closing its input: that happens by itself when the one that asked is
+/// gone, so nobody is left working for it. What it logs goes to the same place.
+namespace vigia
+
+/// The argument that makes this program take an order instead of a command.
+pub const APART: str = "--apart"
+const CANCEL: str = "cancel"
+
+/// How long who was asked to stop may take before it is killed.
+const FAREWELL: u64 = 10 * SECOND
+/// More than any run takes. The limit of each analysis is another one.
+const RUN_SECONDS: u64 = 7 * 24 * 3600
+/// An analysis stops itself when its time is up. This is for one that does not.
+const GRACE_SECONDS: u64 = 60
+
+/// What another process is asked to do.
+@derive(std.Json)
+@std.Json(tag: "do", rename_all: "snake_case")
+enum Order {
+    Run { order: RunOrder }
+    Analyze { job: Job, config: AgentConfig }
+}
+
+/// What it tells.
+@derive(std.Json)
+@std.Json(tag: "told", rename_all: "snake_case")
+enum Told {
+    Happened { event: Event }
+    /// Something to clean up once it is gone.
+    Later { command: Exec, seconds: u64 }
+    Analyzed { analysis: Analysis }
+    Failed { failure: Failure }
+    /// There is nothing more to do. It ends once its input closes.
+    Done
+}
+
+// --- The one that asks -----------------------------------------------------------------------
+
+/// Stops waiting at a time, whatever was asked.
+layer Halt.At(ns: u64): Halt needs { std.sys.Clock } { fn requested() -> bool { std.sys.Clock.now() >= ns } }
+
+/// The next line it says. After asking it to stop, only until `farewell`.
+priv fn next_line(mut session: Session, farewell: Option<u64>) -> Option<str> needs { std.sys.Clock, Halt } fails { ExecError } {
+    let .Some(until) = farewell else { return session.line()? }
+    provide { Halt.At(until) } { session.line()? }
+}
+
+/// Asks it to stop, which gives it a moment to stop its own and to say how it ended. It is
+/// not the same that someone cancels and that the service goes away.
+priv fn ask_to_stop(mut session: Session, until: u64) needs { std.sys.Process, std.sys.Clock, Runs } {
+    if Runs.closing() {
+        session.finish_input()
+        return
+    }
+    // One that is gone already needs no telling.
+    provide { Halt.At(until) } { let _ = (try session.send("$CANCEL\n")).ok() }
+}
+
+/// Has `order` done by `program`, and hears what it tells until it ends.
+@inline
+priv fn set_apart(program: str, order: Order, seconds: u64, hear: (Told) -> ()) -> Ended needs { System, Halt, std.Log, Runs } fails { ExecError } {
+    let session = Session.open(Exec { program: program.clone(), args: [APART], seconds, share_errors: true })?
+    if (try session.send("${std.json.encode(order)}\n")) is .Err(e) {
+        session.kill()
+        fail e.clone()
+    }
+    let farewell: Option<u64> = .None
+    loop {
+        match (try next_line(mut session, farewell)) {
+            .Ok(.Some(line)) => if understood(line) is .Some(told) { if told is .Done { session.finish_input() } else { hear(told) } }
+            .Ok(.None) => break
+            .Err(.Halted) if farewell.is_none() => {
+                let until = std.sys.Clock.now() + FAREWELL
+                farewell = .Some(until)
+                ask_to_stop(mut session, until)
+            }
+            .Err(e) => {
+                session.kill()
+                fail e.clone()
+            }
+        }
+    }
+    if farewell.is_some() {
+        session.kill()
+        fail ExecError.Halted
+    }
+    session.end()?
+}
+
+priv fn understood(line: str) -> Option<Told> needs { std.Log } {
+    try { .Some(std.json.decode<Told>(line)?) } catch { e => {
+        std.Log.warn("another process said something else: ${json_problem(e)}")
+        .None
+    } }
+}
+
+/// How a process that did not finish its work ended, in words.
+priv fn cut_short(e: Ended) -> str {
+    let how = if e.code is .Some(code) { "exit $code" } else { "killed by signal" }
+    "internal error: it stopped halfway ($how); the log of the service says where"
+}
+
+/// Has each analysis done by a process of its own. Everything else is up to the analyst
+/// around it.
+pub layer Analyst.Apart(program: str): Analyst needs { Analyst, System, Halt, std.Log, Cleanup, Runs } {
+    fn analyze(job: Job, config: AgentConfig) -> Analysis fails { Failure } {
+        let answer: Option<Result<Analysis, Failure>> = .None
+        let ended = try set_apart(program, .Analyze { job: job.clone(), config: config.clone() }, config.timeout_minutes * 60 + GRACE_SECONDS, { told =>
+            match told {
+                .Analyzed(analysis) => answer = .Some(.Ok(analysis.clone()))
+                .Failed(failure) => answer = .Some(.Err(failure.clone()))
+                .Later { command, seconds } => Cleanup.later(command, seconds)
+                .Happened(_) | .Done => {}
+            }
+        })
+        if answer is .Some(result) { return result.clone()? }
+        fail Failure { error: .Process(match ended {
+            .Ok(e) => cut_short(e)
+            .Err(e) => e.message()
+        }) }
+    }
+    fn providers(config: AgentConfig) -> Vec<ProviderStatus> { Analyst.providers(config) }
+    fn models(provider: Provider, config: AgentConfig, refresh: bool) -> Vec<ModelInfo> fails { AnalyzeError } { Analyst.models(provider, config, refresh)? }
+    fn set_api_key(provider: Provider, key: Option<Secret>) fails { AnalyzeError } { Analyst.set_api_key(provider, key)? }
+}
+
+/// Has a run carried out by a process of its own, and closes it when that one could not.
+pub fn execute_apart(order: RunOrder, paths: Paths, program: str) needs { sql.Db, System, std.Log, Events, Runs, Halt, Cleanup } {
+    let finished = false
+    let ended = try set_apart(program, .Run { order: order.clone() }, RUN_SECONDS, { told =>
+        match told {
+            .Happened(event) => {
+                if event is .RunFinished { .. } {
+                    finished = true
+                    Runs.assign(.None)
+                }
+                Events.emit(event)
+            }
+            .Later { command, seconds } => Cleanup.later(command, seconds)
+            _ => {}
+        }
+    })
+    if finished { return }
+    // What it had stored stays.
+    let stored = (try store_run(order.summary.id)).ok() ?? .None
+    let summary = stored ?? order.summary.clone()
+    let outcome: Result<(), Broken> = match ended {
+        .Ok(e) => .Err(.Failed(cut_short(e)))
+        .Err(.Halted) => .Err(.Halted)
+        .Err(e) => .Err(.Failed(e.message()))
+    }
+    close_run(summary, outcome, paths)
+}
+
+/// Carries out runs as they come, each one apart, until the server closes.
+pub fn run_apart_worker(paths: Paths, program: str) needs { sql.Db, System, std.Log, Events, Runs, Halt, Cleanup } {
+    while !Runs.closing() {
+        if Runs.next(SECOND) is .Some(order) { execute_apart(order, paths, program) }
+    }
+}
+
+// --- The one that does it --------------------------------------------------------------------
+
+/// Tells something to the one that asked. When it is gone nobody listens, and that is fine.
+priv fn tell(told: Told) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${std.json.encode(told)}\n") ?? () }
+
+layer Events.Told: Events needs { std.sys.Stdio } { fn emit(event: Event) { tell(.Happened { event: event.clone() }) } }
+layer Cleanup.Told: Cleanup needs { std.sys.Stdio } { fn later(command: Exec, seconds: u64) { tell(.Later { command: command.clone(), seconds }) } }
+
+/// Takes what the one that asked says after the order.
+shareable service Wishes { fn cancel_all() }
+
+/// The only run there is, stopped from outside.
+layer Runs.Told(id: i64): Runs, Wishes {
+    // 1 to cancel, 2 to close: the first one stays.
+    let wish: Shared<Mutex<u8>> = Shared.new_mutex<u8>(0)
+
+    fn active() -> Option<i64> { .Some(id) }
+    fn take() -> Option<i64> { .Some(id) }
+    fn assign(_id: Option<i64>) {}
+    fn cancel(_id: Option<i64>) -> Option<i64> { .None }
+    fn cancelled() -> bool { Shared.with_mutex(wish, { mut w => w != 0 }) }
+    fn submit(_order: RunOrder) {}
+    fn next(_ns: u64) -> Option<RunOrder> { .None }
+    fn close() { Shared.with_mutex(wish, { mut w => if w == 0 { w = 2 } }) }
+    fn closing() -> bool { Shared.with_mutex(wish, { mut w => w == 2 }) }
+    fn wait_closing(_ns: u64) -> bool { Shared.with_mutex(wish, { mut w => w == 2 }) }
+    fn cancel_all() { Shared.with_mutex(wish, { mut w => if w == 0 { w = 1 } }) }
+}
+
+/// Reads on after the order and what came with it: a line asks to cancel, and the end to
+/// close. An analysis may be waiting for an answer from far away: `waiting` wakes it. A run
+/// has its own to stop first.
+priv fn heed(rest: str, waiting: Option<std.tasks.CancelToken>) needs { std.sys.Stdio, std.tasks.Tasks, Runs, Wishes } {
+    let said = std.bytes.Bytes.new()
+    said.push_str(rest)
+    loop {
+        if std.text.from_utf8_lossy(said.view_of()).contains(CANCEL) {
+            Wishes.cancel_all()
+            if waiting is .Some(token) { token.cancel() }
+        }
+        if (std.sys.Stdio.read_in(mut said) ?? 0) == 0 { break }
+    }
+    Runs.close()
+    if waiting is .Some(token) { token.cancel() }
+}
+
+/// Takes one order, does it and answers what the process ends with.
+pub fn work_apart(paths: Paths, tooling: Tooling, program: str) -> u8 needs { System, Network, std.sys.Stdio, std.Log } {
+    let input = std.bytes.Bytes.new()
+    let line: Option<str> = .None
+    while line.is_none() {
+        let bytes = input.view_of()
+        let at = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+        if at < bytes.len() {
+            line = .Some(std.text.from_utf8_lossy(bytes[..at]))
+            input.consume(at + 1)
+        } else if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { return 2 }
+    }
+    let order = try { std.json.decode<Order>(line ?? "")? } catch { e => {
+        std.Log.error("cannot read what to do: ${json_problem(e)}")
+        return 2
+    } }
+    let rest = std.text.from_utf8_lossy(input.view_of())
+    let id = if order is .Run { order: run } { run.summary.id } else { 0 }
+    provide { Runs.Told(id), Events.Told, Cleanup.Told, http.Client.Live, LocalHttp.Live } {
+        provide { Halt.WithRun, Keychain.Login } {
+            provide { Analyst.Live(tooling, tooling.work_dir(), paths.opencode_config_dir()) } {
+                scope {
+                    let token = std.tasks.scope_token()
+                    let waiting: Option<std.tasks.CancelToken> = if order is .Analyze { .. } { .Some(token) } else { .None }
+                    let listening = fork { heed(rest, waiting) }
+                    let working = fork { obey(order, paths, tooling, program) }
+                    std.tasks.Task.join_ok<()>(move working)
+                    tell(.Done)
+                    std.tasks.Task.join_ok<()>(move listening)
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn obey(order: Order, paths: Paths, tooling: Tooling, program: str) needs { System, std.sys.Stdio, std.Log, Events, Runs, Halt, Cleanup, http.Client, Analyst } {
+    match order {
+        .Analyze { job, config } => tell(match (try Analyst.analyze(job, config)) {
+            .Ok(analysis) => .Analyzed { analysis: analysis.clone() }
+            .Err(failure) => .Failed { failure: failure.clone() }
+        })
+        .Run { order: run } => {
+            let opened: Option<()> = try {
+                provide { sql.sqlite.Open(paths.db(), busy_ms: 10_000), Analyst.Apart(program) } { execute(run, paths, tooling) }
+            }
+            if opened.is_none() { std.Log.error("the database does not open") }
+        }
+    }
+}

@@ -1,0 +1,67 @@
+/// Configuration checks: which apply, evaluating them in the user's login-shell environment,
+/// and applying their fixes.
+namespace vigia
+
+/// Built-in checks for installed tools and for records of what is gone, plus the agent's
+/// checks for installed components, minus accepted ones.
+priv fn check_list(config: Config, evaluator: Evaluator, items: Vec<InventoryItem>) -> Vec<ConfigCheck> needs { sql.Db, std.sys.Fs } fails { StoreError } {
+    let list: Vec<ConfigCheck> = []
+    if config.checks.builtin {
+        for b in builtins() {
+            let applies = if b.tool is .Some(tool) { evaluator.has_tool(tool) } else { true }
+            if applies { list.push(b.check.clone()) }
+        }
+        for item in items { if leftover_check(item.component) is .Some(check) { list.push(check.clone()) } }
+    }
+    let seen: Set<str> = Set.new()
+    for c in list { let _ = seen.insert(c.id.clone()) }
+    let latest = store_latest_assessments()?
+    for item in items {
+        if item.component.is_missing() { continue }
+        if latest.lookup(item.key) is .Some(a) { for c in a.checks { if seen.insert(c.id.clone()) { list.push(c.clone()) } } }
+    }
+    list.retain { c => config.accept.find_index({ a => a.finding == c.id }).is_none() }
+    list
+}
+
+/// Evaluates every check. The second value tells why the login shell could not be asked for
+/// its environment, if it could not.
+pub fn evaluate_checks(config: Config, items: Vec<InventoryItem>, tooling: Tooling) -> (Vec<CheckResult>, Option<str>) needs { sql.Db, System, Halt } fails { StoreError } {
+    let (evaluator, problem) = Evaluator.open(config.checks.shell, tooling)
+    let list = check_list(config, evaluator, items)?
+    (evaluator.evaluate_all(list, now_text()), problem)
+}
+
+/// Evaluates every check again, without the agent.
+pub fn refresh_checks(tooling: Tooling) -> Vec<CheckResult> needs { sql.Db, System, Halt, ConfigFile } fails { StoreError, ConfigError } {
+    let (results, _) = evaluate_checks(ConfigFile.load()?, store_inventory()?, tooling)?
+    let _ = store_save_check_results(results)?
+    store_check_results()?
+}
+
+/// Evaluates one check, when there is one with that id, and stores its result.
+priv fn evaluate_one(id: str, tooling: Tooling) needs { sql.Db, System, Halt, ConfigFile } fails { StoreError, ConfigError } {
+    let config = ConfigFile.load()?
+    let (evaluator, _) = Evaluator.open(config.checks.shell, tooling)
+    for check in check_list(config, evaluator, store_inventory()?)? {
+        if check.id == id { let _ = store_upsert_check_result(evaluator.evaluate(check, now_text()), .Elsewhere)? }
+    }
+}
+
+/// Applies a check's fix and evaluates the check again.
+pub fn apply_fix(id: str, tooling: Tooling) -> FixResponse needs { sql.Db, System, Halt, std.Log, ConfigFile } fails { StoreError, ConfigError, RunError } {
+    let config = ConfigFile.load()?
+    let (evaluator, _) = Evaluator.open(config.checks.shell, tooling)
+    let list = check_list(config, evaluator, store_inventory()?)?
+    let at = list.find_index({ c => c.id == id }) ?? fail RunError.NotFound("no check $id")
+    let check = list[at].clone()
+    let .Some(fix) = check.fix else { fail RunError.Fix("this check has no automatic fix") }
+    // Stored agent checks were validated when they arrived; validate again so a tampered
+    // database cannot widen what runs.
+    if check.origin is .Agent(_) { if refuse_fix(fix.action) is .Some(why) { fail RunError.Fix(why) } }
+    let ran = try { evaluator.apply(fix.action)? } catch { FixError { message } => fail RunError.Fix(message) }
+    std.Log.info("fix applied: $id: $ran")
+    // Environment fixes change the login environment: read it again.
+    let (after, _) = Evaluator.open(config.checks.shell, tooling)
+    FixResponse { result: store_upsert_check_result(after.evaluate(check, now_text()), .Vigia)?, ran }
+}

@@ -1,0 +1,41 @@
+namespace vigia
+
+test "findings, taps and formulae that were not scanned" {
+    let formulae = [sample_component("brew:ffmpeg", "9.1"), sample_component("brew:owner/tap/tool", "1"), sample_component("brew:odd", "1"), sample_component("brew:skip", "1")]
+    let scan = parse_brew_vulns(r#"{
+        "findings": [{"formula": "ffmpeg", "repo_url": "https://github.com/FFmpeg/FFmpeg", "vulnerabilities": [{"id": "CVE-2", "severity": "MODERATE", "fixed_versions": ["9.2"]}, {"id": "CVE-1", "severity": null, "summary": "x"}]},
+                     {"formula": "tool", "repo_url": null, "vulnerabilities": [{"id": "CVE-3", "severity": "critical"}]}, {"formula": "unknown"}],
+        "skipped_formulae": ["skip"], "unscanned_formulae": {"odd": "no source"}}"#, formulae)?
+    let items = join_scan(formulae, scan)
+    assert items[0].component.repository == .Some("https://github.com/FFmpeg/FFmpeg") && items[0].vulnerabilities.len() == 2
+    assert items[0].vulnerabilities[0].id == "CVE-2" && items[0].vulnerabilities[0].severity is .Medium
+    assert items[1].vulnerabilities[0].severity is .Critical
+    assert items[1].coverage is .Scanned && items[2].coverage is .None && items[3].coverage is .None
+}
+
+test "OSV answers become vulnerabilities, details or not" {
+    let batch = r#"{"results":[{"vulns":[{"id":"GHSA-1"},{"id":"GHSA-2"}]},{}]}"#
+    let record = r#"{"id":"GHSA-1","details":"First line.\nMore.","aliases":["CVE-1"],"database_specific":{"severity":"HIGH"},
+        "affected":[{"package":{"name":"left-pad"},"ranges":[{"events":[{"introduced":"0"},{"fixed":"1.3.1"}]},{"events":[{"fixed":"1.3.1"}]}]},{"package":{"name":"other"},"ranges":[{"events":[{"fixed":"9"}]}]}]}"#
+    provide { http.Client.Stub(.empty()), std.Log.Null } {
+        http.ClientStubCtrl.on_post("/v1/querybatch", 200, batch)
+        http.ClientStubCtrl.on_get("/v1/vulns/GHSA-1", 200, record)
+        http.ClientStubCtrl.on_get("/v1/vulns/GHSA-2", 500, "")
+        let packages = [sample_component("npm:left-pad", "1.3.0"), sample_component("npm:fine", "1")]
+        for c in mut packages { c.ecosystem = .Npm }
+        let items = join_scan(packages, scan_osv(packages))
+        let found = items[0].vulnerabilities
+        assert found.len() == 2 && found[0].fixed == ["1.3.1"] && found[0].severity is .High && found[0].summary == "First line."
+        assert found[1].id == "GHSA-2" && found[1].severity is .Unknown
+        assert items[1].coverage is .Scanned && items[1].vulnerabilities.is_empty()
+    }
+}
+
+test "without OSV the packages count as not scanned" {
+    provide { http.Client.Stub(.empty()), std.Log.Null } {
+        http.ClientStubCtrl.on_post("/v1/querybatch", 503, "busy")
+        let c = sample_component("npm:x", "1")
+        let scan = scan_osv([c.clone()])
+        assert scan.errors.len() == 1 && scan.errors[0].starts_with("osv: ") && join_scan([c], scan)[0].coverage is .None
+    }
+}

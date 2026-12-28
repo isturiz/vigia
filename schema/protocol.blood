@@ -1,0 +1,243 @@
+/// HTTP API contract between the vigia server and its clients.
+///
+/// Transport: HTTP/1.1 with JSON bodies over a Unix domain socket. `GET /events` is a
+/// Server-Sent Events stream of [[vigia.Event]] values. It is the same contract as the Rust
+/// version, so the clients of either one work with the server of the other.
+namespace vigia
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Eq, Show, std.Json)
+pub struct Health {
+    pub version: str
+    pub pid: u32
+    pub active_run: Option<i64>
+    pub last_run: Option<RunSummary>
+    pub next_scheduled: Option<str>
+    pub pending_notice: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InventoryResponse { pub items: Vec<InventoryItem> }
+
+/// Everything vigia knows about one installed component.
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    pub key: str
+    pub component: Component
+    pub coverage: Coverage
+    /// Open vulnerabilities, accepted ones excluded.
+    pub vulnerabilities: Vec<Vulnerability>
+    /// Ids of findings the user accepted.
+    pub accepted: Vec<str>
+    pub assessment: Option<Assessment>
+    /// The assessment was made for another version or input and is due again.
+    pub stale: bool
+    /// Set when the user ignores the current verdict.
+    @std.Json(omit_empty: true) pub ignored: Option<AcceptEntry>
+    /// The last assessment that called for action, made for a version that is no longer
+    /// installed, while the installed one has nothing to act on.
+    @std.Json(omit_empty: true) pub fixed: Option<Assessment>
+}
+
+/// Whether its assessment was made for the installed version. After an upgrade the old
+/// verdict no longer describes what is installed.
+pub fn Finding.is_current(f: Finding) -> bool {
+    if f.assessment is .Some(a) { a.version == f.component.version } else { false }
+}
+
+/// The verdict for the installed version.
+pub fn Finding.verdict(f: Finding) -> Option<Verdict> {
+    if f.assessment is .Some(a) { if a.version == f.component.version { return .Some(a.verdict) } }
+    .None
+}
+
+/// Whether the installed version has a verdict that calls for action, ignored or not.
+pub fn Finding.acts_now(f: Finding) -> bool { if f.verdict() is .Some(v) { v.is_actionable() } else { false } }
+
+/// How to upgrade it the way it was installed, to what the analysis recommends.
+pub fn Finding.upgrade_way(f: Finding) -> Option<UpgradeWay> {
+    let target: Option<str> = .None
+    if f.assessment is .Some(a) {
+        if a.version == f.component.version && a.upgrade is .Some(u) { target = .Some(u.target_version.clone()) }
+    }
+    f.component.upgrade_way(target)
+}
+
+/// The installed version has an actionable verdict the user did not ignore.
+pub fn Finding.needs_attention(f: Finding) -> bool { f.ignored.is_none() && f.acts_now() }
+
+/// Installed and never analyzed. What is no longer on disk never will be.
+pub fn Finding.awaits_analysis(f: Finding) -> bool { f.assessment.is_none() && !f.component.is_missing() }
+
+/// Assessed for another version: a re-check is pending.
+pub fn Finding.superseded(f: Finding) -> bool { f.assessment.is_some() && f.verdict().is_none() }
+
+@derive(Eq, Show, std.Json)
+pub struct FindingsResponse {
+    pub findings: Vec<Finding>
+    pub checks: Vec<CheckResult>
+    /// Accepted risks with what each one hides.
+    pub ignored: Vec<Ignored> = []
+    pub last_run: Option<RunSummary>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ComponentDetail {
+    pub finding: Finding
+    pub history: Vec<Assessment>
+    pub checks: Vec<CheckResult>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RunRequest {
+    /// Restrict the run to these component keys (cap ignored).
+    pub only: Vec<str> = []
+    /// Ignore cached assessments.
+    pub force: bool = false
+    /// Plan only: nothing is analyzed or stored.
+    pub dry_run: bool = false
+    /// Override the per-run cap.
+    pub max: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RunsResponse { pub runs: Vec<RunSummary> }
+
+@derive(Eq, Show, std.Json)
+pub struct CancelResponse { pub run_id: i64 }
+
+@derive(Eq, Show, std.Json)
+pub struct PlannedJob {
+    pub key: str
+    pub version: str
+    pub tasks: Vec<Task>
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RunResponse {
+    /// Set when a run started.
+    pub run_id: Option<i64>
+    /// Jobs the run analyzes (dry runs return only this).
+    pub plan: Vec<PlannedJob>
+    /// Components due but over the cap, left for later runs.
+    pub deferred: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NoticeClaimResponse { pub notices: Vec<Notice> }
+
+@derive(Eq, Show, std.Json)
+pub struct WatchList { pub entries: Vec<WatchEntry> }
+
+@derive(Eq, Show, std.Json)
+pub struct AcceptList { pub entries: Vec<AcceptEntry> }
+
+@derive(Eq, Show, std.Json)
+pub struct SettingsResponse {
+    pub settings: Settings
+    pub providers: Vec<ProviderStatus>
+    pub config_file: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModelsResponse { pub models: Vec<ModelInfo> }
+
+@derive(std.Json)
+pub struct ApiKeyRequest {
+    pub provider: Provider
+    /// Checked with the provider before it is saved in the keychain. No request ever
+    /// returns it.
+    pub key: Secret
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ChecksResponse { pub checks: Vec<CheckResult> }
+
+@derive(Eq, Show, std.Json)
+pub struct FixRequest { pub id: str }
+
+@derive(Eq, Show, std.Json)
+pub struct FixResponse {
+    pub result: CheckResult
+    /// The command that ran.
+    pub ran: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorBody { pub error: str }
+
+/// Server-Sent Event payloads. The SSE `event` field carries [[vigia.Event.name]].
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Event {
+    RunStarted { run_id: i64, planned: u64, deferred: u64 }
+    RunProgress { run_id: i64, message: str }
+    ComponentStarted { run_id: i64, key: str, version: str }
+    ComponentAnalyzed {
+        run_id: i64
+        key: str
+        verdict: Verdict
+        summary: str
+        @std.Json(omit_empty: true) usage: Option<Usage>
+    }
+    ComponentFailed { run_id: i64, key: str, error: str }
+    RunFinished { run_id: i64, status: RunStatus, summary: RunSummary }
+    NoticeCreated { notice: Notice }
+}
+
+pub fn Event.name(e: Event) -> str {
+    match e {
+        .RunStarted { .. } => "run.started"
+        .RunProgress { .. } => "run.progress"
+        .ComponentStarted { .. } => "component.started"
+        .ComponentAnalyzed { .. } => "component.analyzed"
+        .ComponentFailed { .. } => "component.failed"
+        .RunFinished { .. } => "run.finished"
+        .NoticeCreated { .. } => "notice.created"
+    }
+}
+
+pub fn Event.run_id(e: Event) -> i64 {
+    match e {
+        .RunStarted { run_id, .. } => run_id
+        .RunProgress { run_id, .. } => run_id
+        .ComponentStarted { run_id, .. } => run_id
+        .ComponentAnalyzed { run_id, .. } => run_id
+        .ComponentFailed { run_id, .. } => run_id
+        .RunFinished { run_id, .. } => run_id
+        .NoticeCreated(notice) => notice.run_id
+    }
+}
+
+/// Where a risk goes when the worst are first.
+priv fn from_worst(r: Risk) -> u64 {
+    match r {
+        .Critical => 0
+        .High => 1
+        .Medium => 2
+        .Low => 3
+        .None => 4
+    }
+}
+
+/// Orders findings by verdict and then by risk, the most pressing first.
+pub fn by_urgency(mut all: Vec<Finding>) {
+    all.sort_by_key { f => if f.assessment is .Some(a) { a.verdict.rank() * 10 + from_worst(a.risk) } else { 1000u64 } }
+}
+
+/// Orders checks by concern, the failing ones first and then by risk.
+pub fn by_concern(mut checks: Vec<CheckResult>) {
+    checks.sort_by { a, b =>
+        let x = (if a.status is .Fail { 0u64 } else { 10 }) + from_worst(a.check.severity)
+        let y = (if b.status is .Fail { 0u64 } else { 10 }) + from_worst(b.check.severity)
+        a.check.category.concern().cmp(b.check.category.concern()).then(x.cmp(y))
+    }
+}
+
+test "events have the names and the shape their clients expect" {
+    let event = Event.ComponentStarted { run_id: 3, key: "brew:x", version: "1" }
+    assert std.json.encode(event) == r#"{"type":"component_started","run_id":3,"key":"brew:x","version":"1"}"#
+    assert event.name() == "component.started" && event.run_id() == 3
+}

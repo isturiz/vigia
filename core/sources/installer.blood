@@ -1,0 +1,143 @@
+/// What put a program where it is, told from its path: a version manager, a package manager,
+/// its own installer or macOS. Nothing is run, and what cannot be told is left out rather
+/// than guessed.
+namespace vigia
+
+/// The program that manages an installation, and what it calls what it installed.
+@derive(Eq, Show)
+pub struct Installer {
+    pub id: str
+    pub name: str
+}
+
+/// Records on `c` what installed the program at `path`.
+priv fn record_installer(mut c: Component, path: str, tooling: Tooling) needs { std.sys.Fs } {
+    let real = std.path.resolve(path) ?? path.clone()
+    if detect_installer(path, real, tooling) is .Some(found) {
+        set_attribute(mut c, INSTALLED_BY, found.id)
+        set_attribute(mut c, INSTALLED_AS, found.name)
+    }
+}
+
+priv fn installer(id: str, name: str) -> Option<Installer> { .Some(Installer { id: id.clone(), name: name.clone() }) }
+
+priv fn names(path: str) -> Vec<str> { path.split("/").filter { p => !p.is_empty() && p != "." } }
+
+/// Where `dirs` are in the path, one after the other: the position of what follows them.
+priv fn position(parts: Vec<str>, dirs: str) -> Option<u64> {
+    let wanted = dirs.split("/")
+    for at in 0..parts.len() {
+        if at + wanted.len() > parts.len() { break }
+        let same = true
+        for i in 0..wanted.len() { if parts[at + i] != wanted[i] { same = false } }
+        if same { return .Some(at + wanted.len()) }
+    }
+    .None
+}
+
+/// The directory right after `dirs`, wherever they are in the path.
+priv fn after(parts: Vec<str>, dirs: str) -> Option<str> { parts.get_cloned(position(parts, dirs)?) }
+
+/// The npm package after `dirs`, with its scope.
+priv fn package_after(parts: Vec<str>, dirs: str) -> Option<str> {
+    let at = position(parts, dirs)?
+    let name = parts.get_cloned(at)?
+    if name.starts_with("@") { .Some("$name/${parts.get_cloned(at + 1)?}") } else { .Some(name) }
+}
+
+/// `path` is where the program was found and `real` where its links lead.
+pub fn detect_installer(path: str, real: str, tooling: Tooling) -> Option<Installer> needs { std.sys.Fs } {
+    let seen = names(path)
+    let parts = names(real)
+    if seen.is_empty() || parts.is_empty() { return .None }
+    let program = seen[seen.len() - 1]
+    let target = parts[parts.len() - 1]
+    // A package inside a runtime or a tool belongs to who installed the package.
+    if after(parts, "uv/tools") is .Some(name) { return installer("uv", name) }
+    if after(parts, "pipx/venvs") is .Some(name) { return installer("pipx", name) }
+    if package_after(parts, ".bun/install/global/node_modules") is .Some(name) { return installer("bun", name) }
+    if package_after(parts, "lib/node_modules") is .Some(name) {
+        // Homebrew has formulae made of Node packages.
+        if after(parts, "Cellar") is .Some(formula) { if formula != "node" && !formula.starts_with("node@") { return installer("brew", formula) } }
+        return installer("npm", name)
+    }
+    if after(parts, "fnm/node-versions").is_some() { return installer("fnm", "node") }
+    if after(parts, ".nvm/versions/node").is_some() { return installer("nvm", "node") }
+    if target == "volta-shim" || after(parts, ".volta/tools").is_some() { return installer("volta", program) }
+    for pair in [("mise", "mise"), ("asdf", ".asdf")] {
+        if after(parts, "${pair.1}/installs") is .Some(tool) { return installer(pair.0, tool) }
+        // A shim leads to the manager, not to the tool: only the usual ones are known.
+        if after(seen, "${pair.1}/shims").is_some() { return installer(pair.0, tool_of(pair.0, program)?) }
+    }
+    if after(seen, "bob/nvim-bin").is_some() { return installer("bob", "neovim") }
+    if after(parts, ".rustup/toolchains") is .Some(toolchain) { return installer("rustup", channel(toolchain)) }
+    if target == "rustup" && after(parts, "Cellar").is_none() {
+        return if program == "rustup" { installer("rustup-self", "rustup") } else { installer("rustup", default_channel(tooling)?) }
+    }
+    if after(parts, "share/claude/versions").is_some() { return installer("claude", "claude") }
+    for pair in [("opencode", ".opencode"), ("bun-self", ".bun"), ("deno", ".deno")] {
+        if after(parts, "${pair.1}/bin") == .Some(program.clone()) { return installer(pair.0, program) }
+    }
+    if after(parts, "Cellar") is .Some(formula) { return installer("brew", formula) }
+    if after(parts, "Caskroom") is .Some(token) { return installer("cask", token) }
+    // Only the copy that uv's installer left can update itself.
+    if program == "uv" && (std.sys.Fs.exists(std.path.join(tooling.home, ".config/uv/uv-receipt.json")) ?? false) { return installer("uv-self", "uv") }
+    for dir in ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/System/", "/Library/Developer/CommandLineTools/"] {
+        if real.starts_with(dir) { return installer("macos", program) }
+    }
+    .None
+}
+
+priv fn tool_of(manager: str, program: str) -> Option<str> {
+    let asdf = manager == "asdf"
+    match program {
+        "node" => .Some(if asdf { "nodejs" } else { "node" })
+        "python" | "python3" => .Some("python")
+        "ruby" => .Some("ruby")
+        "go" => .Some(if asdf { "golang" } else { "go" })
+        "java" => .Some("java")
+        "nvim" => .Some("neovim")
+        _ => .None
+    }
+}
+
+/// `stable-aarch64-apple-darwin` is the channel `stable`; a version is its own.
+priv fn channel(toolchain: str) -> str { toolchain.split("-")[0].clone() }
+
+/// The channel rustup uses outside of any project.
+priv fn default_channel(tooling: Tooling) -> Option<str> needs { std.sys.Fs } {
+    let dir = tooling.variable("RUSTUP_HOME") ?? std.path.join(tooling.home, ".rustup")
+    let text = (try std.sys.Fs.read_text(std.path.join(dir, "settings.toml"))).ok()?
+    let settings = (try toml.parse(text)).ok()?
+    .Some(channel(settings.get_str("default_toolchain")?))
+}
+
+test "the path tells who installed a program" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/u/.rustup")?
+        std.sys.write_text("/u/.rustup/settings.toml", "default_toolchain = \"stable-aarch64-apple-darwin\"\n")?
+        let tooling = Tooling.of("/u", [])
+        let cases = [
+            ("/u/.local/bin/ruff", "/u/.local/share/uv/tools/ruff/bin/ruff", "uv ruff"),
+            ("/u/.fnm/x/bin/tsc", "/u/.local/share/fnm/node-versions/v24/installation/lib/node_modules/@scope/ts/bin/tsc", "npm @scope/ts"),
+            ("/opt/homebrew/bin/gemini", "/opt/homebrew/Cellar/gemini-cli/1/lib/node_modules/@google/gemini/x.js", "brew gemini-cli"),
+            ("/opt/homebrew/bin/npm", "/opt/homebrew/Cellar/node@24/1/lib/node_modules/npm/bin/npm", "npm npm"),
+            ("/u/x/bin/node", "/u/.local/share/fnm/node-versions/v24.1.0/installation/bin/node", "fnm node"),
+            ("/u/.volta/bin/node", "/u/.volta/bin/volta-shim", "volta node"),
+            ("/u/.asdf/shims/node", "/u/.asdf/bin/asdf", "asdf nodejs"),
+            ("/u/.asdf/shims/odd", "/u/.asdf/bin/asdf", "-"),
+            ("/u/.local/share/bob/nvim-bin/nvim", "/u/.local/share/bob/nvim-bin/nvim", "bob neovim"),
+            ("/u/.cargo/bin/rustc", "/u/.cargo/bin/rustup", "rustup stable"),
+            ("/u/.cargo/bin/rustup", "/u/.cargo/bin/rustup", "rustup-self rustup"),
+            ("/u/.local/bin/claude", "/u/.local/share/claude/versions/2.1.0", "claude claude"),
+            ("/u/.bun/bin/bun", "/u/.bun/bin/bun", "bun-self bun"),
+            ("/opt/homebrew/bin/gh", "/opt/homebrew/Cellar/gh/2/bin/gh", "brew gh"),
+            ("/usr/bin/git", "/usr/bin/git", "macos git"),
+            ("/u/tools/mine", "/u/tools/mine", "-"),
+        ]
+        for c in cases {
+            let told = if detect_installer(c.0, c.1, tooling) is .Some(i) { "${i.id} ${i.name}" } else { "-" }
+            assert told == c.2
+        }
+    }
+}

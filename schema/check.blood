@@ -1,0 +1,272 @@
+/// Configuration checks: one setting, how to observe it and what is expected.
+namespace vigia
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CheckCategory {
+    Telemetry
+    InstallScripts
+    AutoUpdate
+    Network
+    /// What package managers have on record. Only vigia's own checks use it.
+    Records
+    Other
+}
+
+/// What kind of risk a finding is, so a CVE and a telemetry ping are never mixed. In the
+/// order reports show them.
+@derive(Copy, Eq, Ord, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Concern {
+    /// Known vulnerabilities in installed versions.
+    Vulnerabilities
+    /// Upgrades held back by regressions.
+    Regressions
+    /// Telemetry, analytics and other data sent home.
+    Privacy
+    /// Install scripts, freshly published versions and other supply-chain exposure.
+    SupplyChain
+    /// Update channels and auto-update behaviour.
+    Updates
+    /// Network exposure: listeners, URL handlers, proxies.
+    Network
+    /// Package managers that list what is no longer installed.
+    Records
+    Other
+}
+
+pub fn Concern.title(c: Concern) -> str {
+    match c {
+        .Vulnerabilities => "Vulnerabilities"
+        .Regressions => "Upgrades on hold"
+        .Privacy => "Privacy"
+        .SupplyChain => "Supply chain"
+        .Updates => "Updates"
+        .Network => "Network"
+        .Records => "Package records"
+        .Other => "Other"
+    }
+}
+
+pub fn CheckCategory.concern(c: CheckCategory) -> Concern {
+    match c {
+        .Telemetry => .Privacy
+        .InstallScripts => .SupplyChain
+        .AutoUpdate => .Updates
+        .Network => .Network
+        .Records => .Records
+        .Other => .Other
+    }
+}
+
+/// Tools whose configuration can be read through a fixed `config get` template.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ConfigTool {
+    Npm
+    Pnpm
+    Yarn
+    Git
+    Gh
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FileFormat {
+    Json
+    Toml
+    Ini
+    Plist
+}
+
+/// Read-only way to observe one setting. Every variant maps to a fixed template.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Probe {
+    Env { name: str }
+    ConfigGet { tool: ConfigTool, key: str }
+    Defaults { domain: str, key: str }
+    FileKey { path: str, format: FileFormat, pointer: str }
+    /// Fixed command. Only built-in checks may use it; agent checks are rejected.
+    Command { program: str, args: Vec<str> }
+    /// Whether what a package manager has on record is on disk. Only built-in checks may
+    /// use it. `path` is what it installed, `~/` for the home directory.
+    Record { source: str, name: str, path: str }
+}
+
+/// What the probe reads, as a command to paste in a terminal. A file probe has no
+/// command: it reads as the file and the JSON pointer inside it.
+pub fn Probe.describe(p: Probe) -> str {
+    match p {
+        .Env(name) => "printenv $name"
+        .ConfigGet { tool, key } => if tool is .Git { "git config --global --get $key" } else { "${wire(tool)} config get $key" }
+        .Defaults { domain, key } => "defaults read $domain $key"
+        .FileKey { path, pointer, .. } => "$path $pointer"
+        .Command { program, args } => command_line(program, args)
+        .Record { path, .. } => "ls -d ${path.replace(" ", "\\ ")}"
+    }
+}
+
+/// A program and its arguments as they would be typed.
+pub fn command_line(program: str, args: Vec<str>) -> str {
+    let words: Vec<str> = [program.clone()]
+    for arg in args { words.push(arg.clone()) }
+    std.text.join(words, " ")
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Matcher {
+    Exact
+    Contains
+    Present
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Expectation {
+    pub matcher: Matcher = .Exact
+    pub values: Vec<str> = []
+    /// Pass when the setting is not set at all (safe default).
+    pub pass_if_missing: bool = false
+}
+
+/// What makes a check pass, in words.
+pub fn Expectation.describe(e: Expectation) -> str {
+    let values = std.text.join(e.values, " or ")
+    let words = match e.matcher {
+        .Exact => values
+        .Contains => "Contains $values"
+        .Present => "Any value"
+    }
+    if !e.pass_if_missing { words } else if words.is_empty() { "Not set" } else { "$words, or not set" }
+}
+
+/// Value written by `defaults write`.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum DefaultsValue {
+    Bool { value: bool }
+    Int { value: i64 }
+    String { value: str }
+}
+
+/// A typed change that makes a check pass. Each variant maps to a fixed command.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum FixAction {
+    ConfigSet { tool: ConfigTool, key: str, value: str }
+    DefaultsWrite { domain: str, key: str, value: DefaultsValue }
+    Env { name: str, value: str }
+    /// Fixed command. Only built-in checks may use it.
+    Command { program: str, args: Vec<str> }
+}
+
+/// The change as a command to paste in a terminal (fish syntax for a variable).
+pub fn FixAction.command(a: FixAction) -> str {
+    match a {
+        .ConfigSet { tool, key, value } =>
+            if tool is .Git { "git config --global $key $value" } else { "${wire(tool)} config set $key $value" }
+        .DefaultsWrite { domain, key, value } => match value {
+            .Bool(b) => "defaults write $domain $key -bool $b"
+            .Int(i) => "defaults write $domain $key -int $i"
+            .String(s) => "defaults write $domain $key -string $s"
+        }
+        .Env { name, value } => "set -Ux $name $value"
+        .Command { program, args } => command_line(program, args)
+    }
+}
+
+/// What to run instead in shells other than fish, when the command depends on it.
+pub fn FixAction.other_shells(a: FixAction) -> Option<str> {
+    if a is .Env { name, value } { .Some("export $name=$value") } else { .None }
+}
+
+/// The command line shown to the user before it runs.
+pub fn FixAction.describe(a: FixAction) -> str {
+    if a.other_shells() is .Some(other) { "${a.command()}  (fish; other shells: $other)" } else { a.command() }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Fix {
+    /// Button text, e.g. "Disable telemetry".
+    pub label: str
+    pub action: FixAction
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum CheckOrigin {
+    Builtin
+    Agent { component: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConfigCheck {
+    pub id: str
+    /// The safe state, e.g. "GitHub CLI telemetry is disabled".
+    pub title: str
+    /// The same setting when the check fails, e.g. "GitHub CLI telemetry is enabled".
+    pub problem: str = ""
+    pub category: CheckCategory
+    pub severity: Risk
+    /// Passes when any probe passes.
+    pub probes: Vec<Probe>
+    pub expect: Expectation
+    pub remediation: str
+    pub fix: Option<Fix> = .None
+    pub sources: Vec<str> = []
+    pub origin: CheckOrigin
+}
+
+/// What to show for a status: the problem when failing, the safe state otherwise.
+pub fn ConfigCheck.headline(c: ConfigCheck, status: CheckStatus) -> str {
+    if status is .Fail && !c.problem.is_empty() { c.problem.clone() } else { c.title.clone() }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CheckStatus {
+    Pass
+    Fail
+    Unknown
+}
+
+/// Who made a failing check pass.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ResolvedBy {
+    Vigia
+    Elsewhere
+}
+
+/// A check that failed and passes again.
+@derive(Eq, Show, std.Json)
+pub struct Resolution {
+    pub at: str
+    /// `None` for checks fixed before vigia kept track of it.
+    pub by: Option<ResolvedBy>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CheckResult {
+    pub check: ConfigCheck
+    pub status: CheckStatus
+    /// What was observed, redacted: raw values are kept only when they match the
+    /// expectation, so secrets read by a probe never reach the store.
+    pub observed: str
+    pub evaluated_at: str
+    /// Since when it fails; filled in by the store.
+    @std.Json(omit_empty: true) pub failing_since: Option<str>
+    /// Set while it passes after having failed; filled in by the store.
+    @std.Json(omit_empty: true) pub resolved: Option<Resolution>
+}
+
+test "fixes and probes read as commands" {
+    let env = FixAction.Env { name: "DO_NOT_TRACK", value: "1" }
+    assert env.describe() == "set -Ux DO_NOT_TRACK 1  (fish; other shells: export DO_NOT_TRACK=1)"
+    let git = FixAction.ConfigSet { tool: .Git, key: "a.b", value: "c" }
+    assert git.describe() == "git config --global a.b c"
+    assert Probe.Record { source: "cask", name: "x", path: "/Applications/My App.app" }.describe() == "ls -d /Applications/My\\ App.app"
+    assert Expectation { matcher: .Exact, values: ["1", "true"], pass_if_missing: true }.describe() == "1 or true, or not set"
+    assert Expectation { pass_if_missing: true }.describe() == "Not set"
+}

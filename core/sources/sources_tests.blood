@@ -1,0 +1,205 @@
+/// The sources against what the tools really print and what apps leave on disk.
+namespace vigia
+
+priv fn found_in(components: [Component], key: str) -> Component {
+    for c in components { if c.key() == key { return c.clone() } }
+    new_component("none", key, "", .Other)
+}
+
+test "formulae and casks, with their newer versions" {
+    let info = r#"{"formulae": [
+        {"name": "gitleaks", "full_name": "gitleaks", "tap": "homebrew/core", "desc": "Audit git repos for secrets", "homepage": "https://gitleaks.io/",
+         "urls": {"stable": {"url": "https://github.com/gitleaks/gitleaks/archive/refs/tags/v8.30.1.tar.gz"}}, "linked_keg": "8.30.1",
+         "installed": [{"version": "8.30.1", "installed_on_request": true}]},
+        {"name": "luacheck", "full_name": "luacheck", "linked_keg": null, "installed": [{"version": "1.1.0"}, {"version": "1.2.0_1", "installed_on_request": true}], "pinned": true},
+        {"name": "ca-certificates", "full_name": "ca-certificates", "linked_keg": "2026-12-02", "installed": [{"version": "2026-12-02", "installed_on_request": false}]},
+        {"name": "lumen", "full_name": "jnsahaj/lumen/lumen", "tap": "jnsahaj/lumen", "homepage": "https://github.com/jnsahaj/lumen", "installed": [{"version": "2.32.0"}], "disabled": true},
+        {"name": "gone", "full_name": "gone", "linked_keg": null, "installed": []}
+    ], "casks": [
+        {"token": "hex", "full_token": "anomalyco/tap/hex", "version": "3.7.0", "installed": "3.7.0", "desc": null, "name": ["Hex"], "artifacts": [{"app": ["Hex.app"], "target": "/Applications/Hex.app"}]},
+        {"token": "electron", "full_token": "electron", "version": "44.0.0", "installed": "43.3.0", "artifacts": []},
+        {"token": "orbstack", "full_token": "orbstack", "version": "2.2.5,21124", "installed": "2.2.3,20963", "auto_updates": true, "artifacts": []},
+        {"token": "nightly", "full_token": "nightly", "version": "latest", "installed": "2026-12-01", "artifacts": []},
+        {"token": "removed", "full_token": "removed", "version": "1", "installed": null, "artifacts": []}
+    ]}"#
+    let outdated = r#"{"formulae": [{"name": "gitleaks", "current_version": "8.31.0"}], "casks": [{"name": "electron", "current_version": "44.1.0"}]}"#
+    let read = parse_homebrew(info, .Some(outdated))?
+    let all = read.components.map { l => l.component.clone() }
+    assert all.len() == 8 && read.app_paths == ["/Applications/Hex.app"]
+    let gitleaks = found_in(all, "brew:gitleaks")
+    assert gitleaks.version == "8.30.1" && gitleaks.latest_version == .Some("8.31.0") && gitleaks.requested && gitleaks.is_outdated()
+    assert gitleaks.repository == .Some("https://github.com/gitleaks/gitleaks")
+    let luacheck = found_in(all, "brew:luacheck")
+    assert luacheck.version == "1.2.0_1" && !luacheck.is_outdated() && luacheck.attributes.lookup("pinned") == .Some("true")
+    assert !found_in(all, "brew:ca-certificates").requested
+    let lumen = found_in(all, "brew:jnsahaj/lumen/lumen")
+    assert lumen.attributes.lookup("tap") == .Some("jnsahaj/lumen") && lumen.attributes.contains(DISABLED) && lumen.repository == .Some("https://github.com/jnsahaj/lumen")
+    // What `brew outdated` says wins over the catalogue, which is enough without it.
+    assert found_in(all, "cask:electron").latest_version == .Some("44.1.0")
+    let orbstack = found_in(all, "cask:orbstack")
+    assert orbstack.is_outdated() && orbstack.attributes.lookup("auto_updates") == .Some("true")
+    assert found_in(all, "cask:nightly").latest_version == .None
+    let hex = found_in(all, "cask:anomalyco/tap/hex")
+    assert hex.location == .Some("/Applications/Hex.app") && hex.description == .Some("Hex")
+}
+
+test "casks say what they installed" {
+    let info = r#"{"casks": [
+        {"token": "vm", "full_token": "vm", "version": "2.2.5,21124", "installed": "2.2.3,20963", "artifacts": [
+            {"uninstall": [{"quit": "com.example.vm"}]}, {"app": ["VM.app"], "target": "/Applications/VM.app"},
+            {"binary": ["/Applications/VM.app/Contents/MacOS/vm"], "target": "/opt/homebrew/bin/vm"},
+            {"zsh_completion": ["_vm"], "target": "/opt/homebrew/share/zsh/site-functions/_vm"}]},
+        {"token": "keys", "full_token": "keys", "version": "17.0.0", "installed": "16.0.0", "artifacts": [
+            {"pkg": ["Keys.pkg"]}, {"binary": ["/Applications/Keys.app/Contents/Helpers/keys_cli"], "target": "/opt/homebrew/bin/keys_cli"}]},
+        {"token": "nested", "full_token": "nested", "version": "1", "installed": "1", "artifacts": [
+            {"binary": ["/Applications/Out.app/Contents/Helpers/In.app/Contents/MacOS/in"], "target": "/opt/homebrew/bin/in"}]},
+        {"token": "tool", "full_token": "tool", "version": "1.0", "installed": "1.0", "artifacts": [{"binary": ["bin/tool"], "target": "/opt/homebrew/bin/tool"}]}
+    ]}"#
+    let read = parse_homebrew(info, .None)?
+    // A completion left behind is not the app.
+    assert read.components[0].files == ["/Applications/VM.app", "/opt/homebrew/bin/vm"]
+    assert read.components[1].component.location == .Some("/Applications/Keys.app")
+    assert read.components[2].component.location == .Some("/Applications/Out.app/Contents/Helpers/In.app")
+    assert read.components[3].component.location == .None && read.components[3].files == ["/opt/homebrew/bin/tool"]
+    assert read.app_paths.contains("/Applications/Keys.app") && (try parse_homebrew("nope", .None)) is .Err(SourceError.Parse("expected a JSON value at byte 0"))
+}
+
+test "the repository is read from a URL inside it" {
+    for pair in [
+        ("https://github.com/caddyserver/caddy/archive/refs/tags/v2.11.9.tar.gz", "https://github.com/caddyserver/caddy"),
+        ("https://github.com/ollama/ollama.git", "https://github.com/ollama/ollama"), ("http://www.gitlab.com/a/b", "https://gitlab.com/a/b"),
+        ("https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz", ""), ("https://github.com/only", ""), ("git://github.com/a/b", ""),
+    ] { assert (repository_from_url(pair.0) ?? "") == pair.1 }
+}
+
+priv fn write_plist(path: str, values: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
+    for pair in values { text.push("<key>${pair.0}</key><string>${pair.1}</string>") }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, "$text</dict></plist>\n")?
+}
+
+/// An app in `dir`, with an Electron inside when it names one.
+priv fn make_app(dir: str, name: str, id: str, version: str, electron: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let app = "$dir/$name.app"
+    write_plist("$app/Contents/Info.plist", [
+        ("CFBundleIdentifier", id.clone()), ("CFBundleShortVersionString", version.clone()), ("CFBundleVersion", "1234"),
+        ("CFBundleName", name.clone()), ("SUFeedURL", "https://example.com/appcast.xml"),
+    ])?
+    if !electron.is_empty() {
+        write_plist("$app/Contents/Frameworks/Electron Framework.framework/Resources/Info.plist", [("CFBundleVersion", electron.clone())])?
+    }
+    app
+}
+
+test "apps are read from their bundles, except the ones of Apple and of casks" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("apps")?
+        defer dir.close()?
+        let _ = make_app(dir.path(), "Thing", "com.example.thing", "2.1.0", "")?
+        let _ = make_app(dir.path(), "Safari", "com.apple.Safari", "26.1", "")?
+        let hex = make_app(dir.path(), "Hex", "anomaly.hex", "3.7.0", "")?
+        std.sys.Fs.make_dir_all("${dir.path()}/Broken.app/Contents")?
+        let found = collect_apps([dir.path().clone(), "/nowhere"], false, [hex.clone()])
+        assert found.len() == 1 && found[0].key() == "app:com.example.thing" && found[0].version == "2.1.0" && found[0].description == .Some("Thing")
+        assert found[0].attributes.lookup("updater") == .Some("sparkle") && found[0].attributes.lookup("build") == .Some("1234")
+        assert collect_apps([dir.path().clone()], true, [hex]).len() == 2
+    }
+}
+
+/// [[set_mode]] opens the file, so it cannot give back a permission to read.
+priv fn chmod(mode: str, path: str) needs { System, Halt } fails { ExecError } {
+    let _ = Exec { program: "/bin/chmod", args: [mode.clone(), path.clone()] }.run()?
+}
+
+const OBSIDIAN_DATA: str = "Library/Application Support/obsidian"
+
+priv fn inspected(source: str, version: str, latest: Option<str>, location: str, home: str) -> Component needs { std.sys.Fs, std.Log } {
+    let c = new_component(source, "thing", version, .MacosApp)
+    c.latest_version = latest.clone()
+    c.location = .Some(location.clone())
+    inspect_bundle(mut c, home)
+    c
+}
+
+test "an app that updated itself has the version it runs" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("bundles")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        let app = make_app("$home/Applications", "Thing", "md.obsidian", "1.12.7", "39.8.3")?
+        // No data directory yet: the bundle runs itself.
+        let fresh = inspected("app", "1.12.7", .None, app, home)
+        assert fresh.version == "1.12.7" && fresh.attributes.keys() == [ELECTRON]
+        let data = "$home/$OBSIDIAN_DATA"
+        std.sys.Fs.make_dir_all("$data/obsidian-8.0.0.asar")?
+        for name in ["obsidian-1.9.14.asar", "obsidian-1.15.1.asar", "obsidian-1.15.asar", "obsidian-next.asar", "obsidian-9.9.9.asar.part", "obsidian.json"] {
+            std.sys.write_text("$data/$name", "")?
+        }
+        // The same app, whether it was dragged to Applications or installed by a cask.
+        for source in ["app", "cask"] {
+            let c = inspected(source, "1.12.7", .None, app, home)
+            assert c.version == "1.15.1" && c.attributes.lookup(INSTALLER_VERSION) == .Some("1.12.7") && c.attributes.lookup(ELECTRON) == .Some("39.8.3")
+        }
+        // A bundle at least as new as its packages runs itself.
+        let newer = make_app("$home/Applications", "Newer", "md.obsidian", "1.15.1", "")?
+        let same = inspected("app", "1.15.1", .None, newer, home)
+        assert same.version == "1.15.1" && same.attributes.len() == 0
+        // What cannot be read is not taken for up to date.
+        chmod("000", data)?
+        let unknown = inspected("app", "1.12.7", .None, app, home)
+        chmod("700", data)?
+        assert unknown.version == "1.12.7" && unknown.attributes.lookup(RUNNING_VERSION) == .Some("unknown")
+    }
+}
+
+test "a cask whose app updated itself has the version of the app" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("casks")?
+        defer dir.close()?
+        // On record, offered, in the bundle; then version, offered and on record.
+        for row in [
+            ("16.0.0", "17.0.0", "16.2.0", "16.2.0", "17.0.0", "16.0.0"),
+            // Nothing left to upgrade.
+            ("2.2.3,20963", "2.2.5,21124", "2.2.5", "2.2.5", "", "2.2.3,20963"),
+            // Newer than the catalogue.
+            ("3.7.0", "", "3.8.0", "3.8.0", "", "3.7.0"),
+            // The bundle numbers its releases another way.
+            ("1.100.62.0", "1.101.5.0", "158.1.100.62", "1.100.62.0", "1.101.5.0", ""),
+            ("4.4.0", "4.5.0", "4.4.0", "4.4.0", "4.5.0", ""),
+        ] {
+            let app = make_app(dir.path(), "Keys", "com.example.keys", row.2, "")?
+            let c = inspected("cask", row.0, if row.1.is_empty() { .None } else { .Some(row.1.clone()) }, app, dir.path())
+            assert (c.version.clone(), c.latest_version ?? "", c.attributes.lookup(RECORDED_VERSION) ?? "") == (row.3.clone(), row.4.clone(), row.5.clone())
+        }
+        // Anything else keeps its version.
+        let app = make_app(dir.path(), "Other", "com.example.other", "2.0.0", "45.6.1")?
+        let other = inspected("app", "2.0.0", .None, app, dir.path())
+        assert other.version == "2.0.0" && other.attributes.keys() == [ELECTRON]
+        assert inspected("manual", "1.0.0", .None, "/opt/tool/bin/tool", dir.path()).attributes.len() == 0
+    }
+}
+
+test "only what is gone altogether is missing" {
+    provide { std.sys.SystemEnv, System, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("records")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        let (app, tool, locked) = ("$home/Applications/Thing.app", "$home/bin/thing", "$home/locked")
+        std.sys.Fs.make_dir_all("$home/bin")?
+        // A cask links its executables into the app: without the app, to nothing.
+        std.sys.Fs.symlink("$app/Contents/MacOS/thing", tool)?
+        let c = new_component("cask", "thing", "1.0.0", .HomebrewCask)
+        assert Listed { component: c.clone(), files: [app.clone(), tool.clone()] }.verified(home).missing() == .Some("~/Applications/Thing.app")
+        std.sys.Fs.make_dir_all(app)?
+        assert Listed { component: c.clone(), files: [app, tool] }.verified(home).missing() == .None
+        // The manager does not say what it installed.
+        assert Listed { component: c.clone() }.verified(home).missing() == .None
+        // What cannot be looked at is not reported as gone.
+        std.sys.Fs.make_dir_all(locked)?
+        chmod("000", locked)?
+        let hidden = Listed { component: c.clone(), files: ["$locked/Thing.app"] }.verified(home)
+        chmod("700", locked)?
+        assert hidden.missing() == .None
+    }
+}

@@ -1,0 +1,135 @@
+namespace vigia
+
+pub fn sample_component(key: str, version: str) -> Component {
+    let parts = key.split(":")
+    Component {
+        source: parts[0].clone(), name: parts[1].clone(), ecosystem: .Homebrew, version: version.clone(), latest_version: .None,
+        description: .None, homepage: .None, repository: .None, requested: true, location: .None, attributes: Map.new(),
+    }
+}
+
+pub fn sample_item(key: str, version: str) -> InventoryItem {
+    InventoryItem { key: key.clone(), component: sample_component(key, version), coverage: .Scanned, vulnerabilities: [] }
+}
+
+pub fn sample_vuln(id: str, severity: Severity) -> Vulnerability {
+    Vulnerability { id: id.clone(), severity, summary: "", provider: "osv" }
+}
+
+pub fn sample_job(key: str, version: str) -> Job {
+    let item = sample_item(key, version)
+    let tasks = tasks_for(item)
+    Job { fingerprint: fingerprint_of(item, tasks, "en"), item, tasks, reason: "new", previous: .None }
+}
+
+pub fn sample_assessment(job: Job, verdict: Verdict, at: str) -> Assessment {
+    Assessment {
+        component: job.item.key.clone(), version: job.item.component.version.clone(), verdict, risk: .None, summary: "", vulnerabilities: [],
+        upgrade: .None, checks: [], sources: [], fingerprint: job.fingerprint.clone(), provider: .None, model: "opus", effort: .None, usage: .None, assessed_at: at.clone(),
+    }
+}
+
+const NOW: str = "2026-12-23T10:00:00Z"
+
+priv fn keys(p: Plan) -> str { std.text.join(p.jobs.map { j => j.item.key.clone() }, " ") }
+
+test "jobs go by urgency and the rest wait" {
+    let vulnerable = sample_item("brew:ffmpeg", "9.1")
+    vulnerable.vulnerabilities = [sample_vuln("CVE-1", .High)]
+    let critical = sample_item("npm:left-pad", "1.0.0")
+    critical.vulnerabilities = [sample_vuln("GHSA-1", .Critical)]
+    let outdated = sample_item("brew:gitleaks", "8.30.1")
+    outdated.component.latest_version = .Some("8.31.0")
+    let uncovered = sample_item("cask:kitty", "0.51.1")
+    uncovered.coverage = .None
+    let gone = sample_item("cask:gone", "1")
+    gone.component.attributes.insert(MISSING.clone(), "/Applications/Gone.app")
+    let items = [sample_item("brew:zstd", "1.6.0"), uncovered, outdated, vulnerable, critical, gone]
+    let p = plan(items, Map.new(), [], PlanOptions { max: 4 }, instant(NOW))
+    assert keys(p) == "npm:left-pad brew:ffmpeg brew:gitleaks cask:kitty" && p.deferred == 1
+    let only = plan(items, Map.new(), [], PlanOptions { only: ["brew:zstd"], max: 0 }, instant(NOW))
+    assert keys(only) == "brew:zstd" && only.deferred == 0
+}
+
+test "a verdict expires, sooner when it calls for action" {
+    let job = sample_job("brew:zstd", "1.6.0")
+    for row in [(Verdict.Watch, "2026-12-21T10:00:01Z", false), (.Watch, "2026-12-21T10:00:00Z", true), (.Clean, "2026-11-24T10:00:00Z", false), (.Clean, "2026-11-23T10:00:00Z", true), (.Unknown, "2026-12-16T10:00:00Z", true)] {
+        let reason = due_reason(job.item, .Some(sample_assessment(job, row.0, row.1)), job.fingerprint, instant(NOW))
+        assert reason.is_some() == row.2
+    }
+    assert due_reason(job.item, .Some(sample_assessment(job, .Watch, "2026-12-01T00:00:00Z")), job.fingerprint, instant(NOW)) == .Some("watch verdict expired (2d)")
+}
+
+test "what the analysis depends on changes the fingerprint" {
+    let job = sample_job("brew:zstd", "1.6.0")
+    assert fingerprint_of(job.item, job.tasks, "") == job.fingerprint && fingerprint_of(job.item, job.tasks, "es") != job.fingerprint
+    let described = job.item.clone()
+    described.component.description = .Some("new words")
+    assert fingerprint_of(described, job.tasks, "en") == job.fingerprint
+    let newer = job.item.clone()
+    newer.component.latest_version = .Some("1.7")
+    assert fingerprint_of(newer, job.tasks, "en") != job.fingerprint
+    let vulnerable = job.item.clone()
+    vulnerable.vulnerabilities = [sample_vuln("B", .Low), sample_vuln("A", .High)]
+    let reordered = job.item.clone()
+    reordered.vulnerabilities = [sample_vuln("A", .High), sample_vuln("B", .Low)]
+    assert fingerprint_of(vulnerable, job.tasks, "en") == fingerprint_of(reordered, job.tasks, "en")
+}
+
+test "an accepted vulnerability no longer counts" {
+    let item = sample_item("brew:libyaml", "0.2.5")
+    item.vulnerabilities = [Vulnerability { id: "OSV-1", aliases: ["CVE-1"], severity: .High, summary: "", provider: "osv" }]
+    let entry = AcceptEntry { component: "brew:libyaml", finding: "CVE-1", reason: "fuzzing only" }
+    assert effective_item(item, [entry.clone()]).vulnerabilities.is_empty()
+    entry.component = "brew:other"
+    assert effective_item(item, [entry]).vulnerabilities.len() == 1
+}
+
+priv fn due_now(item: InventoryItem, last: Assessment, language: str) -> Vec<Job> {
+    let latest: Map<str, Assessment> = Map.new()
+    latest.insert(last.component.clone(), last.clone())
+    plan([item.clone()], latest, [], PlanOptions { max: 10, language: language.clone() }, instant(NOW)).jobs
+}
+
+test "a new language and another installer make an assessment due" {
+    let job = sample_job("brew:zstd", "1.6.0")
+    let last = sample_assessment(job, .Clean, NOW)
+    assert due_now(job.item, last, "en").is_empty() && due_now(job.item, last, "es")[0].reason == "input changed"
+    // Installing a self-updating app again leaves the version it runs, not its installer.
+    let notes = sample_item("app:com.example.notes", "1.15.1")
+    notes.component.attributes.insert(INSTALLER_VERSION.clone(), "1.12.7")
+    let tasks = tasks_for(notes)
+    let before = Job { fingerprint: fingerprint_of(notes, tasks, "en"), item: notes, tasks, reason: "new", previous: .None }
+    let assessed = sample_assessment(before, .UpgradeOk, NOW)
+    assert due_now(before.item, assessed, "en").is_empty() && due_now(sample_item("app:com.example.notes", "1.15.1"), assessed, "en")[0].reason == "input changed"
+}
+
+test "what was upgraded is checked again before what nobody scans" {
+    let old = sample_job("app:com.example.docker", "4.100.1")
+    let upgraded = sample_item("app:com.example.docker", "4.102.0")
+    upgraded.coverage = .None
+    let unscanned = sample_item("app:com.example.notes", "1.0")
+    unscanned.coverage = .None
+    let latest: Map<str, Assessment> = Map.new()
+    latest.insert(old.item.key.clone(), sample_assessment(old, .UpgradeNow, NOW))
+    let p = plan([unscanned, upgraded], latest, [], PlanOptions { max: 1 }, instant(NOW))
+    assert keys(p) == "app:com.example.docker" && p.jobs[0].reason == "version changed from 4.100.1" && p.deferred == 1
+}
+
+test "what is gone is never analyzed, not even when asked for" {
+    let gone = sample_item("cask:electron", "43.3.0")
+    gone.component.attributes.insert(MISSING.clone(), "/Applications/Electron.app")
+    let p = plan([gone], Map.new(), [], PlanOptions { only: ["cask:electron"], force: true, max: 5 }, instant(NOW))
+    assert p.jobs.is_empty() && p.deferred == 0
+}
+
+test "each component gets the work it needs" {
+    let outdated = sample_item("brew:gitleaks", "8.30.1")
+    outdated.component.latest_version = .Some("8.31.0")
+    assert tasks_for(outdated) == [Task.AssessUpgrade, .ConfigAudit]
+    let uncovered = sample_item("cask:kitty", "0.51.1")
+    uncovered.coverage = .None
+    assert tasks_for(uncovered) == [Task.ResearchVulns, .ConfigAudit]
+    outdated.vulnerabilities = [sample_vuln("CVE-1", .High)]
+    assert tasks_for(outdated) == [Task.TriageVulns, .AssessUpgrade, .ConfigAudit]
+}

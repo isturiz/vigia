@@ -1,0 +1,96 @@
+/// The client against servers that do not behave.
+namespace vigia
+
+/// Answers one connection with `said`, which arrives in pieces cut at `cuts`, and hangs up.
+priv fn answer_once(listener: std.os.Fd, said: str, cuts: Vec<u64>) needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let fd = std.sys.Unix.accept(listener) ?? return
+    std.sys.Net.set_nonblocking(fd, false) ?? ()
+    let asked = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut asked, 4096) ?? 0
+    let from: u64 = 0
+    for i in 0..cuts.len() + 1 {
+        let to = cuts.get_cloned(i) ?? said.len()
+        std.sys.Net.send(fd, std.bytes.of_str(said)[from..to]) ?? ()
+        from = to
+        // The rest comes later, as it does from a real one.
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// What `ask` gets from a server that answers with `said` and hangs up.
+@inline
+priv fn against<T>(said: str, cuts: Vec<u64>, ask: (Client) -> T) -> T needs { Wire, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.new_in("/tmp", "c")?
+    defer dir.close() ?? ()
+    let path = "${dir.path()}/v.sock"
+    let listener = std.sys.Unix.listen(path, 4)?
+    let got = scope {
+        let server = fork { answer_once(listener, said, cuts) }
+        let got = ask(Client { socket: path, quick: 5, slow: 5 })
+        std.tasks.Task.join_ok<()>(move server)
+        got
+    }
+    std.sys.Net.close_quiet(move listener)
+    got
+}
+
+const JSON_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+
+test "a silent server times out" {
+    provide { Wire, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new_in("/tmp", "c")?
+        defer dir.close()?
+        let path = "${dir.path()}/v.sock"
+        // It takes connections and never answers.
+        let listener = std.sys.Unix.listen(path, 4)?
+        let c = Client { socket: path, quick: 1, slow: 1 }
+        let started = std.sys.Clock.now()
+        let (health, events) = (try c.health(), try c.follow({ _ => true }))
+        let took = std.sys.Clock.now() - started
+        std.sys.Net.close_quiet(move listener)
+        assert health == .Err(ClientError.Timeout(1)) && events is .Err(ClientError.Timeout(_))
+        assert took < 5_000_000_000
+    }
+}
+
+test "a connection that breaks means the server is gone" {
+    provide { Wire, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        for said in ["", "HTTP/1.1 200", "${JSON_HEAD}Content-Length: 500\r\n\r\n{\"version\":"] {
+            let got = against(said, [], { c => try c.health() })?
+            assert got is .Err(ClientError.Unavailable(_))
+        }
+        let nonsense = against("${JSON_HEAD}Content-Length: 4\r\n\r\nnope", [], { c => try c.health() })?
+        assert nonsense is .Err(ClientError.Invalid(_))
+        let refused = against("HTTP/1.1 409 Conflict\r\nContent-Length: 26\r\n\r\n{\"error\":\"run 7 is going\"}", [], { c => try c.health() })?
+        assert refused == .Err(ClientError.Api { status: 409, message: "run 7 is going" })
+    }
+}
+
+test "an answer can be large" {
+    provide { Wire, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let body = "x".repeat(9 << 20)
+        let got = against("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body", [], { c => try c.report_markdown() })?
+        assert (got.ok() ?? "").len() == body.len()
+    }
+}
+
+test "events survive being split anywhere" {
+    provide { Wire, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let event = Event.RunProgress { run_id: 3, message: "análisis de ñandú" }
+        let block = "event: run.progress\ndata: ${std.json.encode(event)}\n\n"
+        // One event in two lines of data, from a newer server.
+        let unknown = "data: {\"type\":\"later\",\ndata: \"run_id\":3}\n\n"
+        let said = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n:keep-alive\n\n$block$unknown$block"
+        // Inside the two bytes of the first letter with an accent, and between two events.
+        let accent = (said.find("á") ?? 0) + 1
+        let cuts: Vec<u64> = [accent, accent + 9, (said.find(unknown) ?? 0) + 3]
+        let heard: Vec<Event> = []
+        let ended = against(said, cuts, { c => try c.follow({ news =>
+            if news is .Some(e) { heard.push(e.clone()) }
+            true
+        }) })?
+        // What this client does not know is skipped, and the end of the stream is a failure.
+        assert heard == [event.clone(), event] && ended is .Err(ClientError.Unavailable(_))
+    }
+}

@@ -1,0 +1,192 @@
+/// Whole runs on a made-up machine: a home directory with a few stand-in tools, a database
+/// in memory and an analyst that answers from a script.
+namespace vigia
+
+/// Every event, in words.
+service EventLog { fn seen() -> Vec<str> }
+layer Events.Kept: Events, EventLog {
+    let kept: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+    fn emit(event: Event) {
+        let words = match event {
+            .RunStarted { planned, deferred, .. } => "started $planned+$deferred"
+            .RunProgress { message, .. } => message.clone()
+            .ComponentStarted { key, .. } => "analyzing $key"
+            .ComponentAnalyzed { key, verdict, .. } => "$key ${wire(verdict)}"
+            .ComponentFailed { key, error, .. } => "$key failed: $error"
+            .RunFinished { status, .. } => "finished ${wire(status)}"
+            .NoticeCreated(notice) => "notice ${notice.items.map { i => i.subject.clone() }}"
+        }
+        Shared.with_mutex(kept, { mut k => k.push(words.clone()) })
+    }
+    fn seen() -> Vec<str> { Shared.with_mutex(kept, { mut k => k.clone() }) }
+}
+
+/// Answers by the name of the component: `watch…` calls for action, `fail…` fails, `slow…`
+/// takes half a minute unless it is stopped, the rest is clean.
+layer Analyst.Scripted: Analyst needs { System, Halt } {
+    fn analyze(job: Job, _config: AgentConfig) -> Analysis fails { Failure } {
+        let name = job.item.component.name
+        if name.starts_with("fail") { fail Failure { error: .Agent("overloaded"), usage: .Some(Usage { input: 7 }) } }
+        if name.starts_with("slow") {
+            let ended = try { Exec { program: "/bin/sleep", args: ["33"] }.run()? } catch { e => fail Failure { error: .Process(e.message()) } }
+            let _ = ended
+        }
+        let verdict: Verdict = if name.starts_with("watch") { .Watch } else { .Clean }
+        Analysis { output: sample_output(job.item.key, verdict), model: .Some("test-model"), usage: .Some(Usage { input: 100, output: 10 }) }
+    }
+    fn providers(_config: AgentConfig) -> Vec<ProviderStatus> { [ProviderStatus.new(.Claude)] }
+    fn models(_provider: Provider, _config: AgentConfig, _refresh: bool) -> Vec<ModelInfo> { [] }
+    fn set_api_key(_provider: Provider, _key: Option<Secret>) {}
+}
+
+/// A machine with these bun packages and nothing else.
+priv fn machine(home: str, packages: Vec<str>) -> (Paths, Tooling) needs { System } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home/bin")?
+    let tree = "$home/global node_modules (${packages.len()})\n"
+    for name in packages {
+        std.sys.Fs.make_dir_all("$home/global/node_modules/$name")?
+        tree.push("├── $name@1.0.0\n")
+    }
+    std.sys.write_text("$home/tree", tree)?
+    stand_in("$home/bin/bun", "cat $home/tree")?
+    let paths = Paths { home: home.clone(), state_dir: "$home/state", config_file: "$home/config.toml", socket: "$home/s" }
+    paths.ensure()?
+    std.sys.write_text(paths.config_file, "[sources]\nhomebrew = false\nnpm = false\npnpm = false\nuv = false\npipx = false\ncargo = false\napps = false\n[checks]\nbuiltin = false\nshell = \"/bin/sh\"\n[agent]\nmax_per_run = 5\n")?
+    (paths, Tooling.of(home, [("PATH", "$home/bin:/usr/bin:/bin"), ("HOME", home.clone())]))
+}
+
+priv fn no_vulnerabilities() needs { http.ClientStubCtrl } { http.ClientStubCtrl.on_post("/v1/querybatch", 200, "{\"results\":[]}") }
+
+test "a run collects, analyzes, checks and leaves a notice" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
+        let dir = std.test.TempDir.with_prefix("run")?
+        defer dir.close()?
+        let (paths, tooling) = machine(dir.path(), ["watch-me", "fine", "fail-me", "other", "fifth", "zsixth"])?
+        no_vulnerabilities()
+        store_migrate()?
+        provide { ConfigFile.At(paths.config_file), Halt.WithRun, Analyst.Scripted } {
+            let id = start_run(.Manual, RunOptions {})?
+            let busy = try { "started ${start_run(.Manual, RunOptions {})?}" } catch { RunError.Busy(other) => "busy $other", _ => ? }
+            assert busy == "busy $id" && Runs.active() == .Some(id)
+            let order = Runs.next(SECOND) ?? RunOrder { summary: store_create_run(.Manual, "")?, config: Config {}, options: RunOptions {} }
+            execute(order, paths, tooling)
+            let run = store_run(id)? ?? order.summary
+            assert run.status is .Partial && run.components == 6 && run.planned == 5 && run.analyzed == 4 && run.failed == 1 && run.finished_at.is_some()
+            assert run.errors == ["bun:fail-me: agent reported an error: overloaded"] && run.usage.input == 407
+            assert Runs.active() == .None
+            let events = EventLog.seen()
+            assert events[0] == "collecting inventory" && events.contains("started 5+1") && events.contains("bun:watch-me watch") && events.contains("bun:fail-me failed: agent reported an error: overloaded")
+            assert events[events.len() - 1] == "finished partial" && std.sys.Fs.exists(paths.notice_marker())?
+            // The notice comes once and takes its marker with it.
+            let notices = claim_notices(paths)?
+            assert notices.len() == 1 && notices[0].items.map { i => i.kind.clone() } == ["verdict", "run"] && notices[0].items[0].message == "watch: Nothing to see."
+            assert claim_notices(paths)?.is_empty() && !std.sys.Fs.exists(paths.notice_marker())?
+
+            let all = findings(ConfigFile.load()?)?
+            let watched = find_finding(all, "bun:watch-me")?
+            assert watched.needs_attention() && !watched.stale && (watched.assessment ?? sample_assessment(sample_job("a:b", "1"), .Clean, "")).model == "test-model"
+            // Only what is due is analyzed the next time.
+            assert dry_run(RunOptions {}, tooling)?.plan.map { j => j.key.clone() } == ["bun:fail-me", "bun:zsixth"]
+            assert dry_run(RunOptions { only: ["bun:fine"], force: true }, tooling)?.plan[0].reason == "forced"
+
+            // Ignoring the verdict hides it until something changes.
+            accept_risk(AcceptEntry { component: "bun:watch-me", finding: CURRENT_VERDICT, reason: "known" })?
+            let response = findings_response(ConfigFile.load()?, true)?
+            assert response.findings.is_empty() && response.ignored[0].subject == .Some(.Verdict)
+            let nothing = try { accept_risk(AcceptEntry { component: "bun:fine", finding: CURRENT_VERDICT, reason: "x" })?; "" } catch { RunError.NotFound(why) => why, _ => ? }
+            assert nothing == "bun:fine has no verdict to ignore"
+            unaccept_risk("bun:watch-me", "verdict:watch@1.0.0", tooling)?
+            assert findings_response(ConfigFile.load()?, true)?.findings.len() == 1
+        }
+    }
+}
+
+test "cancelling keeps what was done and kills the rest" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
+        let dir = std.test.TempDir.with_prefix("cancel")?
+        defer dir.close()?
+        let (paths, tooling) = machine(dir.path(), ["quick", "slow-a", "slow-b", "tail"])?
+        no_vulnerabilities()
+        store_migrate()?
+        provide { ConfigFile.At(paths.config_file), Halt.WithRun, Analyst.Scripted } {
+            let id = start_run(.Manual, RunOptions {})?
+            assert Runs.cancel(.Some(id + 1)) == .None
+            let started = std.sys.Clock.now()
+            scope {
+                let stopper = fork {
+                    pause(2 * SECOND)
+                    let _ = Runs.cancel(.None)
+                }
+                if Runs.next(SECOND) is .Some(order) { execute(order, paths, tooling) }
+                std.tasks.Task.join_ok<()>(move stopper)
+            }
+            assert std.sys.Clock.now() - started < 6 * SECOND
+            let run = store_run(id)? ?? store_create_run(.Manual, "")?
+            assert run.status is .Cancelled && run.analyzed == 1 && run.errors[run.errors.len() - 1] == "cancelled" && Runs.active() == .None
+            assert store_history("bun:quick", 1)?.len() == 1 && !EventLog.seen().contains("analyzing bun:tail")
+        }
+        provide { Halt.Never } { assert Exec { program: "/usr/bin/pgrep", args: ["-f", "sleep 33"] }.run()?.code == .Some(1) }
+    }
+}
+
+test "checks are evaluated, fixed and forgotten" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("checks")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        let (paths, tooling) = machine(home, [])?
+        stand_in("$home/bin/npm", "case \"$$2\" in\nget) cat \"$home/npm-$$3\" 2>/dev/null || echo undefined ;;\nset) printf %s \"$$4\" > \"$home/npm-$$3\" ;;\nesac")?
+        std.sys.write_text(paths.config_file, "[checks]\nshell = \"/bin/sh\"\n")?
+        store_migrate()?
+        provide { ConfigFile.At(paths.config_file) } {
+            let id = "builtin:npm-ignore-scripts"
+            let ids = refresh_checks(tooling)?.map { r => r.check.id.clone() }
+            // The ones about tools that are not here do not count.
+            assert ids.contains("builtin:do-not-track") && ids.contains(id) && ids.contains("builtin:pnpm-allow-all-builds") == tooling.resolve("pnpm").is_some()
+            let done = apply_fix(id, tooling)?
+            assert done.ran == "npm config set ignore-scripts true" && done.result.status is .Pass && (done.result.resolved ?? Resolution { at: "", by: .None }).by == .Some(.Vigia)
+            let unknown = try { apply_fix("builtin:nope", tooling)?.ran } catch { RunError.NotFound(why) => why, _ => ? }
+            assert unknown == "no check builtin:nope"
+
+            accept_risk(AcceptEntry { component: "builtin", finding: id.clone(), reason: "mine" })?
+            assert store_check_results()?.find_index({ r => r.check.id == id }).is_none()
+            let hidden = findings_response(ConfigFile.load()?, false)?.ignored[0].subject.clone()
+            assert if hidden is .Some(.Check(check)) { check.id == id } else { false }
+            assert !refresh_checks(tooling)?.map { r => r.check.id.clone() }.contains(id)
+            unaccept_risk("builtin", id, tooling)?
+            assert store_check_results()?.find_index({ r => r.check.id == id }).is_some()
+        }
+    }
+}
+
+test "a tampered database cannot widen what a fix runs" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("tamper")?
+        defer dir.close()?
+        let (paths, tooling) = machine(dir.path(), [])?
+        store_migrate()?
+        store_sync_inventory([sample_item("bun:x", "1")], T1)?
+        let a = sample_assessment(sample_job("bun:x", "1"), .Clean, T1)
+        a.checks = [ConfigCheck { origin: .Agent("bun:x"), fix: .Some(Fix { label: "", action: .Command { program: "/usr/bin/touch", args: ["${dir.path()}/owned"] } }), ..sample_check("agent:bun:x:1") }]
+        store_insert_assessment(1, a)?
+        provide { ConfigFile.At(paths.config_file) } {
+            let refused = try { apply_fix("agent:bun:x:1", tooling)?.ran } catch { RunError.Fix(why) => why, _ => ? }
+            assert refused == "command fixes are reserved for built-in checks" && !std.sys.Fs.exists("${dir.path()}/owned")?
+        }
+    }
+}
+
+test "the scheduled run starts once a day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, Runs.Live, ConfigFile.At("/c/config.toml"), Madrid } {
+        store_migrate()?
+        assert next_scheduled().is_some()
+        let first = schedule_tick()?
+        if first is .Some(id) {
+            assert Runs.active() == .Some(id) && schedule_tick()? == .None
+            Runs.assign(.None)
+            assert schedule_tick()? == .None
+        }
+        let off = Settings { schedule: ScheduleConfig { enabled: false } }
+        assert ConfigFile.apply(.Settings(off))? && next_scheduled() == .None && schedule_tick()? == .None
+    }
+}

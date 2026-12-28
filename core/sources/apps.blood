@@ -1,0 +1,148 @@
+/// macOS application bundles (`app:<bundle id>`), and what an app really runs.
+///
+/// An app can download newer code into its own data directory and run that instead of the
+/// code it was installed with. Its `Info.plist`, and the package manager that installed it,
+/// keep the installer's version, so vulnerabilities fixed long ago would be reported as
+/// open. The component takes the version that runs; the installer's is kept apart, because
+/// what ships only with the installer (Electron) stays that old.
+///
+/// An app that replaces its whole bundle to update itself leaves only the package manager's
+/// record behind: there the bundle says what is installed.
+namespace vigia
+
+/// The apps in `dirs`, except the ones in `skip`.
+pub fn collect_apps(dirs: Vec<str>, include_apple: bool, skip: Vec<str>) -> Vec<Component> needs { std.sys.Fs, std.Log } {
+    let found: Vec<Component> = []
+    for dir in dirs {
+        for entry in std.sys.Fs.list(dir) ?? [] {
+            let path = std.path.join(dir, entry.name)
+            if !entry.name.ends_with(".app") || skip.contains(path) { continue }
+            match read_bundle(path) {
+                .Some(app) => if include_apple || !app.name.starts_with("com.apple.") { found.push(app) }
+                .None => std.Log.debug("unreadable app bundle: $path")
+            }
+        }
+    }
+    found
+}
+
+/// The last part of a path.
+pub fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn read_bundle(path: str) -> Option<Component> needs { std.sys.Fs } {
+    let contents = std.path.join(path, "Contents")
+    let info = (try read_plist(std.path.join(contents, "Info.plist"))).ok()?
+    let bundle_id = json_str(info, "/CFBundleIdentifier")?
+    let build = json_str(info, "/CFBundleVersion")
+    let short = json_str(info, "/CFBundleShortVersionString")
+    let version = (if short.is_some() { short } else { build.clone() })?
+    let c = new_component("app", bundle_id, version, .MacosApp)
+    c.description = json_str(info, "/CFBundleDisplayName")
+    if c.description.is_none() { c.description = json_str(info, "/CFBundleName") }
+    if c.description.is_none() { c.description = .Some(file_name(path).strip_suffix(".app") ?? "") }
+    c.location = .Some(path.clone())
+    if build is .Some(b) { if b != version { set_attribute(mut c, "build", b) } }
+    if std.sys.Fs.exists(std.path.join(contents, "_MASReceipt")) ?? false { set_attribute(mut c, "distribution", "app-store") }
+    let sparkle = std.sys.Fs.exists(std.path.join(contents, "Frameworks/Sparkle.framework")) ?? false
+    if sparkle || info.get_view("SUFeedURL").is_some() { set_attribute(mut c, "updater", "sparkle") }
+    .Some(c)
+}
+
+/// An app that runs code it downloaded itself, kept as `<prefix><version><suffix>` files in
+/// a directory under the home directory.
+struct SelfUpdating {
+    bundle_id: str
+    dir: str
+    prefix: str
+    suffix: str
+}
+
+/// Each entry follows what the app's own launcher does: it loads the newest package when it
+/// is newer than the bundle. Apps that replace their whole bundle to update (Sparkle,
+/// Squirrel) do not belong here.
+const SELF_UPDATING: [SelfUpdating; 1] = [SelfUpdating {
+    bundle_id: "md.obsidian", dir: "Library/Application Support/obsidian", prefix: "obsidian-", suffix: ".asar",
+}]
+
+priv fn plist_text(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    json_str((try read_plist(path)).ok()?, "/$key")
+}
+
+/// Completes a component installed as an app bundle with what its bundle and its own
+/// updates say. Anything else is left as it is.
+pub fn inspect_bundle(mut c: Component, home: str) needs { std.sys.Fs, std.Log } {
+    let location = c.location.clone() ?? ""
+    if !location.ends_with(".app") { return }
+    let contents = std.path.join(location, "Contents")
+    if plist_text(std.path.join(contents, "Frameworks/Electron Framework.framework/Resources/Info.plist"), "CFBundleVersion") is .Some(v) {
+        set_attribute(mut c, ELECTRON, v)
+    }
+    let info = std.path.join(contents, "Info.plist")
+    let .Some(bundle) = plist_text(info, "CFBundleShortVersionString") else { return }
+    if c.source == "cask" && updated_itself(c, bundle) {
+        let recorded = c.version.clone()
+        c.version = bundle.clone()
+        set_attribute(mut c, RECORDED_VERSION, recorded)
+    }
+    let id = plist_text(info, "CFBundleIdentifier") ?? ""
+    for app in SELF_UPDATING { if app.bundle_id == id { read_running(mut c, app, bundle, home) } }
+    if c.latest_version is .Some(latest) {
+        // Neither names a release: nothing says the offer is newer.
+        if !is_later(cask_release(latest), release(c.version)) { c.latest_version = .None }
+    }
+}
+
+/// Whether the installed bundle is a later release than the one its cask recorded. Some
+/// casks number releases their own way, so the bundle's version must look like the cask's:
+/// as many parts, and within or at the major release Homebrew offers.
+priv fn updated_itself(cask: Component, bundle: str) -> bool {
+    let .Some(recorded) = cask_release(cask.version) else { return false }
+    let .Some(offered) = cask_release(cask.latest_version ?? cask.version) else { return false }
+    let .Some(now) = release(bundle) else { return false }
+    now.len() == recorded.len() && now > recorded && (now <= offered || now[0] == offered[0])
+}
+
+/// The release a cask version names: some add a build after a comma.
+priv fn cask_release(version: str) -> Option<Vec<u64>> { release(version.split(",")[0]) }
+
+/// The numbers of a dotted version, which compare in release order.
+pub fn release(version: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in version.split(".") { out.push(std.num.parse_u64(part) ?? return .None) }
+    .Some(out)
+}
+
+/// Whether `a` comes after `b`. Something that names no release comes before all that do.
+priv fn is_later(a: Option<Vec<u64>>, b: Option<Vec<u64>>) -> bool {
+    let .Some(first) = a else { return false }
+    if b is .Some(second) { first > second } else { true }
+}
+
+/// Takes the version a self-updating app runs, given its installer's.
+priv fn read_running(mut c: Component, app: SelfUpdating, installer: str, home: str) needs { std.sys.Fs, std.Log } {
+    let newest: Option<str> = .None
+    let names = try { std.sys.Fs.list(std.path.join(home, app.dir))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        // macOS privacy protection may keep the service out of the app's data. The
+        // installer's version is then a lower bound, and must not pass for a fact.
+        std.sys.IoError { kind, .. } => {
+            std.Log.warn("cannot read which version ${app.bundle_id} runs: ${describe(kind)}")
+            set_attribute(mut c, RUNNING_VERSION, "unknown")
+            return
+        }
+    }
+    for entry in names {
+        if !(entry.kind is .File) { continue }
+        let version = (entry.name.strip_prefix(app.prefix) ?? continue).strip_suffix(app.suffix) ?? continue
+        if is_later(release(version), release(newest ?? "")) { newest = .Some(version) }
+    }
+    if newest is .Some(running) {
+        if is_later(release(running), release(installer)) {
+            set_attribute(mut c, INSTALLER_VERSION, installer)
+            c.version = running.clone()
+        }
+    }
+}

@@ -1,0 +1,292 @@
+/// Property lists, XML and binary, as JSON values. Dates and data, which JSON does not
+/// have, become text.
+namespace vigia
+
+/// Why a property list could not be read.
+@derive(Eq, Show)
+pub struct PlistError { pub message: str }
+
+priv fn bad(message: str) -> PlistError { PlistError { message: message.clone() } }
+
+/// Deeper than any real property list; a hostile one stops here.
+priv const MAX_DEPTH: u64 = 64
+/// How many values one document may expand to: a binary list can name the same object many
+/// times over.
+priv const MAX_VALUES: u64 = 200_000
+
+pub fn parse_plist(bytes: [u8]) -> std.json.Value fails { PlistError } {
+    if bytes.starts_with("bplist00") { return parse_binary(bytes)? }
+    parse_xml(bytes)?
+}
+
+/// The property list at `path`.
+pub fn read_plist(path: str) -> std.json.Value needs { std.sys.Fs } fails { PlistError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail bad(describe(kind)) }
+    parse_plist(bytes)?
+}
+
+struct Binary {
+    bytes: Vec<u8>
+    offsets: u64
+    offset_size: u64
+    ref_size: u64
+    objects: u64
+    /// Values still allowed.
+    left: u64
+}
+
+priv fn parse_binary(bytes: [u8]) -> std.json.Value fails { PlistError } {
+    if bytes.len() < 40 { fail bad("truncated property list") }
+    let trailer = bytes.len() - 32
+    let b = Binary {
+        bytes: bytes.to_vec(), offset_size: bytes[trailer + 6].to_u64(), ref_size: bytes[trailer + 7].to_u64(),
+        objects: 0, offsets: 0, left: MAX_VALUES,
+    }
+    b.objects = b.number(trailer + 8, 8)?
+    let top = b.number(trailer + 16, 8)?
+    b.offsets = b.number(trailer + 24, 8)?
+    if b.objects > bytes.len() || b.offsets > bytes.len() { fail bad("malformed property list") }
+    b.object(top, 0)?
+}
+
+/// A big-endian integer of `size` bytes.
+priv fn Binary.number(b: Binary, at: u64, size: u64) -> u64 fails { PlistError } {
+    if size == 0 || size > 8 || at > b.bytes.len() || b.bytes.len() - at < size { fail bad("malformed property list") }
+    let out: u64 = 0
+    for i in at..at + size { out = (out << 8) | b.bytes[i].to_u64() }
+    out
+}
+
+priv fn Binary.slice(b: Binary, at: u64, len: u64) -> [u8] from { b } fails { PlistError } {
+    if at > b.bytes.len() || len > b.bytes.len() - at { fail bad("malformed property list") }
+    b.bytes.view_of()[at..at + len]
+}
+
+priv fn Binary.object(mut b: Binary, index: u64, depth: u64) -> std.json.Value fails { PlistError } {
+    if depth > MAX_DEPTH || b.left == 0 || index >= b.objects { fail bad("malformed property list") }
+    b.left -= 1
+    let at = b.number(b.offsets + index * b.offset_size, b.offset_size)?
+    let marker = b.number(at, 1)?
+    let kind = marker >> 4
+    let count = marker & 15
+    let body = at + 1
+    match kind {
+        0 => return match count { 8 => .Bool(false), 9 => .Bool(true), _ => .Null }
+        1 => {
+            // 128-bit integers only hold what fits in 64 bits here.
+            let size: u64 = 1 << count
+            let from = if size > 8 { body + size - 8 } else { body }
+            let raw = b.number(from, if size > 8 { 8 } else { size })?
+            // Only eight-byte integers have a sign.
+            return if size >= 8 { std.json.Value.from_i64(raw.to_i64()) } else { std.json.Value.from_u64(raw) }
+        }
+        2 => {
+            let raw = b.number(body, 1 << count)?
+            return std.json.Value.from_f64(if count == 2 { std.f32.from_bits(raw.to_u32()).to_f64() } else { std.f64.from_bits(raw) })
+        }
+        3 => {
+            // Seconds since 2001-01-01.
+            let seconds = std.f64.from_bits(b.number(body, 8)?)
+            let ns = (seconds.to_i64() + 978_307_200).checked_mul(1_000_000_000) ?? 0
+            return .Str(std.time.format_rfc3339(std.time.Timestamp { ns }))
+        }
+        8 => return std.json.Value.from_u64(b.number(body, count + 1)?)
+        _ => {}
+    }
+    if count == 15 {
+        // The real count follows as an integer object.
+        let size: u64 = 1 << (b.number(body, 1)? & 15)
+        count = b.number(body + 1, size)?
+        body += 1 + size
+    }
+    if count > b.bytes.len() { fail bad("malformed property list") }
+    match kind {
+        4 => .Str(std.enc.base64_str(b.slice(body, count)?, .Standard))
+        5 => .Str(std.text.from_utf8_lossy(b.slice(body, count)?))
+        6 => {
+            let raw = b.slice(body, count * 2)?
+            let units: Vec<u16> = []
+            for i in 0..count { units.push((raw[i * 2].to_u16() << 8) | raw[i * 2 + 1].to_u16()) }
+            .Str(std.utf16.utf16_to_utf8_lossy(units))
+        }
+        10 | 12 => {
+            let items: Vec<std.json.Value> = []
+            for i in 0..count { items.push(b.object(b.number(body + i * b.ref_size, b.ref_size)?, depth + 1)?) }
+            json_list(move items)
+        }
+        13 => {
+            let out = std.json.object()
+            for i in 0..count {
+                let key = b.object(b.number(body + i * b.ref_size, b.ref_size)?, depth + 1)?
+                let value = b.object(b.number(body + (count + i) * b.ref_size, b.ref_size)?, depth + 1)?
+                out.push(key.as_str() ?? "", value)
+            }
+            out.finish()
+        }
+        _ => fail bad("unknown object in property list")
+    }
+}
+
+/// The elements of an XML property list: names in `<>`, text as it is.
+priv struct Xml {
+    scanner: xml.Scanner
+}
+
+priv enum Piece {
+    Open(str)
+    /// `<true/>`, `<array/>`…
+    Whole(str)
+    Close
+    Text(str)
+    End
+}
+
+priv fn Xml.next(mut x: Xml) -> Piece fails { PlistError } {
+    loop {
+        let step = try { x.scanner.next()? } catch { _ => fail bad("malformed XML") }
+        let .Token(token) = step else { return .End }
+        let buffer = x.scanner.buffer()
+        match token.kind {
+            .StartTag => return .Open(std.text.from_utf8_lossy(token.local(buffer)))
+            .EmptyTag => return .Whole(std.text.from_utf8_lossy(token.local(buffer)))
+            .EndTag => return .Close
+            .Text => return .Text(xml.decode(token.content(buffer)))
+            .Cdata => return .Text(std.text.from_utf8_lossy(token.content(buffer)))
+            _ => {}
+        }
+    }
+}
+
+priv fn parse_xml(bytes: [u8]) -> std.json.Value fails { PlistError } {
+    let x = Xml { scanner: xml.Scanner.new() }
+    x.scanner.push(bytes)
+    x.scanner.finish()
+    loop {
+        match x.next()? {
+            .Open(name) => if name != "plist" { return x.element(name, 0)? }
+            .Whole(name) => return x.whole(name)?
+            .End => fail bad("not a property list")
+            _ => {}
+        }
+    }
+}
+
+priv fn Xml.whole(_x: Xml, name: str) -> std.json.Value fails { PlistError } {
+    match name {
+        "true" => .Bool(true)
+        "false" => .Bool(false)
+        "array" => json_list([])
+        "dict" => std.json.object().finish()
+        "string" | "data" => .Str("")
+        _ => fail bad("unexpected <$name/>")
+    }
+}
+
+/// The text up to the end of the element that was just opened.
+priv fn Xml.text(mut x: Xml) -> str fails { PlistError } {
+    let out = ""
+    loop {
+        match x.next()? {
+            .Text(more) => out.push(more)
+            .Close => return out
+            _ => fail bad("unexpected element in a value")
+        }
+    }
+}
+
+priv fn Xml.element(mut x: Xml, name: str, depth: u64) -> std.json.Value fails { PlistError } {
+    if depth > MAX_DEPTH { fail bad("nested too deep") }
+    match name {
+        "string" => .Str(x.text()?)
+        "date" => .Str(x.text()?.trim())
+        "data" => .Str(x.text()?.replace("\n", "").replace("\t", "").replace(" ", ""))
+        "integer" => {
+            let text = x.text()?
+            std.json.Value.from_i64(std.num.parse_i64(text.trim()) ?? fail bad("bad integer"))
+        }
+        "real" => {
+            let text = x.text()?
+            std.json.Value.from_f64(std.num.parse_f64(text.trim()) ?? fail bad("bad number"))
+        }
+        "true" | "false" => {
+            let _ = x.text()?
+            .Bool(name == "true")
+        }
+        "array" => {
+            let items: Vec<std.json.Value> = []
+            loop {
+                match x.next()? {
+                    .Open(inner) => items.push(x.element(inner, depth + 1)?)
+                    .Whole(inner) => items.push(x.whole(inner)?)
+                    .Close => return json_list(move items)
+                    .Text(_) => {}
+                    .End => fail bad("unfinished array")
+                }
+            }
+        }
+        "dict" => {
+            let out = std.json.object()
+            let key: Option<str> = .None
+            loop {
+                match x.next()? {
+                    .Open(inner) => {
+                        if inner == "key" {
+                            key = .Some(x.text()?)
+                            continue
+                        }
+                        let .Some(named) = key else { fail bad("a value without its key") }
+                        out.push(named, x.element(inner, depth + 1)?)
+                        key = .None
+                    }
+                    .Whole(inner) => {
+                        let .Some(named) = key else { fail bad("a value without its key") }
+                        out.push(named, x.whole(inner)?)
+                        key = .None
+                    }
+                    .Close => return out.finish()
+                    .Text(_) => {}
+                    .End => fail bad("unfinished dictionary")
+                }
+            }
+        }
+        _ => fail bad("unknown element <$name>")
+    }
+}
+
+/// `value` as an XML property list. Text, booleans, integers, lists and objects.
+pub fn plist_xml(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n")
+    write_xml(value, 0, mut out)
+    out.push_str("</plist>\n")
+    out.to_str() ?? ""
+}
+
+priv fn write_xml(value: std.json.Value, depth: u64, mut out: std.bytes.Bytes) {
+    let indent = std.text.repeat("\t", depth)
+    match value {
+        .Null => {}
+        .Bool(b) => out.push_str(if b { "$indent<true/>\n" } else { "$indent<false/>\n" })
+        .Number(_) => out.push_str("$indent<integer>${value.encode()}</integer>\n")
+        .Str(text) => {
+            out.push_str("$indent<string>")
+            xml.escape_text(mut out, text)
+            out.push_str("</string>\n")
+        }
+        .List(items) => {
+            out.push_str("$indent<array>\n")
+            for i in 0..items.len() { write_xml(items[i], depth + 1, mut out) }
+            out.push_str("$indent</array>\n")
+        }
+        .Object { keys, values } => {
+            out.push_str("$indent<dict>\n")
+            for i in 0..keys.len() {
+                out.push_str("$indent\t<key>")
+                xml.escape_text(mut out, keys[i])
+                out.push_str("</key>\n")
+                write_xml(values[i], depth + 1, mut out)
+            }
+            out.push_str("$indent</dict>\n")
+        }
+    }
+}

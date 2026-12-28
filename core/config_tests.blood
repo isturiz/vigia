@@ -1,0 +1,104 @@
+namespace vigia
+
+const FILE: str = "/u/.config/vigia/config.toml"
+
+priv fn text_now() -> str needs { std.sys.Fs } { std.sys.Fs.read_text(FILE) ?? "" }
+
+priv fn refused(change: ConfigChange) -> str needs { ConfigFile } {
+    try { let _ = ConfigFile.apply(change)?; "accepted" } catch { ConfigError { message } => message }
+}
+
+test "a missing file means defaults" {
+    provide { std.sys.MemFs, ConfigFile.At(FILE) } {
+        assert ConfigFile.load()? == Config {}
+        assert Config {}.sources.app_dirs.len() == 2
+    }
+}
+
+test "unknown keys and bad values are refused with their name" {
+    for pair in [("[agent]\nmodle = \"opus\"\n", "modle"), ("[schedule]\ntime = \"25:00\"\n", "HH:MM"), ("[agent]\nconcurrency = 0\n", "concurrency"), ("[agent\n", "line 1"), ("[agent]\nmodel = \"a b\"\n", "without spaces")] {
+        let message = try { let _ = Config.parse(pair.0, "c.toml")?; "" } catch { ConfigError { message } => message }
+        assert message.contains(pair.1)
+    }
+}
+
+test "changing settings keeps comments and leaves defaults out" {
+    provide { std.sys.MemFs, ConfigFile.At(FILE) } {
+        std.sys.Fs.make_dir_all("/u/.config/vigia")?
+        std.sys.write_text(FILE, "# mine\n[agent]\nmodel = \"opus\" # the best\n\n[[watch]]\nname = \"x\"\ncommand = [\"x\"]\n")?
+        let settings = ConfigFile.load()?.settings()
+        settings.agent.model = "sonnet"
+        settings.agent.language = "es"
+        settings.agent.effort = .Some("high")
+        settings.schedule.time = "07:15"
+        assert ConfigFile.apply(.Settings(settings.clone()))?
+        let text = text_now()
+        assert text.contains("# mine") && text.contains("# the best") && text.contains("model = \"sonnet\"")
+        assert !text.contains("max_per_run")
+        let config = ConfigFile.load()?
+        assert config.settings() == settings && config.watch.len() == 1
+
+        // The effort belongs to the model, so it goes away with the provider.
+        settings.agent.provider = .Opencode
+        assert refused(.Settings(settings.clone())).contains("provider/model")
+        settings.agent.use_provider(.Opencode, .Some("openai/gpt-6.2-sol"))
+        assert ConfigFile.apply(.Settings(settings.clone()))?
+        assert !text_now().contains("effort") && ConfigFile.load()?.agent == settings.agent
+        // Going back to a default writes it, because the file has the key.
+        settings.agent.use_provider(.Claude, .None)
+        assert ConfigFile.apply(.Settings(settings.clone()))?
+        assert ConfigFile.load()?.agent == settings.agent
+    }
+}
+
+test "watch and accept entries come and go, comments stay" {
+    provide { std.sys.MemFs, ConfigFile.At(FILE) } {
+        std.sys.Fs.make_dir_all("/u/.config/vigia")?
+        std.sys.write_text(FILE, "# my settings\n[agent]\nmodel = \"opus\" # keep")?
+        let neovim = WatchEntry { name: "neovim", command: ["nvim", "--version"], regex: .Some(r"NVIM v(\S+)"), repository: .Some("https://github.com/neovim/neovim") }
+        let quoted = WatchEntry { name: "odd", command: ["say", "a \"quoted\" \\ 'thing'"] }
+        assert ConfigFile.apply(.AddWatch(neovim.clone()))? && ConfigFile.apply(.AddWatch(quoted.clone()))?
+        assert refused(.AddWatch(neovim.clone())).contains("already exists")
+        assert refused(.AddWatch(WatchEntry { name: "two words", command: ["x"] })).contains("non-empty word")
+        assert refused(.AddWatch(WatchEntry { name: "x", command: ["x"], regex: .Some("(") })).contains("invalid regex")
+        assert ConfigFile.apply(.AddAccept(AcceptEntry { component: "brew:libyaml", finding: "OSV-1", reason: "fuzzing only" }))?
+        assert ConfigFile.load()?.watch == [neovim.clone(), quoted.clone()]
+        assert ConfigFile.apply(.RemoveWatch("neovim"))? && !ConfigFile.apply(.RemoveWatch("neovim"))?
+        assert ConfigFile.load()?.watch == [quoted.clone()] && ConfigFile.load()?.accept.len() == 1
+        assert ConfigFile.apply(.RemoveAccept { component: "brew:libyaml", finding: "OSV-1" })?
+        assert !ConfigFile.apply(.RemoveAccept { component: "brew:libyaml", finding: "OSV-1" })?
+        assert ConfigFile.apply(.RemoveWatch("odd"))?
+        assert ConfigFile.load()? == Config {}
+        assert text_now().contains("# my settings") && text_now().contains("# keep")
+    }
+}
+
+test "an ignored verdict replaces the previous one" {
+    provide { std.sys.MemFs, ConfigFile.At(FILE) } {
+        let cve = AcceptEntry { component: "brew:ffmpeg", finding: "CVE-1", reason: "why" }
+        let other = AcceptEntry { component: "brew:x", finding: "verdict:hold@1", reason: "why" }
+        let first = AcceptEntry { component: "brew:ffmpeg", finding: "verdict:watch@9.1", reason: "why", known: ["CVE-2"] }
+        let latest = AcceptEntry { component: "brew:ffmpeg", finding: "verdict:watch@9.2", reason: "why", known: ["CVE-2", "CVE-3"] }
+        for e in [cve.clone(), other.clone(), first, latest.clone()] { assert ConfigFile.apply(.AddAccept(e.clone()))? }
+        assert ConfigFile.load()?.accept == [cve, other, latest]
+        assert refused(.AddAccept(AcceptEntry { component: "a", finding: "b", reason: " " })).contains("needs a reason")
+    }
+}
+
+test "a real file keeps its mode, its symlink and every concurrent edit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        let real = "${dir.path()}/dotfile.toml"
+        let link = "${dir.path()}/config.toml"
+        std.sys.write_text(real, "# mine\n")?
+        set_mode(real, 0o600)?
+        std.sys.Fs.symlink(real, link)?
+        provide { ConfigFile.At(link) } {
+            let done = std.tasks.par_map<u64, bool>([0, 1, 2, 3, 4, 5, 6, 7], { i => ConfigFile.apply(.AddWatch(WatchEntry { name: "tool$i", command: ["tool"] })) ?? false })
+            assert !done.contains(false) && ConfigFile.load()?.watch.len() == 8
+        }
+        assert std.sys.Fs.stat(link)?.kind == .Symlink && std.sys.Fs.stat(real)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.read_text(real)?.starts_with("# mine") && std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}

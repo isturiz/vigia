@@ -1,0 +1,248 @@
+/// How the answers of the service and its events change the state.
+namespace vigia.desktop
+
+fn State.apply(mut s: State, move reply: Reply) {
+    match move reply {
+        .Snapshot { health, findings, runs } => s.snapshot(move health, move findings, move runs)
+        .Offline(why) => {
+            s.connection = .Offline(why)
+            s.run = .None
+            s.cancelling = false
+        }
+        .Detail { key, result } => {
+            let shown = if s.shown_component() is .Some(k) { k == key } else { false }
+            if !shown { return }
+            s.detail_loading = false
+            match move result {
+                .Ok(detail) => s.detail = .Some(move detail)
+                .Err(why) => s.notify(why, .Error)
+            }
+        }
+        .RunStarted(.Ok(id)) => s.follow(id, |mut _r| {})
+        .RunStarted(.Err(why)) => {
+            s.run = .None
+            s.failed("Cannot start a run: {err}", why)
+        }
+        .Cancelled(result) => if result is .Err(why) {
+            s.cancelling = false
+            s.failed("Cannot stop the run: {err}", why)
+            s.refresh()
+        }
+        .Accepted { entry, result } => match result {
+            .Ok(_) => s.accepted(entry)
+            .Err(why) => s.failed("Cannot accept the risk: {err}", why)
+        }
+        .Unaccepted { component, finding, result } => {
+            s.restoring = false
+            if result is .Err(why) {
+                s.failed("Cannot stop ignoring it: {err}", why)
+                return
+            }
+            let shown = if s.selected is .Some(it) { it == Selection.Ignored { component: component.clone(), finding: finding.clone() } } else { false }
+            if shown { s.select_neighbour() }
+            let said = s.t("No longer ignored: it counts again.")
+            s.notify(said, .Info)
+            s.refresh()
+        }
+        .Settings(.Ok(response)) => s.load_settings(move response)
+        // Shown on the page itself, where the settings would be.
+        .Settings(.Err(why)) => s.settings_error = .Some(why)
+        .SettingsSaved(result) => {
+            s.saving = false
+            match move result {
+                .Ok(response) => {
+                    s.load_settings(move response)
+                    let said = s.t("Settings saved. They apply from the next run.")
+                    s.notify(said, .Info)
+                    s.refresh()
+                }
+                .Err(why) => s.failed("Cannot save the settings: {err}", why)
+            }
+        }
+        .Models { provider, result } => {
+            s.models[provider_place(provider)] = match move result {
+                .Ok(models) => Models.Ready(move models)
+                .Err(why) => Models.Failed(why)
+            }
+            // Opened before there was a list.
+            if s.menu == .Some(.Model) && s.model_search == "" { s.go_to_chosen() }
+        }
+        .ApiKey(result) => {
+            s.key_busy = false
+            match move result {
+                .Ok(status) => {
+                    let said = s.t(if status.signed_in == .Some(true) { "API key saved in the keychain." } else { "The API key is gone from the keychain." })
+                    s.api_key_changed(move status)
+                    s.notify(said, .Info)
+                }
+                .Err(why) => s.failed("API key: {err}", why)
+            }
+        }
+        .Fixed { id, result } => {
+            s.fixing = .None
+            match move result {
+                .Ok(response) => s.fixed(id, move response.result)
+                .Err(why) => s.failed("Cannot apply the fix: {err}", why)
+            }
+        }
+        .ChecksRefreshed(result) => {
+            s.rechecking = false
+            match move result {
+                .Ok(checks) => {
+                    let failing: u64 = 0
+                    for c in checks { if c.status is .Fail { failing += 1 } }
+                    if s.data.clone() is .Some(d) { s.data = .Some(vigia.FindingsResponse { checks: move checks, ..d }) }
+                    let said = s.f("Checks evaluated again: {what}.", [("what", s.n("need attention", failing))])
+                    s.notify(said, .Info)
+                }
+                .Err(why) => s.failed("Cannot evaluate the checks: {err}", why)
+            }
+        }
+        .Event(event) => s.event(event)
+    }
+}
+
+/// Says that something did not work, and why.
+priv fn State.failed(mut s: State, key: str, why: str) {
+    let said = s.f(key, [("err", s.told(why))])
+    s.notify(said, .Error)
+}
+
+priv fn State.snapshot(mut s: State, move health: vigia.Health, move findings: vigia.FindingsResponse, move runs: Vec<vigia.RunSummary>) {
+    let following: i64 = if s.run is .Some(r) { r.id } else { -1 }
+    match health.active_run {
+        // The run we were following is over (its events may have been missed).
+        .None => if following > 0 {
+            s.run = .None
+            s.cancelling = false
+        }
+        // A run we are not following yet (under way when the app connected, or started
+        // elsewhere after a missed event): follow it.
+        .Some(id) => if following != 0 && following != id {
+            s.run = .Some(resumed(id, health.last_run))
+            s.cancelling = false
+        }
+    }
+    s.connection = .Online
+    s.health = .Some(move health)
+    s.data = .Some(move findings)
+    s.runs = move runs
+    if s.selected.is_none() {
+        let (attention, failing) = (s.attention(), s.failing_checks())
+        let first: Option<Row> = if !attention.is_empty() { .Some(.Finding(attention[0])) } else if !failing.is_empty() { .Some(.Check(failing[0])) } else { .None }
+        if first is .Some(row) {
+            let about = s.selection_of(row)
+            s.select(about)
+        }
+    }
+}
+
+/// The view of a run that was already going when the app connected.
+priv fn resumed(id: i64, last: Option<vigia.RunSummary>) -> RunView {
+    if last is .Some(r) {
+        if r.id == id { return RunView { id, message: "in progress", planned: r.planned, done: r.analyzed + r.failed, failed: r.failed } }
+    }
+    RunView { id, message: "in progress" }
+}
+
+priv fn State.accepted(mut s: State, entry: vigia.AcceptEntry) {
+    let check = s.check(entry.finding)
+    let (what, leaves) = if entry.finding == vigia.CURRENT_VERDICT {
+        (s.f("Ignoring {name} until its version, verdict or vulnerabilities change.", [("name", entry.component.clone())]), Selection.Component(entry.component.clone()))
+    } else if check is .Some(c) {
+        (s.f("Ignoring “{what}”.", [("what", s.headline(c.check, c.status))]), Selection.Check(entry.finding.clone()))
+    } else {
+        let said = s.f("Accepted {finding} for {name}; its next analysis leaves it out.", [("finding", entry.finding.clone()), ("name", entry.component.clone())])
+        s.notify(said, .Info)
+        s.refresh()
+        return
+    }
+    // It is about to leave the list: go on with the next one.
+    if s.selected is .Some(it) { if it == leaves { s.select_neighbour() } }
+    s.notify(what, .Info)
+    s.refresh()
+}
+
+priv fn State.fixed(mut s: State, id: str, move result: vigia.CheckResult) {
+    let passed = result.status is .Pass
+    let said = if passed {
+        s.f("Done: {what}.", [("what", s.headline(result.check, result.status))])
+    } else {
+        s.f("The fix ran, but the check still reads {value}.", [("value", s.told(result.observed))])
+    }
+    if s.data.clone() is .Some(d) {
+        let checks: Vec<vigia.CheckResult> = []
+        for c in d.checks { checks.push(if c.check.id == id { result.clone() } else { c.clone() }) }
+        s.data = .Some(vigia.FindingsResponse { checks: move checks, ..d })
+    }
+    s.notify(said, if passed { .Info } else { .Error })
+}
+
+/// The view of run `id`, which starts being followed if it was not, changed.
+priv fn State.follow(mut s: State, id: i64, change: |mut RunView| -> ()) {
+    let run = s.run.clone() ?? RunView {}
+    run.id = id
+    change(mut run)
+    s.run = .Some(move run)
+}
+
+priv fn State.component_done(mut s: State, id: i64, key: str, failed: bool) {
+    s.follow(id) { mut r =>
+        r.done += 1
+        if failed { r.failed += 1 }
+        let rest: Vec<str> = []
+        for k in r.current { if k != key { rest.push(k.clone()) } }
+        r.current = move rest
+    }
+    if s.shown_component() is .Some(shown) { if shown == key { s.ask(.Detail(key.clone())) } }
+    s.refresh()
+}
+
+priv fn State.event(mut s: State, event: vigia.Event) {
+    match event {
+        .RunStarted { run_id, planned, deferred } => {
+            let message = s.f("analyzing {what}", [("what", s.n("components", planned))])
+            s.follow(run_id) { mut r => r.planned = planned; r.deferred = deferred; r.message = message.clone() }
+        }
+        .RunProgress { run_id, message } => s.follow(run_id) { mut r => r.message = message.clone() }
+        .ComponentStarted { run_id, key, .. } => s.follow(run_id) { mut r => r.current.push(key.clone()) }
+        .ComponentAnalyzed { run_id, key, .. } => s.component_done(run_id, key, false)
+        .ComponentFailed { run_id, key, .. } => s.component_done(run_id, key, true)
+        .RunFinished { summary, .. } => {
+            s.run = .None
+            s.cancelling = false
+            let said = s.finished(summary)
+            s.notify(said, if summary.status is .Failed || summary.failed > 0 { .Error } else { .Info })
+            s.refresh()
+        }
+        .NoticeCreated { notice } => {
+            let said = s.f("New security notice: {what}.", [("what", s.n("items", notice.items.len()))])
+            s.notify(said, .Info)
+            if s.prefs.notifications && !s.fixture && !s.focused {
+                if s.notice_body(notice) is .Some(body) {
+                    s.deeds.push(.Notify { id: notice.id, title: s.t("vigia found something new"), body })
+                }
+            }
+        }
+    }
+}
+
+/// The notification's text: the first item, and how many more there are.
+fn State.notice_body(s: State, notice: vigia.Notice) -> Option<str> {
+    if notice.items.is_empty() { return .None }
+    let first = notice.items[0].subject.clone()
+    if notice.items.len() == 1 { return .Some(first) }
+    .Some(s.f("{first} and {count} more", [("first", first), ("count", "${notice.items.len() - 1}")]))
+}
+
+priv fn State.finished(s: State, r: vigia.RunSummary) -> str {
+    let failed = if r.failed > 0 { s.f(", {count} failed", [("count", "${r.failed}")]) } else { "" }
+    match r.status {
+        .Cancelled => s.f("Run #{id} stopped: {count} analyzed before it was canceled{failed}.", [("id", "${r.id}"), ("count", "${r.analyzed}"), ("failed", failed)])
+        .Failed => s.f("Run #{id} failed: {why}", [("id", "${r.id}"), ("why", if r.errors.is_empty() { s.t("see Runs") } else { r.errors[r.errors.len() - 1].clone() })])
+        _ => s.f("Run #{id} {status}: {count} analyzed{failed}{used}.", [
+            ("id", "${r.id}"), ("status", s.t(r.status.label())), ("count", "${r.analyzed}"), ("failed", failed)
+            ("used", if r.usage.is_empty() { "" } else { ", ${r.usage.brief()}" })
+        ])
+    }
+}

@@ -1,0 +1,27 @@
+/// The desktop app: a window onto the vigia service. A client like the command line, it
+/// never links the engine.
+Package {
+    name: "vigia.desktop"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    entry: "vigia.desktop.main"
+    deps: [
+        Dep { name: "vigia.schema", source: .Path { path: "../schema" }, caps: [] }
+        Dep { name: "vigia.client", source: .Path { path: "../client" }, caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["vigia_mac_*"]
+        macos: Link {
+            c_sources: ["mac/bridge_mac.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            frameworks: ["AppKit", "Foundation"]
+        }
+    }
+}

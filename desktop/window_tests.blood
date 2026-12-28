@@ -1,0 +1,543 @@
+/// The window itself, without a screen: what is drawn, and what pressing it does.
+namespace vigia.desktop
+
+struct Stage { s: State, scene: ui.Scene<Msg>, shell: ui.FakeShell }
+
+fn staged(move s: State) -> Stage {
+    let scene = ui.Scene.open<Msg>(4096, 1180.0, 2600.0)
+    scene.prefer(.Instant)
+    let stage = Stage { s: move s, scene: move scene, shell: ui.FakeShell {} }
+    stage.draw()
+    stage
+}
+
+fn stage(name: str) -> Stage { staged(made(name)) }
+
+fn Stage.draw(mut x: Stage) {
+    for _ in 0..2 {
+        x.scene.invalidate()
+        let _ = x.scene.step(x.s, mut x.shell, ui.OutlineText {})
+    }
+}
+
+/// The first thing called `key` in what contains it.
+fn Stage.find(x: Stage, key: str) -> Option<ui.Id> {
+    let d = x.scene.slab.v.decl
+    for i in 0..d.len() {
+        let parent = if d.parent[i] == ui.NO_NODE { ui.ROOT_KEY } else { d.id[d.parent[i].to_u64()] }
+        if parent.child(key) == d.id[i] { return .Some(d.id[i]) }
+    }
+    .None
+}
+
+fn Stage.rect(x: Stage, key: str) -> ui.Rect { if x.find(key) is .Some(id) { x.scene.rect_of(id) ?? ui.Rect.zero() } else { ui.Rect.zero() } }
+
+fn Stage.has(x: Stage, key: str) -> bool { x.find(key).is_some() }
+
+fn Stage.press(mut x: Stage, key: str) -> bool {
+    let .Some(id) = x.find(key) else { return false }
+    let .Some(r) = x.scene.rect_of(id) else { return false }
+    let (at_x, at_y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    x.scene.input(mut x.s, .Move { x: at_x, y: at_y })
+    x.scene.input(mut x.s, .Down { x: at_x, y: at_y })
+    x.scene.input(mut x.s, .Up { x: at_x, y: at_y })
+    x.draw()
+    true
+}
+
+fn Stage.key(mut x: Stage, key: ui.KeyIn, mods: ui.Mods) {
+    x.scene.input(mut x.s, .Key { key, mods })
+    x.draw()
+}
+
+fn letter(c: u8) -> ui.KeyIn { .Char { ch: c.to_u32() } }
+const PLAIN: ui.Mods = ui.Mods {}
+const COMMAND: ui.Mods = ui.Mods { cmd: true }
+
+test "the empty part of the titlebar moves the window and its buttons work" {
+    for name in ["attention", "overview", "settings-custom", "offline"] {
+        let x = stage(name)
+        // Right of the traffic lights, where every page is empty.
+        x.scene.input(mut x.s, .Down { x: 180.0, y: 8.0 })
+        x.scene.input(mut x.s, .Up { x: 180.0, y: 8.0 })
+        let moves = false
+        for deed in x.s.deeds { if deed is .Titlebar(1) { moves = true } }
+        assert moves
+    }
+    let x = stage("settings-custom")
+    assert x.press("save-settings") && x.s.saving
+}
+
+test "text can be marked and copied" {
+    let x = stage("watch")
+    let Some(id) = x.find("summary") else { assert false; return }
+    let r = x.scene.rect_of(id) ?? ui.Rect.zero()
+    x.scene.input(mut x.s, .Down { x: r.x, y: r.y + 4.0 })
+    x.draw()
+    x.scene.input(mut x.s, .Move { x: r.x + 200.0, y: r.y + 4.0 })
+    x.draw()
+    x.scene.input(mut x.s, .Up { x: r.x + 200.0, y: r.y + 4.0 })
+    x.draw()
+    x.key(letter('c'), COMMAND)
+    let copied = copied_words(x.s)
+    assert copied.len() > 20 && "Two of the four reported CVEs are already fixed in 9.1; the other".starts_with(copied)
+    // Esc lets it go before anything else.
+    x.key(.Escape, PLAIN)
+    assert x.s.marked.is_none()
+}
+
+/// Every text on show.
+fn Stage.texts(x: Stage) -> Vec<str> {
+    let d = x.scene.slab.v.decl
+    let all: Vec<str> = []
+    for i in 0..d.len() {
+        if d.text_len[i] == 0 || d.kind[i] is .Icon { continue }
+        let from_ = d.text_at[i].to_u64()
+        all.push(std.text.from_utf8_lossy(d.bytes.view_of()[from_..from_ + d.text_len[i].to_u64()]))
+    }
+    all
+}
+
+/// The last thing copied.
+fn copied_words(s: State) -> str {
+    let words = ""
+    for deed in s.deeds { if deed is .Copy(text) { words = text.clone() } }
+    words
+}
+
+test "pressing rows and views" {
+    let x = stage("attention")
+    assert x.press("row:brew:ffmpeg") && x.s.selected == .Some(.Component("brew:ffmpeg"))
+    assert x.press("check:builtin:gh-telemetry") && x.s.selected == .Some(.Check("builtin:gh-telemetry"))
+    assert x.press("run-now") && x.s.running() && x.has("stop-run")
+    for tab in TABS { assert x.press("view:${tab.title()}") && x.s.tab == tab }
+}
+
+test "the keyboard moves through the list and runs commands" {
+    let s = made("attention")
+    s.selected = .None
+    let x = staged(move s)
+    x.key(.Down, PLAIN)
+    assert x.s.selected == .Some(.Component("brew:python@3.15"))
+    x.key(letter('j'), PLAIN)
+    assert x.s.selected == .Some(.Component("cask:electron"))
+    x.key(.Up, PLAIN)
+    assert x.s.selected == .Some(.Component("brew:python@3.15"))
+    x.key(letter('5'), COMMAND)
+    assert x.s.tab is .Components
+    x.key(letter(','), COMMAND)
+    assert x.s.page is .Settings
+    x.key(.Escape, PLAIN)
+    assert x.s.page is .Findings
+    x.key(letter('/'), COMMAND)
+    assert x.s.shortcuts_open && x.has("shortcuts")
+    x.key(.Escape, PLAIN)
+    assert !x.s.shortcuts_open
+    let stop = stage("running")
+    stop.key(letter('.'), COMMAND)
+    assert stop.s.cancelling
+}
+
+test "scrolling to a row moves the least that shows it" {
+    // 100 points in sight of 1000, a row of 20 and a margin of 10.
+    let cases: Vec<(f32, f32, f32)> = [(0.0, 300.0, 230.0), (500.0, 300.0, 290.0), (250.0, 300.0, 250.0), (50.0, 0.0, 0.0), (50.0, 980.0, 900.0), (2000.0, 960.0, 900.0)]
+    for (current, at, to) in cases {
+        assert nearest_offset(current, 100.0, 1000.0, at, 20.0, 10.0) == to
+    }
+    // All of it is in sight, or the row does not fit.
+    assert nearest_offset(10.0, 200.0, 100.0, 50.0, 20.0, 10.0) == 0.0
+    let once = nearest_offset(0.0, 100.0, 1000.0, 400.0, 250.0, 10.0)
+    assert once == 390.0 && nearest_offset(once, 100.0, 1000.0, 400.0, 250.0, 10.0) == once
+}
+
+test "the list follows the keyboard, however fast" {
+    let s = made("attention")
+    s.change { mut d =>
+        let one = d.findings[4].clone()
+        for i in 0..60u64 { d.findings.push(vigia.Finding { key: "brew:lib$i", component: vigia.Component { name: "lib$i", ..one.component.clone() }, ..one.clone() }) }
+    }
+    s.select_tab(.Components)
+    let scene = ui.Scene.open<Msg>(4096, 1180.0, 760.0)
+    scene.prefer(.Instant)
+    let x = Stage { s: move s, scene: move scene, shell: ui.FakeShell {} }
+    x.draw()
+    let name = x.s.list_name()
+    let list = list_id(name)
+    for down in [true, false] {
+        // Nothing is drawn between one key and the next.
+        for _ in 0..40 {
+            x.s.move_selection(down)
+            if x.s.selected.clone() is .Some(about) { scroll_to_row(mut x.scene, about.key(), name) }
+        }
+        x.draw()
+        let about = x.s.selected.clone() ?? Selection.Run(0)
+        let row = x.scene.rect_of(list.child("rows").child(about.key())) ?? ui.Rect.zero()
+        let view = x.scene.rect_of(list) ?? ui.Rect.zero()
+        assert row.h > 0.0 && row.y >= view.y && row.bottom() <= view.bottom()
+        // Scrolled to its end, it comes back when there is less to show.
+        if !down { continue }
+        let whole = x.s.data.clone()
+        x.s.change { mut d => let few: Vec<vigia.Finding> = [d.findings[0].clone()]; d.findings = move few }
+        x.draw()
+        assert x.scene.scroll_of(list) == 0.0
+        x.s.data = whole
+        x.draw()
+        scroll_to_row(mut x.scene, about.key(), name)
+        x.draw()
+    }
+}
+
+/// Goes where the state sends the keyboard, and types.
+fn Stage.types(mut x: Stage, field: Field, words: str) -> bool {
+    let there = x.scene.focused() == x.s.id_of(field)
+    x.s.typing = true
+    x.draw()
+    x.scene.input(mut x.s, .Commit { text: words.clone() })
+    x.draw()
+    there
+}
+
+test "every field takes the keyboard when it is asked to" {
+    let x = stage("attention")
+    x.key(letter('f'), COMMAND)
+    assert x.types(.Search, "jk") && x.s.search == "jk"
+    let reason = stage("watch")
+    assert reason.press("ignore-verdict") && reason.types(.Reason, "why") && reason.s.reason == "why"
+    // Return sends it.
+    reason.key(.Enter, PLAIN)
+    assert reason.s.accepting.is_none()
+    let accept = stage("watch")
+    assert accept.press("accept") && accept.types(.Reason, "why")
+    let settings = stage("settings")
+    settings.key(letter('f'), COMMAND)
+    assert settings.types(.SettingsSearch, "theme") && settings.has("appearance") && !settings.has("notifications")
+    let analysis = stage("settings-analysis")
+    analysis.s.menu = .Some(.Language)
+    analysis.draw()
+    analysis.scene.input(mut analysis.s, .Activate { id: analysis.scene.focused() })
+    analysis.s.menu_row = vigia.LANGUAGES.len()
+    analysis.key(.Enter, PLAIN)
+    assert analysis.types(.Language, "Català") && analysis.s.language_edit == "Català"
+}
+
+test "commands are not taken from what is being typed" {
+    let s = made("attention")
+    s.typing = true
+    let x = staged(move s)
+    let before = x.s.selected.clone()
+    x.key(letter('j'), PLAIN)
+    assert x.s.selected == before
+}
+
+test "settings change where they are" {
+    let x = stage("settings-runs")
+    let was = if x.s.draft is .Some(d) { d.agent.max_per_run } else { 0 }
+    assert x.press("more")
+    assert if x.s.draft is .Some(d) { d.agent.max_per_run == was + 1 } else { false }
+    assert x.has("save-settings") && x.press("discard-settings") && !x.has("save-settings")
+    // The options of a setting open next to it, and picking one closes them.
+    let menus = stage("settings")
+    assert menus.press("menu:scheme") && menus.s.menu == .Some(.Scheme) && menus.s.menu_at.w > 0.0
+    menus.key(.Down, PLAIN)
+    menus.key(.Enter, PLAIN)
+    assert menus.s.menu.is_none() && menus.s.prefs.appearance is .Light && !menus.s.theme.dark
+    assert menus.press("menu:interface")
+    menus.s.menu_row = 2
+    menus.key(.Enter, PLAIN)
+    assert menus.s.speech.language == "es" && menus.texts().contains("Preferencias")
+}
+
+fn Stage.model(x: Stage) -> str { if x.s.draft is .Some(d) { d.agent.model.clone() } else { "" } }
+
+test "a model is picked from the list or typed" {
+    let x = stage("settings-models")
+    // No model, no effort.
+    assert x.model() == "" && !x.has("effort-setting")
+    x.s.model_search = "lfm"
+    x.draw()
+    x.key(.Enter, PLAIN)
+    assert x.model() == "ollama/lfm3:latest" && x.s.menu.is_none() && !x.has("model-id") && x.has("effort-setting")
+    assert x.press("menu:model")
+    // The last option is to type it, starting from the current one.
+    x.key(.Up, PLAIN)
+    x.s.menu_row = x.s.options().len() - 1
+    x.key(.Enter, PLAIN)
+    assert x.s.custom_model && x.has("model-id") && x.s.model_edit == "ollama/lfm3:latest" && x.types(.Model, "-q8")
+    assert (x.s.edited_settings() ?? vigia.Settings {}).agent.model == "ollama/lfm3:latest-q8"
+}
+
+/// Whether the option the keyboard is on is where it can be seen.
+fn Stage.option_in_sight(x: Stage) -> bool {
+    let options = ui.key("window").child("menu").child("place").child("panel").child("options")
+    let view = x.scene.rect_of(options) ?? ui.Rect.zero()
+    let top = view.y + x.s.menu_row.to_f32() * MENU_ROW - x.scene.scroll_of(options)
+    view.h > 0.0 && top >= view.y && top + MENU_ROW <= view.bottom()
+}
+
+test "a long list of models opens at the chosen one and follows the keyboard" {
+    let s = made("settings-opencode")
+    let many: Vec<vigia.ModelInfo> = []
+    for i in 0..60u64 { many.push(vigia.ModelInfo { id: "vendor/model-$i", name: "Model $i", description: "vendor", efforts: [] }) }
+    s.apply(.Models { provider: .Opencode, result: .Ok(move many) })
+    s.choose_model(.Some("vendor/model-55"))
+    let x = staged(move s)
+    assert x.press("menu:model") && x.s.menu_row == 55 && !x.option_in_sight()
+    assert show_option(mut x.scene, mut x.s)
+    x.draw()
+    assert x.option_in_sight() && !show_option(mut x.scene, mut x.s)
+    for key in [ui.KeyIn.Down, .Down, .Down, .Down, .Down, .Down, .Up, .Up] {
+        x.key(key, PLAIN)
+        let _ = show_option(mut x.scene, mut x.s)
+        x.draw()
+        assert x.option_in_sight()
+    }
+}
+
+test "the numbers of a run have their limits" {
+    let x = stage("settings-runs")
+    for _ in 0..12 { x.s.edit(.Concurrency(false)) }
+    let .Some(d) = x.s.draft else { assert false; return }
+    assert d.agent.concurrency == 1 && x.s.settings_dirty()
+}
+
+test "the runs are listed with their details" {
+    let x = stage("attention")
+    x.key(letter('7'), COMMAND)
+    // There is nothing to filter by text in them.
+    assert x.s.tab is .Runs && !x.has("search")
+    assert x.press("run:5") && x.s.selected == .Some(.Run(5))
+    let run = x.s.past_run(5) ?? vigia.RunSummary { id: 0, trigger: .Manual, status: .Failed, started_at: "", finished_at: .None, components: 0, planned: 0, analyzed: 0, failed: 0 }
+    assert std.text.join(run.errors, " ").contains("timed out")
+    x.key(.Down, PLAIN)
+    assert x.s.selected == .Some(.Run(4))
+}
+
+test "a view with nothing to attend to says what it covers" {
+    assert stage("all-clear").has("clear") && !stage("attention").has("clear")
+    // Hiding everything with the filter is not good news.
+    let s = made("attention")
+    s.selected = .None
+    s.search = "no such component"
+    assert !staged(move s).has("clear")
+}
+
+test "the language changes at once and is a preference" {
+    let x = stage("overview")
+    assert x.texts().contains("Start here")
+    x.s.set_language(.Some("es"))
+    x.draw()
+    assert x.texts().contains("Empieza por aquí") && !x.texts().contains("Start here") && x.s.prefs.language == .Some("es")
+}
+
+test "the panel of the settings and its section sit in the middle of the window" {
+    for width in [980.0f32, 1180.0, 1700.0] {
+        let scene = ui.Scene.open<Msg>(4096, width, 700.0)
+        scene.prefer(.Instant)
+        let x = Stage { s: made("settings"), scene: move scene, shell: ui.FakeShell {} }
+        x.draw()
+        let (panel, content) = (x.rect("section:Preferences"), x.rect("content"))
+        let off = panel.x - (width - content.right())
+        assert panel.x >= 24.0 && off <= 1.0 && off >= -1.0
+    }
+}
+
+test "every view is in the navigation with its count" {
+    let x = stage("fixed")
+    assert x.s.count(.Attention) == .Some(7) && x.s.count(.Fixed) == .Some(2) && x.s.count(.Ignored) == .Some(3)
+    for tab in TABS {
+        assert x.press("view:${tab.title()}") && x.s.tab == tab
+        if x.s.count(tab) is .Some(n) { assert x.s.visible().len() == n }
+    }
+}
+
+test "what was fixed says what it was" {
+    let s = made("fixed-component")
+    assert s.groups().map { g => g.title.clone() } == ["Vulnerabilities", "Supply chain"]
+    if s.data is .Some(d) { for f in d.findings { assert f.fixed.is_none() || !f.needs_attention() } }
+    assert staged(move s).has("detail")
+}
+
+test "the side panel goes through the settings and back" {
+    let s = made("attention")
+    s.select_tab(.Components)
+    let x = staged(move s)
+    assert x.press("open-settings") && x.s.page is .Settings && !x.has("open-settings")
+    for section in SECTIONS { assert x.press("section:${section.title()}") && x.s.section == section }
+    x.key(.Up, PLAIN)
+    assert x.s.section is .Sources
+    x.key(letter('j'), PLAIN)
+    x.key(.Down, PLAIN)
+    assert x.s.section is .About
+    assert x.press("close-settings") && x.s.page is .Findings && x.s.tab is .Components
+    x.key(letter(','), COMMAND)
+    assert x.s.section is .About
+}
+
+test "the app's preferences work without the service" {
+    let s = made("offline")
+    s.open_settings()
+    s.apply(.Settings(.Err(NOT_RUNNING)))
+    assert s.settings_error == .Some(NOT_RUNNING) && s.banner.is_none()
+    let x = staged(move s)
+    assert !x.has("settings-error")
+    let needing: [Section; 3] = [.Analysis, .Runs, .Sources]
+    for section in needing { assert x.press("section:${section.title()}") && x.has("settings-error") }
+    assert x.press("section:About") && !x.has("settings-error") && !x.has("save-settings")
+}
+
+test "searching finds settings in every section" {
+    let s = made("settings")
+    s.settings_search = "ai model"
+    let x = staged(move s)
+    assert x.has("model-setting") && !x.has("appearance")
+    x.s.settings_search = "run"
+    x.draw()
+    for key in ["schedule-enabled", "max-per-run", "notifications"] { assert x.has(key) }
+    x.s.settings_search = "nothing like this"
+    x.draw()
+    assert x.texts().contains("No setting matches “nothing like this”.")
+    x.key(.Escape, PLAIN)
+    // Esc clears the search first.
+    assert x.s.page is .Settings && x.s.settings_search == ""
+}
+
+test "the overview leads to what it mentions" {
+    let s = made("overview")
+    s.search = "something else"
+    let x = staged(move s)
+    assert x.press("step:check:builtin:gh-telemetry") && x.s.tab is .Attention && x.s.selected == .Some(.Check("builtin:gh-telemetry")) && x.s.search == ""
+    // The button of a row is not the row: it asks first and stays here.
+    let fix = stage("overview")
+    assert fix.press("step-fix") && fix.s.tab is .Overview && fix.s.confirming.is_some()
+    let part = stage("overview")
+    assert part.press("part:Pass") && part.s.tab is .Configuration
+}
+
+test "the answer agrees with the list and admits what is missing" {
+    assert made("overview").answer() == ("7 things need attention", "2 of them should not wait. 5 of 6 components analyzed so far.")
+    assert made("overview-clear").answer() == ("Nothing needs attention", "1 of 2 components analyzed so far.")
+    for name in ["overview", "overview-clear", "ignored", "fixed"] {
+        let s = made(name)
+        let .Some(d) = s.data else { continue }
+        let (components, checks): (u64, u64) = (0, 0)
+        for p in s.component_parts(d) { components += p.count }
+        for p in s.check_parts(d) { checks += p.count }
+        assert components == d.findings.len() && checks == d.checks.len()
+    }
+    let s = made("overview")
+    let steps = s.steps()
+    assert steps.len() == s.attention_count() && steps[0] is .Finding(_) && steps[1] is .Finding(_) && steps[2] is .Check(_)
+}
+
+test "the first run starts from the page that explains it" {
+    let x = stage("welcome")
+    assert !x.has("run-now") && !x.has("headline") && x.press("first-run") && x.s.running()
+}
+
+test "the card of a run opens its page" {
+    let s = made("running")
+    s.select_tab(.Overview)
+    let x = staged(move s)
+    assert x.press("run-card") && x.s.tab is .Runs && x.s.selected == .Some(.Run(7))
+}
+
+test "return confirms the fix, escape does not" {
+    let yes = stage("confirm-fix")
+    yes.key(.Enter, PLAIN)
+    assert yes.s.confirming.is_none() && yes.s.fixing == .Some("builtin:gh-telemetry")
+    let no = stage("confirm-fix")
+    no.key(.Escape, PLAIN)
+    assert no.s.confirming.is_none() && no.s.fixing.is_none()
+}
+
+test "an upgrade leads with its command unless the manager refuses" {
+    let s = made("attention")
+    s.select(.Component("brew:python@3.15"))
+    let x = staged(move s)
+    assert x.press("copy-upgrade-now") && copied_words(x.s) == "brew upgrade python@3.15"
+    // Watched by hand: the way it was installed tells the command.
+    let node = stage("watched")
+    assert node.press("copy-upgrade-now") && copied_words(node.s) == "fnm install 24.24.0 && fnm default 24.24.0"
+    // Homebrew disabled this one: its command would do nothing.
+    let electron = stage("attention")
+    assert !electron.has("copy-upgrade-now") && !electron.has("copy-upgrade") && electron.has("homepage")
+}
+
+test "pressing a command copies it and says so" {
+    let x = stage("fix")
+    assert x.press("copy-probe0") && copied_words(x.s) == "gh config get telemetry" && x.s.just_copied("copy-probe0") && !x.s.just_copied("copy-fix")
+    assert x.press("copy-fix") && copied_words(x.s) == "gh config set telemetry disabled"
+}
+
+test "findings copy as text for an AI chat" {
+    let x = stage("watch")
+    let Some(ffmpeg) = x.s.finding("brew:ffmpeg") else { assert false; return }
+    assert x.press("chat") && copied_words(x.s) == vigia.brief_component(ffmpeg) && x.s.just_copied(CHAT) && x.s.banner.is_some()
+    assert x.press("chat-triage:CVE-2026-144456") && vigia.brief_vulnerability(ffmpeg, "CVE-2026-144456") == .Some(copied_words(x.s))
+    assert x.press("chat-report:CVE-2026-58049") && vigia.brief_vulnerability(ffmpeg, "CVE-2026-58049") == .Some(copied_words(x.s))
+    let chat = ui.Mods { cmd: true, shift: true }
+    let ignored = stage("ignored")
+    ignored.key(letter('c'), chat)
+    assert copied_words(ignored.s).contains("I ignore this check in vigia")
+    // Nothing to ask about: a past run, or what the settings page covers.
+    for name in ["runs", "settings"] {
+        let none = stage(name)
+        none.key(letter('c'), chat)
+        assert copied_words(none.s) == "" && none.s.banner.is_none()
+    }
+}
+
+test "the actions of a row do what they say" {
+    let x = stage("context-menu")
+    // The first that can be taken, with the keyboard.
+    x.key(.Down, PLAIN)
+    assert x.s.context_row == .Some(0)
+    x.key(.Down, PLAIN)
+    x.key(.Enter, PLAIN)
+    assert x.s.context.is_none() && x.s.is_accepting("cask:electron", vigia.CURRENT_VERDICT)
+    let copy = stage("context-menu")
+    copy.key(.Escape, PLAIN)
+    assert copy.s.context.is_none()
+}
+
+fn one_of(word: str, words: Vec<str>) -> bool { words.contains(word) }
+
+test "names are written the way their owners write them" {
+    let wrong: Vec<str> = []
+    let seen: u64 = 0
+    for name in SCENES {
+        for text in stage(name).texts() {
+            seen += 1
+            let words = text.split_whitespace()
+            for i in 0..words.len() {
+                let word = words[i].trim_matches(".,;:()`\"'")
+                // As a command OpenCode is `opencode`; anywhere else it is not.
+                let command = i + 1 < words.len() && one_of(words[i + 1].trim_matches("`"), ["auth", "run", "upgrade"])
+                if one_of(word, ["Opencode", "MacOS", "Github", "Npm", "NPM", "Pnpm", "Pipx"]) || (word == "opencode" && !command) { wrong.push("$name: $text") }
+            }
+            if text.contains("(s)") { wrong.push("$name: $text") }
+        }
+    }
+    assert seen > 1000
+    assert wrong.is_empty()
+}
+
+test "no scene mixes two languages" {
+    let spanish = Speech.of("es")
+    let left: Vec<str> = []
+    for name in SCENES {
+        let s = scene(name, "es", true) ?? State.new("es", true)
+        for text in staged(move s).texts() {
+            for part in text.split(" · ") { if knows(spanish, part) && spanish.t(part) != part { left.push("$name: $text") } }
+        }
+    }
+    assert left.is_empty()
+}
+
+test "every command has a shortcut of its own" {
+    let seen: Set<str> = Set.new()
+    for c in SHORTCUTS { assert seen.insert("${c.key} ${c.shift} ${c.option}") }
+    // The ones of macOS: hide, quit, minimize and close.
+    let system: Vec<u8> = ['h', 'q', 'm', 'w']
+    for c in SHORTCUTS { assert c.shift || c.option || !system.contains(c.key) }
+}

@@ -1,0 +1,148 @@
+/// The engine's read side: joins the inventory with its assessments, the accepted risks and
+/// the checks. Runs live in `runs`, checks and fixes in `check_runs`.
+namespace vigia
+
+/// What a request cannot get, ready to show.
+@derive(Eq, Show)
+pub enum RunError {
+    /// Another run is in progress.
+    Busy(i64)
+    NotFound(str)
+    Fix(str)
+    Provider(str)
+}
+
+pub fn RunError.message(e: RunError) -> str {
+    match e {
+        .Busy(id) => "run #$id is already in progress"
+        .NotFound(message) | .Fix(message) | .Provider(message) => message.clone()
+    }
+}
+
+/// How much history the store keeps.
+const KEEP_ASSESSMENTS: i64 = 50
+const KEEP_RUNS: i64 = 500
+
+/// Brings the database up to date and closes the runs a previous process left behind.
+pub fn open_engine() needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    store_migrate()?
+    store_fail_interrupted_runs(now_text())?
+    store_prune(KEEP_ASSESSMENTS, KEEP_RUNS)?
+}
+
+/// Joins one item with what is known about it.
+pub fn finding_of(item: InventoryItem, latest: Option<Assessment>, actionable: Option<Assessment>, config: Config, now: std.time.Timestamp) -> Finding {
+    let found = Finding {
+        key: item.key.clone(), component: item.component.clone(), coverage: item.coverage, vulnerabilities: [], accepted: [],
+        assessment: .None, stale: false, ignored: .None, fixed: .None,
+    }
+    // Only a record: an old verdict says nothing about what is not there.
+    if item.component.is_missing() { return found }
+
+    let effective = effective_item(item, config.accept)
+    let fingerprint = fingerprint_of(effective, tasks_for(effective), config.agent.language)
+    found.stale = due_reason(effective, latest, fingerprint, now).is_some()
+    for entry in config.accept {
+        if entry.component != item.key { continue }
+        if !entry.is_verdict() {
+            found.accepted.push(entry.finding.clone())
+        } else if latest is .Some(a) {
+            if found.ignored.is_none() && a.version == item.component.version && entry.covers(a, effective.vulnerabilities) { found.ignored = .Some(entry.clone()) }
+        }
+    }
+    found.vulnerabilities = effective.vulnerabilities.clone()
+    found.assessment = latest.clone()
+    if actionable is .Some(past) { if past.version != item.component.version && !found.acts_now() { found.fixed = .Some(past.clone()) } }
+    found
+}
+
+pub fn findings(config: Config) -> Vec<Finding> needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    let latest = store_latest_assessments()?
+    let actionable = store_latest_actionable()?
+    let now = std.sys.Clock.wall()
+    store_inventory()?.map { item => finding_of(item, latest.lookup(item.key), actionable.lookup(item.key), config, now) }
+}
+
+priv fn find_finding(all: Vec<Finding>, key: str) -> Finding fails { RunError } {
+    let at = all.find_index({ f => f.key == key }) ?? fail RunError.NotFound("no component $key")
+    all[at].clone()
+}
+
+/// Everything about one component.
+pub fn component_detail(config: Config, key: str) -> ComponentDetail needs { sql.Db, std.sys.Clock } fails { StoreError, RunError } {
+    let finding = find_finding(findings(config)?, key)?
+    let checks = store_check_results()?
+    checks.retain { c => if c.check.origin is .Agent(component) { component == key } else { false } }
+    ComponentDetail { finding, history: store_history(key, 20)?, checks }
+}
+
+/// Accepted risks with what each one hides, given the current findings.
+pub fn ignored_risks(config: Config, all: Vec<Finding>) -> Vec<Ignored> needs { sql.Db } fails { StoreError } {
+    if config.accept.is_empty() { return [] }
+    let checks: Map<str, ConfigCheck> = Map.new()
+    for b in builtins() { checks.insert(b.check.id.clone(), b.check.clone()) }
+    for f in all {
+        if f.assessment is .Some(a) { for c in a.checks { checks.insert(c.id.clone(), c.clone()) } }
+        if leftover_check(f.component) is .Some(c) { checks.insert(c.id.clone(), c.clone()) }
+    }
+    let items = store_inventory()?
+    config.accept.map { entry =>
+        let subject: Option<IgnoredSubject> = .None
+        if entry.is_verdict() {
+            for f in all { if f.key == entry.component && f.ignored == .Some(entry.clone()) { subject = .Some(.Verdict) } }
+        } else if checks.lookup(entry.finding) is .Some(check) {
+            subject = .Some(.Check(check))
+        } else {
+            for item in items {
+                if item.key != entry.component { continue }
+                for v in item.vulnerabilities { if subject.is_none() && entry.accepts(v) { subject = .Some(.Vulnerability(v.clone())) } }
+            }
+        }
+        Ignored { entry: entry.clone(), subject }
+    }
+}
+
+pub fn findings_response(config: Config, actionable: bool) -> FindingsResponse needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    let all = findings(config)?
+    let ignored = ignored_risks(config, all)?
+    let checks = store_check_results()?
+    if actionable {
+        all.retain { f => f.needs_attention() }
+        checks.retain { c => c.status is .Fail }
+    }
+    FindingsResponse { findings: all, checks, ignored, last_run: store_last_run(.None)? }
+}
+
+/// Accepts a vulnerability, ignores a check, or ignores a component's current verdict
+/// ([[vigia.CURRENT_VERDICT]]).
+pub fn accept_risk(entry: AcceptEntry) needs { sql.Db, std.sys.Clock, ConfigFile } fails { StoreError, ConfigError, RunError } {
+    if entry.finding == CURRENT_VERDICT {
+        let f = find_finding(findings(ConfigFile.load()?)?, entry.component)?
+        let .Some(a) = f.assessment else { fail RunError.NotFound("${entry.component} has no verdict to ignore") }
+        if !f.acts_now() { fail RunError.NotFound("${entry.component} has no verdict to ignore") }
+        let _ = ConfigFile.apply(.AddAccept(AcceptEntry.of_verdict(a, f.vulnerabilities, entry.reason)))?
+        return
+    }
+    let _ = ConfigFile.apply(.AddAccept(entry.clone()))?
+    // An accepted check is no longer evaluated: drop its last result now rather than at the
+    // next evaluation. (Nothing happens for a vulnerability id.)
+    store_delete_check_result(entry.finding)?
+}
+
+/// Takes an accepted risk back. A check is evaluated at once, so it shows up with its
+/// current state instead of waiting for the next run.
+pub fn unaccept_risk(component: str, finding: str, tooling: Tooling) needs { sql.Db, System, Halt, ConfigFile } fails { StoreError, ConfigError, RunError } {
+    if !ConfigFile.apply(.RemoveAccept { component: component.clone(), finding: finding.clone() })? { fail RunError.NotFound("$component $finding is not accepted") }
+    evaluate_one(finding, tooling)?
+}
+
+/// Where the shell looks for a notice.
+pub fn write_marker(paths: Paths, id: i64) needs { std.sys.Fs, std.Log } {
+    if (try std.sys.write_text(paths.notice_marker(), "$id")) is .Err(e) { std.Log.warn("cannot write the notice marker: ${describe(e.kind)}") }
+}
+
+pub fn claim_notices(paths: Paths) -> Vec<Notice> needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let notices = store_claim_notices(now_text())?
+    if !store_has_unclaimed_notice()? { std.sys.Fs.remove(paths.notice_marker()) ?? () }
+    notices
+}

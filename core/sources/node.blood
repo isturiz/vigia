@@ -1,0 +1,101 @@
+/// Globally installed JavaScript packages: npm (`npm:`), pnpm (`pnpm:`) and Bun (`bun:`).
+namespace vigia
+
+priv fn npm_package(source: str, name: str, version: str) -> Component {
+    let c = new_component(source, name, version, .Npm)
+    c.homepage = .Some("https://www.npmjs.com/package/$name")
+    c
+}
+
+@derive(std.Json)
+struct Dependency {
+    version: Option<str> = .None
+    /// Where pnpm installed it.
+    path: Option<str> = .None
+}
+
+@derive(std.Json)
+struct Tree { @std.Json(default: true) dependencies: Map<str, Dependency> }
+
+priv fn from_tree(source: str, tree: Tree) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    tree.dependencies.for_each { name, dep =>
+        if dep.version is .Some(version) {
+            let l = Listed { component: npm_package(source, name, version) }
+            if dep.path is .Some(path) { l.files.push(path.clone()) }
+            out.push(l)
+        }
+    }
+    out
+}
+
+/// `npm ls` exits 1 on peer-dependency problems but still prints the tree.
+pub fn parse_npm(output: str) -> Vec<Listed> fails { SourceError } {
+    let tree = try { std.json.decode<Tree>(output)? } catch { e => fail SourceError.Parse(json_problem(e)) }
+    let listed = from_tree("npm", tree)
+    // npm lists what is on disk, so there is no record to verify.
+    for l in mut listed { l.files.clear() }
+    listed
+}
+
+pub fn parse_pnpm(output: str) -> Vec<Listed> fails { SourceError } {
+    let trees = try { std.json.decode<Vec<Tree>>(output)? } catch { e => fail SourceError.Parse(json_problem(e)) }
+    let out: Vec<Listed> = []
+    for tree in trees { for l in from_tree("pnpm", tree) { out.push(l.clone()) } }
+    out
+}
+
+priv fn read_bun(answers: Answers) -> Vec<Listed> fails { SourceError } {
+    let said = try { answers.output("bun")? } catch {
+        // No global package.json yet means no global packages.
+        SourceError.Command(message) if message.contains("No package.json was found") => return []
+        _ => ?
+    }
+    parse_bun(said ?? return [])
+}
+
+/// Parses `bun pm ls`: a `<directory> node_modules (N)` header and tree lines such as
+/// `├── @scope/name@1.2.3`.
+pub fn parse_bun(output: str) -> Vec<Listed> {
+    let lines = output.lines()
+    let modules = ""
+    if lines.get_cloned(0) is .Some(header) {
+        if (try header.split_once(" node_modules")) is .Ok(pair) { modules = std.path.join(pair.before, "node_modules") }
+    }
+    let out: Vec<Listed> = []
+    for line in lines {
+        let spec = (line.split_once("── ") ?? continue).after.trim()
+        let at = spec.rfind("@") ?? continue
+        // A leading `@` is a scope, not a version.
+        if at == 0 { continue }
+        let name = "${spec[..at]}"
+        let l = Listed { component: npm_package("bun", name, "${spec[at + 1..]}") }
+        if !modules.is_empty() { l.files.push(std.path.join(modules, name)) }
+        out.push(l)
+    }
+    out
+}
+
+@derive(std.Json)
+struct Newer { latest: Option<str> = .None }
+
+/// `npm outdated --json` and `pnpm outdated --format json`: `{name: {latest}}`.
+pub fn parse_outdated(output: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let entries = std.json.decode<Map<str, Newer>>(output) ?? Map.new<str, Newer>()
+    entries.for_each { name, entry => if entry.latest is .Some(latest) { out.insert(name.clone(), latest.clone()) } }
+    out
+}
+
+test "bun lists scoped packages and where they are" {
+    let listed = parse_bun("/u/.bun/install/global node_modules (3)\n├── @scope/tool@1.2.3\n└── plain@0.1.0\n")
+    assert listed.len() == 2 && listed[0].component.key() == "bun:@scope/tool" && listed[0].component.version == "1.2.3"
+    assert listed[0].files == ["/u/.bun/install/global/node_modules/@scope/tool"] && listed[1].component.name == "plain"
+}
+
+test "npm and pnpm trees become components" {
+    let npm = parse_npm(r#"{"name":"lib","dependencies":{"a":{"version":"1.0.0","path":"/x"},"gone":{"missing":true}}}"#)?
+    assert npm.len() == 1 && npm[0].component.name == "a" && npm[0].files.is_empty() && parse_npm("{}")?.is_empty()
+    assert parse_pnpm(r#"[{"path":"/g","dependencies":{"b":{"version":"2.0.0","path":"/g/b"}}}]"#)?[0].files == ["/g/b"]
+    assert parse_outdated(r#"{"a":{"current":"1","latest":"2"},"b":{}}"#).len() == 1 && parse_outdated("oops").is_empty()
+}

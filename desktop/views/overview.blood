@@ -1,0 +1,329 @@
+/// The first view: whether this Mac is fine, what to do first, and what that rests on.
+namespace vigia.desktop
+
+const OVERVIEW_MEASURE: f32 = 900.0
+/// How much of what needs attention is put forward; the rest is a click away.
+const STEPS: u64 = 4
+const RECENT: u64 = 3
+
+fn overview(s: State, mut v: ui.View<Msg>, w: f32) {
+    v.col("overview", ui.Box.fill()) { mut v =>
+        run_bar(s, mut v, w)
+        rule(s, mut v, "under-bar")
+        let page = std.num.min<f32>(w, OVERVIEW_MEASURE) - 56.0
+        v.scroll("overview-scroll", ui.Box.fill()) { mut v =>
+            v.col("middle", ui.Box { align: .Center }) { mut v =>
+                v.col("page", ui.Box { w: .Fixed { pt: page + 56.0 }, gap: 28.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 28.0, bottom: 40.0 } }) { mut v =>
+                    if s.data is .Some(d) {
+                        if s.never_ran() { welcome(s, mut v, page) } else { answers(s, mut v, d, page) }
+                    } else { say(mut v, .Caption, s.t("Loading…"), s.theme.muted) }
+                }
+            }
+        }
+    }
+}
+
+priv fn answers(s: State, mut v: ui.View<Msg>, d: vigia.FindingsResponse, w: f32) {
+    headline_part(s, mut v, w)
+    first_steps(s, mut v, w)
+    v.row("whole", ui.Box { gap: 16.0 }) { mut v =>
+        breakdown_card(s, mut v, "Components", s.component_parts(d), (w - 16.0) / 2.0)
+        breakdown_card(s, mut v, "Checks", s.check_parts(d), (w - 16.0) / 2.0)
+    }
+    recent_runs(s, mut v, w)
+}
+
+// --- The answer ------------------------------------------------------------------------------
+
+/// What should not wait: a vulnerability that an upgrade fixes, or a setting that is a high
+/// risk by itself.
+priv fn State.urgent(s: State) -> u64 {
+    let .Some(d) = s.data else { return 0 }
+    let n: u64 = 0
+    for i in s.attention() { if d.findings[i].verdict() is .Some(.UpgradeNow) { n += 1 } }
+    for i in s.failing_checks() { if risk_rank(d.checks[i].check.severity) >= risk_rank(.High) { n += 1 } }
+    n
+}
+
+/// The state of this Mac in one line, and how much of it is known in another.
+fn State.answer(s: State) -> (str, str) {
+    let (n, urgent) = (s.attention_count(), s.urgent())
+    let title = if n == 0 { s.t("Nothing needs attention") } else { s.n("things need attention", n) }
+    let urgency = if n == 0 { "" }
+        else if urgent == 0 { s.t(if n == 1 { "It is not urgent." } else { "None of them is urgent." }) }
+        else if n == 1 { s.t("It should not wait.") }
+        else if n == urgent { s.t("None of them should wait.") }
+        else { s.n("of them should not wait", urgent) }
+    let total = if s.data is .Some(d) { d.findings.len() } else { 0 }
+    let done = s.analyzed_count()
+    let known = if done == total { s.n("components analyzed", total) } else { s.f("{done} of {total} components analyzed so far.", [("done", "$done"), ("total", "$total")]) }
+    (title, if urgency == "" { known } else { "$urgency $known" })
+}
+
+priv fn headline_part(s: State, mut v: ui.View<Msg>, w: f32) {
+    let t = s.theme
+    let (title, words) = s.answer()
+    let (icon, color) = if s.attention_count() == 0 { (Tab.Fixed.icon(), t.success.icon) } else { (Tab.Attention.icon(), if s.urgent() == 0 { t.warning.icon } else { t.danger.icon }) }
+    v.row("headline", ui.Box { gap: 14.0 }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 31.0 }, align: .Center }) { mut v => symbol(mut v, icon, 25.0, color) }
+        v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+            paragraph(s, mut v, "title", .Display, title, t.text, w - 42.0)
+            paragraph(s, mut v, "about", .Ui, words, t.muted, w - 42.0)
+        }
+    }
+}
+
+// --- What to do first ------------------------------------------------------------------------
+
+/// Urgent upgrades, then what vigia can fix by itself, then the rest.
+fn State.steps(s: State) -> Vec<Row> {
+    let .Some(d) = s.data else { return [] }
+    let (upgrades, others): (Vec<Row>, Vec<Row>) = ([], [])
+    let (fixable, manual): (Vec<Row>, Vec<Row>) = ([], [])
+    for i in s.attention() { if d.findings[i].verdict() is .Some(.UpgradeNow) { upgrades.push(.Finding(i)) } else { others.push(.Finding(i)) } }
+    for i in s.failing_checks() { if d.checks[i].check.fix.is_some() { fixable.push(.Check(i)) } else { manual.push(.Check(i)) } }
+    for r in fixable { upgrades.push(r) }
+    for r in others { upgrades.push(r) }
+    for r in manual { upgrades.push(r) }
+    upgrades
+}
+
+priv fn first_steps(s: State, mut v: ui.View<Msg>, w: f32) {
+    let steps = s.steps()
+    let total = steps.len()
+    if total == 0 { return }
+    v.col("steps", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("title", ui.Box { min_h: 24.0, align: .Center }) { mut v =>
+            say(mut v, .UiStrong, s.t("Start here"), s.theme.text)
+            v.space()
+            if total > STEPS { button(s, mut v, Button { key: "see-all", label: s.f("See all {total}", [("total", "$total")]), look: .Ghost, size: .Small, does: .Tab(.Attention) }) }
+        }
+        card(s, mut v, "card") { mut v =>
+            for i in 0..std.num.min<u64>(total, STEPS) {
+                if i > 0 { rule(s, mut v, "rule$i") }
+                step_row(s, mut v, steps[i], w)
+            }
+        }
+    }
+}
+
+/// What a step says: what to do and why.
+fn State.step_words(s: State, row: Row) -> (str, str) {
+    let .Some(d) = s.data else { return ("", "") }
+    if row is .Check(i) {
+        let c = d.checks[i]
+        let problem = s.headline(c.check, c.status)
+        return if c.check.fix is .Some(fix) { (s.told_check(c.check, fix.label), problem) } else { (problem, without_ticks(s.told_check(c.check, c.check.remediation))) }
+    }
+    let .Finding(i) = row else { return ("", "") }
+    let f = d.findings[i]
+    let name = f.component.display_name()
+    let verdict = f.verdict()
+    let target = f.component.latest_version.clone()
+    if f.assessment is .Some(a) { if a.upgrade is .Some(u) { target = .Some(u.target_version.clone()) } }
+    let title = if verdict is .Some(.UpgradeNow) {
+        if target is .Some(to) { s.f("Upgrade {name} to {target}", [("name", name), ("target", to.clone())]) } else { s.f("Upgrade {name}", [("name", name)]) }
+    } else if verdict is .Some(.Hold) {
+        s.f("Keep {name} at {version}", [("name", name), ("version", f.component.version.clone())])
+    } else { s.f("Keep an eye on {name}", [("name", name)]) }
+    (title, if f.assessment is .Some(a) { without_ticks(a.summary) } else { "" })
+}
+
+/// Room for what ends a step (a button or an arrow), so the tags line up.
+const STEP_END: f32 = 84.0
+
+/// A row that opens what it is about, with an action of its own when there is one.
+priv fn step_row(s: State, mut v: ui.View<Msg>, row: Row, w: f32) {
+    let .Some(d) = s.data else { return }
+    let t = s.theme
+    let about = s.selection_of(row)
+    let (title, why) = s.step_words(row)
+    // The title already says the verdict.
+    let tag: Option<Pill> = match row {
+        .Finding(i) => if d.findings[i].assessment is .Some(a) { .Some(s.risk_pill(a.risk)) } else { .None }
+        .Check(i) => .Some(s.check_pill(d.checks[i]))
+        _ => .None
+    }
+    let tag_w = if tag is .Some(p) { p.width(s) + 12.0 } else { 0.0 }
+    let room = w - 28.0 - tag_w - STEP_END - 24.0
+    let g = open_row_to(s, mut v, "step:${about.key()}", "$title. $why", 11.0, .OpenInAttention(about.clone()))
+    v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 2.0 }) { mut v =>
+        say_in(s, mut v, "title", .UiStrong, title, t.text, room)
+        say_in(s, mut v, "why", .Caption, why, t.muted, room)
+    }
+    v.space()
+    if tag is .Some(p) { pill(s, mut v, "tag", p) }
+    v.row("end", ui.Box { w: .Fixed { pt: STEP_END }, align: .Center, justify: .End }) { mut v =>
+        let fix: Option<vigia.Fix> = if row is .Check(i) { d.checks[i].check.fix.clone() } else { .None }
+        if fix is .Some(f) && about is .Check(id) {
+            let busy = s.fixing == .Some(id.clone())
+            button(s, mut v, Button {
+                key: "step-fix", label: s.t(if busy { "Applying…" } else { "Fix…" }), size: .Small, help: f.action.describe(), disabled: !s.can_act() || s.fixing.is_some(), does: .Fix(id.clone())
+            })
+        } else { symbol(mut v, "chevron.right", 10.0, t.icon) }
+    }
+    v.end(move g)
+}
+
+/// A row of a card that goes somewhere. The caller closes it.
+fn open_row_to(s: State, mut v: ui.View<Msg>, key: str, label: str, tall: f32, move does: Msg) -> ui.Group {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(s.theme.touched()) })
+    let g = v.open_row(key, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, tall), style: st })
+    press(mut v, label, 0, move does)
+    g
+}
+
+// --- What it rests on ------------------------------------------------------------------------
+
+/// A share of a whole: its name, how many, its colour and the view that lists it.
+@derive(Eq, Show)
+struct Part { name: str, count: u64, color: u32, tab: Tab }
+
+priv fn verdicts(d: vigia.FindingsResponse, a: vigia.Verdict, b: vigia.Verdict) -> u64 {
+    let n: u64 = 0
+    for f in d.findings { if f.ignored.is_none() { if f.verdict() is .Some(x) { if x == a || x == b { n += 1 } } } }
+    n
+}
+
+fn State.component_parts(s: State, d: vigia.FindingsResponse) -> Vec<Part> {
+    let t = s.theme
+    let parts: Vec<Part> = [
+        Part { name: "Upgrade now", count: verdicts(d, .UpgradeNow, .UpgradeNow), color: t.danger.icon, tab: .Attention }
+        Part { name: "Hold or watch", count: verdicts(d, .Hold, .Watch), color: t.warning.icon, tab: .Attention }
+        Part { name: "Upgrade available", count: verdicts(d, .UpgradeOk, .UpgradeOk), color: t.info.icon, tab: .Components }
+        Part { name: "Clean", count: verdicts(d, .Clean, .Clean), color: t.success.icon, tab: .Components }
+        // Neither good nor bad, so without a hue. An analysis that could not tell is not
+        // the same as none.
+        Part { name: "Inconclusive", count: verdicts(d, .Unknown, .Unknown), color: t.muted, tab: .Components }
+    ]
+    let ignored: u64 = 0
+    for f in d.findings { if f.ignored.is_some() { ignored += 1 } }
+    let known = ignored
+    for p in parts { known += p.count }
+    parts.push(Part { name: "Not analyzed", count: d.findings.len() - known, color: t.no_state, tab: .Components })
+    parts.push(Part { name: "Ignored", count: ignored, color: t.muted, tab: .Ignored })
+    parts
+}
+
+fn State.check_parts(s: State, d: vigia.FindingsResponse) -> Vec<Part> {
+    let (fail_, pass, unknown): (u64, u64, u64) = (0, 0, 0)
+    for c in d.checks { match c.status { .Fail => fail_ += 1, .Pass => pass += 1, .Unknown => unknown += 1 } }
+    let t = s.theme
+    [
+        Part { name: "To fix", count: fail_, color: t.warning.icon, tab: .Attention }
+        Part { name: "Pass", count: pass, color: t.success.icon, tab: .Configuration }
+        Part { name: "Could not be read", count: unknown, color: t.no_state, tab: .Configuration }
+    ]
+}
+
+/// One whole and its parts: a segmented bar over a legend that has the figures, so nothing
+/// depends on telling two colours apart.
+priv fn breakdown_card(s: State, mut v: ui.View<Msg>, title: str, all: Vec<Part>, w: f32) {
+    let t = s.theme
+    let parts: Vec<Part> = []
+    let total: u64 = 0
+    for p in all {
+        total += p.count
+        if p.count > 0 { parts.push(p.clone()) }
+    }
+    let paper = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(t.layer1)), border_w: 1.0, border: .Some(t.rule()) })
+    v.col("breakdown:$title", ui.Box { w: .Fixed { pt: w }, gap: 12.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 14.0, bottom: 10.0 }, style: paper }) { mut v =>
+        v.row("head", ui.Box { align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            say(mut v, .UiStrong, s.t(title), t.text)
+            v.space()
+            say(mut v, .Caption, "$total", t.muted)
+        }
+        let track = v.style(ui.Style { corners: .Capsule, clip_children: true, bg: .Some(if parts.is_empty() { rgb(t.layer3) } else { ui.Color.clear() }) })
+        v.row("bar-room", ui.Box { pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.row("bar", ui.Box { h: .Fixed { pt: 8.0 }, gap: 2.0, style: track }) { mut v =>
+                // Every part can be seen, however small.
+                let room = w - 28.0 - 2.0 * (parts.len().to_f32() - 1.0) - 4.0 * parts.len().to_f32()
+                for p in parts {
+                    let st = v.style(ui.Style { radius: 1.0, bg: .Some(rgb(p.color)) })
+                    let part_w: f32 = 4.0 + room * p.count.to_f32() / total.to_f32()
+                    v.rect("bar:${p.name}", ui.Box { w: .Fixed { pt: part_w }, h: .Fill, style: st })
+                    listen(s, mut v, "bar:$title:${p.name}", s.f("{name}: {count} of {total}", [("name", s.t(p.name)), ("count", "${p.count}"), ("total", "$total")]), .None)
+                }
+            }
+        }
+        v.col("legend", ui.Box { gap: 1.0 }) { mut v =>
+            for p in parts {
+                let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.touched()) })
+                let g = v.open_row("part:${p.name}", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 4.0), style: st })
+                press(mut v, "${s.t(p.name)}: ${p.count}", 0, .Tab(p.tab))
+                let mark = v.style(ui.Style { radius: 2.0, bg: .Some(rgb(p.color)) })
+                v.rect("mark", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: mark })
+                say(mut v, .Ui, s.t(p.name), t.text)
+                v.space()
+                say(mut v, .Ui, "${p.count}", t.muted)
+                v.end(move g)
+            }
+        }
+    }
+}
+
+priv fn recent_runs(s: State, mut v: ui.View<Msg>, w: f32) {
+    if s.runs.is_empty() { return }
+    let t = s.theme
+    v.col("recent", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("title", ui.Box { min_h: 24.0, align: .Center }) { mut v =>
+            say(mut v, .UiStrong, s.t("Recent runs"), t.text)
+            v.space()
+            if s.runs.len() > RECENT { button(s, mut v, Button { key: "see-runs", label: s.t("See all"), look: .Ghost, size: .Small, does: .Tab(.Runs) }) }
+        }
+        card(s, mut v, "card") { mut v =>
+            for i in 0..std.num.min<u64>(s.runs.len(), RECENT) {
+                let r = s.runs[i]
+                if i > 0 { rule(s, mut v, "rule$i") }
+                let words = s.f("{count} analyzed", [("count", "${r.analyzed}")])
+                if !r.usage.is_empty() { words.push(" · ${r.usage.brief()}") }
+                let g = open_row_to(s, mut v, "recent-run:${r.id}", s.run_title(r.id), 8.0, .FollowRun(r.id))
+                dot(mut v, "dot", 7.0, s.run_pill(r.status).tint.icon)
+                say_in(s, mut v, "status", .Ui, capitalize(s.t(r.status.label())), t.text, 80.0)
+                say_in(s, mut v, "when", .Caption, "${s.local(r.started_at)}, ${s.ago(r.started_at)}", t.muted, w - 28.0 - 7.0 - 80.0 - 48.0 - s.metrics.width(.Caption, words) - 4.0)
+                v.space()
+                say(mut v, .Caption, words, t.muted)
+                v.end(move g)
+            }
+        }
+    }
+}
+
+// --- The first time --------------------------------------------------------------------------
+
+priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32) {
+    let t = s.theme
+    let does: [(str, str, str); 3] = [
+        ("shippingbox", "Lists what is installed", "Packages, command-line tools and apps, with commands that only read.")
+        ("shield", "Looks for known vulnerabilities", "Names and versions are checked against Homebrew's scanner and OSV.dev.")
+        ("sparkles", "Asks the AI what matters here", "It sees names, versions and known advisories; never paths, settings or their values.")
+    ]
+    v.col("welcome", ui.Box { gap: 24.0 }) { mut v =>
+        v.col("head", ui.Box { gap: 4.0 }) { mut v =>
+            paragraph(s, mut v, "title", .Display, s.t("Find out what needs attention on this Mac"), t.text, w)
+            paragraph(s, mut v, "about", .Ui, s.t("The first run takes a few minutes. You can close the window: it goes on in the background."), t.muted, w)
+        }
+        v.col("what", ui.Box { gap: 8.0 }) { mut v =>
+            section_title(s, mut v, s.t("What a run does"))
+            card(s, mut v, "card") { mut v =>
+                for i in 0..does.len() {
+                    if i > 0 { rule(s, mut v, "rule$i") }
+                    v.row_at("part", i, ui.Box { gap: 12.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+                        v.row("mark", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v => symbol(mut v, does[i].0, 15.0, t.icon) }
+                        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                            say_in(s, mut v, "title", .UiStrong, s.t(does[i].1), t.text, w - 58.0)
+                            paragraph(s, mut v, "about", .Caption, s.t(does[i].2), t.muted, w - 58.0)
+                        }
+                    }
+                }
+            }
+        }
+        if s.first_language().is_some() {
+            paragraph(s, mut v, "language", .Caption, s.t("The analyses will be in the language of this window. You can choose another in AI analysis, under Settings."), t.muted, w)
+        }
+        buttons(s, mut v, "acts", [
+            Button { key: "first-run", label: s.t("Start the first run"), look: .Contrast, size: .Large, disabled: !s.can_act(), does: .FirstRun }
+            Button { key: "first-provider", label: s.t("Choose the AI provider"), look: .Ghost, size: .Large, does: .ChooseProvider }
+        ], w)
+    }
+}

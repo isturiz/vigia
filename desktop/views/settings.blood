@@ -1,0 +1,451 @@
+/// The settings, which take the whole window: a panel with the way back, a search and the
+/// sections, and the section on show. The app's own preferences apply at once; edits to
+/// the analysis stay in a draft until saved, and the service writes them to `config.toml`
+/// keeping its comments.
+namespace vigia.desktop
+
+const PANEL_WIDTH: f32 = 200.0
+/// As wide as a section gets: its controls should stay near what they are about.
+const SETTINGS_MEASURE: f32 = 680.0
+/// Between the panel and the section.
+const PANEL_GAP: f32 = 36.0
+/// Text fields and menus, which sit to the right of their explanation.
+const CONTROL: f32 = 208.0
+/// Where Anthropic's API keys are created.
+const API_KEYS: str = "https://platform.claude.com/settings/keys"
+
+fn settings_page(s: State, mut v: ui.View<Msg>, window: f32) {
+    let searching = s.settings_search.trim()
+    let w = std.num.min<f32>(SETTINGS_MEASURE, window - PANEL_WIDTH - PANEL_GAP * 2.0 - 40.0)
+    // The panel and the section sit together in the middle of the window, and the section's
+    // column goes on to its edge so that it scrolls from there.
+    let left = std.num.max<f32>((window - PANEL_WIDTH - PANEL_GAP - w) / 2.0, 20.0)
+    v.row("settings", ui.Box.fill()) { mut v =>
+        v.col("side", ui.Box { w: .Fixed { pt: left + PANEL_WIDTH }, h: .Fill }) { mut v =>
+            v.row("bar", ui.Box { h: .Fixed { pt: BAR } }) { mut v => v.space() }
+            titlebar(mut v)
+            v.col("panel", ui.Box { pad: ui.Insets { left } }) { mut v => settings_panel(s, mut v, searching != "") }
+        }
+        v.col("page", ui.Box.fill()) { mut v =>
+            settings_bar(s, mut v)
+            // Each section remembers how far it was scrolled.
+            v.scroll("settings:${if searching == "" { s.section.title() } else { "search" }}", ui.Box.fill()) { mut v =>
+                v.col("content", ui.Box { w: .Fixed { pt: w + PANEL_GAP }, gap: 24.0, pad: ui.Insets { left: PANEL_GAP, bottom: 40.0 } }) { mut v =>
+                    if searching == "" { section_page(s, mut v, w) } else { settings_results(s, mut v, searching, w) }
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_panel(s: State, mut v: ui.View<Msg>, searching: bool) {
+    side_row(s, mut v, "close-settings", "arrow.left", s.t("Back to app"), "", false, false, .CloseSettings)
+    v.col("search-room", ui.Box { pad: ui.Insets { top: 20.0, bottom: 12.0 } }) { mut v => field(s, mut v, "settings-search", .SettingsSearch, s.t("Search"), s.settings_search, .Fill, "magnifyingglass") }
+    v.col("sections", ui.Box { gap: 1.0 }) { mut v =>
+        for section in SECTIONS {
+            if section.opens_group() { gap(mut v, "before:${section.title()}", 14.0) }
+            let icon = match section {
+                .Preferences => "slider.horizontal.3"
+                .Shortcuts => "keyboard"
+                .Analysis => "brain"
+                .Runs => "clock.arrow.circlepath"
+                .Sources => "shippingbox"
+                .About => "info.circle"
+            }
+            side_row(s, mut v, "section:${section.title()}", icon, s.t(section.title()), if s.section_edited(section) { s.t("Edited") } else { "" }, false, !searching && s.section == section, .Section(section))
+        }
+    }
+}
+
+/// The window's titlebar over the content. Only with changes to the analysis does it show
+/// anything: what is left to do, and saving or discarding them.
+priv fn settings_bar(s: State, mut v: ui.View<Msg>) {
+    v.row("bar", ui.Box { h: .Fixed { pt: BAR }, gap: 8.0, align: .Center, justify: .End, pad: ui.Insets { left: PANEL_GAP, right: 16.0 } }) { mut v =>
+        if !s.settings_dirty() { return }
+        let problem = s.settings_problem()
+        say(mut v, .Caption, s.t(problem ?? "Unsaved changes"), s.theme.muted)
+        button(s, mut v, Button { key: "discard-settings", label: s.t("Discard"), look: .Ghost, does: .DiscardSettings })
+        button(s, mut v, Button {
+            key: "save-settings", label: s.t(if s.saving { "Saving…" } else { "Save" }), look: .Contrast, help: s.t("Save the analysis settings to config.toml  ⌘S")
+            disabled: problem.is_some() || s.saving || !s.can_act(), does: .SaveSettings
+        })
+    }
+    titlebar(mut v)
+}
+
+/// How a setting is changed.
+enum Control {
+    Switch { on: bool, does: Msg }
+    Menu(Menu)
+    Stepper { value: str, down: Msg, up: Msg }
+    Field { which: Field, placeholder: str, value: str, w: f32 }
+    ApiKey
+    Model
+    Language
+    Words(str)
+    Keys(str)
+    Path(str)
+}
+
+struct Setting {
+    key: str
+    title: str
+    about: str = ""
+    /// Words that also find it, besides the ones it shows.
+    words: str = ""
+    control: Control
+}
+
+/// Whether it has every word of the search somewhere.
+priv fn Setting.matches(x: Setting, s: State, section: Section, terms: Vec<str>) -> bool {
+    let all = "${s.t(section.title())} ${x.title} ${x.about} ${x.words}".lower()
+    for term in terms { if !all.contains(term) { return false } }
+    true
+}
+
+priv fn section_page(s: State, mut v: ui.View<Msg>, w: f32) {
+    v.col("heading", ui.Box { gap: 4.0 }) { mut v =>
+        say(mut v, .Heading, s.t(s.section.title()), s.theme.text)
+        paragraph(s, mut v, "about", .Ui, s.t(s.section.about()), s.theme.muted, w)
+    }
+    if s.settings_of(s.section) is .Some(all) { settings_card(s, mut v, "card", move all, w) } else { settings_missing(s, mut v, w) }
+}
+
+/// Every setting that has all the words of the search, under its section.
+priv fn settings_results(s: State, mut v: ui.View<Msg>, search: str, w: f32) {
+    let terms = search.lower().split_whitespace()
+    let (any, missing) = (false, false)
+    for section in SECTIONS {
+        let .Some(all) = s.settings_of(section) else {
+            missing = true
+            continue
+        }
+        let found: Vec<Setting> = []
+        for x in move all { if x.matches(s, section, terms) { found.push(move x) } }
+        if found.is_empty() { continue }
+        any = true
+        let g = v.open_col("found:${section.title()}", ui.Box { gap: 8.0 })
+        say(mut v, .Caption, s.t(section.title()), s.theme.muted)
+        settings_card(s, mut v, "card", move found, w)
+        v.end(move g)
+    }
+    if missing { settings_missing(s, mut v, w) } else if !any { paragraph(s, mut v, "none", .Caption, s.f("No setting matches “{search}”.", [("search", search.clone())]), s.theme.muted, w) }
+}
+
+/// The analysis settings while they load, or why they could not be read.
+priv fn settings_missing(s: State, mut v: ui.View<Msg>, w: f32) {
+    let .Some(why) = s.settings_error else {
+        say(mut v, .Caption, s.t("Loading the analysis settings…"), s.theme.muted)
+        return
+    }
+    v.col("settings-error", ui.Box { gap: 10.0 }) { mut v =>
+        say(mut v, .Ui, s.t("The analysis settings could not be read."), s.theme.text)
+        paragraph(s, mut v, "why", .Caption, s.t(why), s.theme.muted, w)
+        button(s, mut v, Button { key: "settings-retry", label: s.t("Try again"), disabled: !s.can_act(), does: .RetrySettings })
+    }
+}
+
+/// Settings in one surface, with a rule between them that keeps clear of its border.
+priv fn settings_card(s: State, mut v: ui.View<Msg>, key: str, move all: Vec<Setting>, w: f32) {
+    let t = s.theme
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(t.layer1)), border_w: 1.0, border: .Some(t.rule()) })
+    let g = v.open_col(key, ui.Box { pad: ui.Insets.xy(16.0, 2.0), style: st })
+    let i: u64 = 0
+    for x in move all {
+        if i > 0 { rule(s, mut v, "rule$i") }
+        i += 1
+        setting_row(s, mut v, move x, w - 32.0)
+    }
+    v.end(move g)
+}
+
+/// How wide the control of a setting is.
+priv fn Control.width(c: Control, s: State) -> f32 {
+    match c {
+        .Switch { .. } => 38.0
+        .Stepper { .. } => 28.0 + 4.0 + 48.0 + 4.0 + 28.0
+        .Field { w, .. } => w
+        .Menu(_) | .Language => CONTROL
+        .Model => CONTROL + 32.0
+        .ApiKey => if s.api_key_saved() { 90.0 } else { CONTROL + 8.0 + s.save_key_button().width(s) }
+        .Words(words) => s.metrics.width(.Ui, words) + 2.0
+        .Keys(words) => s.metrics.width(.Mono, words) + 2.0
+        .Path(_) => 300.0
+    }
+}
+
+priv fn setting_row(s: State, mut v: ui.View<Msg>, move x: Setting, w: f32) {
+    let t = s.theme
+    let room = w - x.control.width(s) - 24.0
+    let g = v.open_row(x.key, ui.Box { gap: 24.0, align: .Center, pad: ui.Insets.xy(0.0, if x.about == "" { 9.0 } else { 14.0 }) })
+    v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 4.0 }) { mut v =>
+        paragraph(s, mut v, "title", .UiStrong, x.title, t.text, room)
+        if x.about != "" { paragraph(s, mut v, "about", .Ui, x.about, t.muted, room) }
+        if x.key == "provider-setting" { provider_state(s, mut v, room) }
+        if x.key == "api-key" && !s.api_key_saved() { link(s, mut v, "create-api-key", API_KEYS, room) }
+    }
+    let title = x.title.clone()
+    match move x.control {
+        .Switch { on, does } => switch_(s, mut v, title, on, move does)
+        .Menu(menu) => picker(s, mut v, menu, title)
+        .Stepper { value, down, up } => v.row("stepper", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            icon_button(s, mut v, "less", "minus", "${s.t("Less")}: $title", s.t("Less"), .Neutral, 28.0, false, down.clone())
+            v.row("value", ui.Box { w: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v => say(mut v, .Mono, value, t.text) }
+            icon_button(s, mut v, "more", "plus", "${s.t("More")}: $title", s.t("More"), .Neutral, 28.0, false, up.clone())
+        }
+        .Field { which, placeholder, value, w: wide } => field(s, mut v, "field", which, placeholder, value, .Fixed { pt: wide }, "")
+        .ApiKey => api_key_control(s, mut v)
+        .Model => model_control(s, mut v)
+        .Language => v.col("language", ui.Box { w: .Fixed { pt: CONTROL }, gap: 8.0 }) { mut v =>
+            picker(s, mut v, .Language, title)
+            if s.custom_language { field(s, mut v, "language-name", .Language, s.t("Català, Japanese…"), s.language_edit, .Fill, "") }
+        }
+        .Words(words) => say(mut v, .Ui, words, t.text)
+        .Keys(words) => say(mut v, .Mono, words, t.text)
+        .Path(words) => copyable(s, mut v, "copy-config-file", words, 300.0)
+    }
+    v.end(move g)
+}
+
+priv fn switch_(s: State, mut v: ui.View<Msg>, label: str, on: bool, move does: Msg) {
+    let t = s.theme
+    v.stack("switch", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        let off = if t.dark { 0x4a4a4au32 } else { 0xcfcfcfu32 }
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(if on { t.accent } else { off })), font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero() })
+        v.button_box("track", label, .Fill, .Fill, track, does.clone())
+        v.describe_switch(on)
+        v.row("rail", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: if on { 16.0 } else { 2.0 } } }) { mut v =>
+            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(0xffffff)), transition: .Curve(motion.SNAP.enter), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.2 })
+            v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+            v.decorative()
+        }
+    }
+}
+
+/// The chosen option of a setting, which opens the others when pressed.
+fn picker(s: State, mut v: ui.View<Msg>, menu: Menu, label: str) {
+    let t = s.theme
+    let shown = s.chosen(menu)
+    let st = v.style(ui.Style {
+        radius: 6.0, bg: .Some(rgb(if t.dark { 0x2c2c2c } else { t.base })), hover_bg: .Some(t.shaded(if t.dark { 0x2c2c2c } else { t.base }, t.hover))
+        border_w: 1.0, border: .Some(if t.dark { t.rule() } else { t.edge() })
+    })
+    let key = "menu:${s.menu_name(menu)}"
+    let g = v.open_row(key, ui.Box { w: .Fixed { pt: CONTROL }, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st })
+    let open = s.menu == .Some(menu)
+    press(mut v, "$label: $shown", if open { ui.EXPANDED } else { 0 }, .OpenMenu { menu, at: Anchor {} })
+    say_in(s, mut v, "chosen", .Ui, if shown == "" { s.t(if menu is .Model { "Choose a model" } else { "Choose" }) } else { shown }, if shown == "" { t.faint } else { t.text }, CONTROL - 20.0 - 20.0)
+    symbol(mut v, "chevron.down", 9.0, t.icon)
+    v.end(move g)
+    // Where it is, to open them next to it.
+    v.on_input(|move e| {
+        let at = Anchor { x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h }
+        match e.kind {
+            .Down { button, .. } => if button is .Left { .Send(.OpenMenu { menu, at }) } else { .Pass }
+            .Key { key: pressed, .. } => if pressed is .Enter | .Space | .Down { .Send(.OpenMenu { menu, at }) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+fn State.menu_name(s: State, menu: Menu) -> str {
+    match menu { .Interface => "interface", .Scheme => "scheme", .Provider => "provider", .Model => "model", .Effort => "effort", .Language => "language" }
+}
+
+/// Whether the provider can analyze, under what it is.
+priv fn provider_state(s: State, mut v: ui.View<Msg>, w: f32) {
+    let .Some(d) = s.draft else { return }
+    let t = s.theme
+    let (color, words) = if s.provider_status(d.agent.provider) is .Some(status) {
+        if status.problem() is .Some(problem) { (t.danger.icon, s.told(problem)) } else { (t.success.icon, s.ready_words(status)) }
+    } else { (t.icon_faint, s.t("Its state is unknown")) }
+    v.row("provider-status", ui.Box { gap: 8.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => dot(mut v, "dot", 7.0, color) }
+        paragraph(s, mut v, "words", .Caption, words, t.muted, w - 15.0)
+    }
+}
+
+priv fn State.api_key_saved(s: State) -> bool { if s.provider_status(.Anthropic) is .Some(status) { status.signed_in == .Some(true) } else { false } }
+
+priv fn State.save_key_button(s: State) -> Button {
+    Button { key: "save-api-key", label: s.t(if s.key_busy { "Checking…" } else { "Save key" }), disabled: !s.can_act() || s.key_busy || s.key_edit.value.trim() == "", does: .SaveApiKey }
+}
+
+/// The Anthropic API key: typed once, then only known to exist.
+priv fn api_key_control(s: State, mut v: ui.View<Msg>) {
+    if s.api_key_saved() {
+        button(s, mut v, Button { key: "forget-api-key", label: s.t(if s.key_busy { "Removing…" } else { "Remove" }), disabled: !s.can_act() || s.key_busy, does: .ForgetApiKey })
+        return
+    }
+    v.row("api-key", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        secret_field(s, mut v, "key", "sk-ant-…", CONTROL)
+        button(s, mut v, s.save_key_button())
+    }
+}
+
+priv fn model_control(s: State, mut v: ui.View<Msg>) {
+    let .Some(d) = s.draft else { return }
+    let provider = d.agent.provider
+    let loading = s.models[provider_place(provider)] is .Loading
+    v.col("model", ui.Box { w: .Fixed { pt: CONTROL + 32.0 }, gap: 8.0, align: .End }) { mut v =>
+        v.row("line", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            icon_button(s, mut v, "reload-models", "arrow.clockwise", s.t("Reload the models"), s.t("Ask the provider for its models again"), .Ghost, 28.0, loading || !s.can_act(), .ReloadModels(provider))
+            picker(s, mut v, .Model, s.t("Model"))
+        }
+        if s.custom_model { field(s, mut v, "model-id", .Model, if provider is .Opencode { "provider/model" } else { "claude-opus-5-6" }, s.model_edit, .Fixed { pt: CONTROL }, "") }
+    }
+}
+
+// --- What each section has --------------------------------------------------------------------
+
+/// The settings of a section, or `None` while the ones it needs are not there: only the
+/// analysis needs the service.
+fn State.settings_of(s: State, section: Section) -> Option<Vec<Setting>> {
+    match section {
+        .Preferences => .Some(s.preference_settings())
+        .Shortcuts => .Some(s.shortcut_settings())
+        .About => .Some(s.about_settings())
+        _ => {
+            let .Some(d) = s.draft else { return .None }
+            .Some(match section {
+                .Analysis => s.analysis_settings(d)
+                .Runs => s.run_settings(d)
+                _ => s.source_settings(d)
+            })
+        }
+    }
+}
+
+priv fn State.preference_settings(s: State) -> Vec<Setting> {
+    [
+        Setting {
+            key: "interface-language", title: s.t("Language"), about: s.t("Of the interface. The analyses have a language of their own, under AI analysis.")
+            words: s.t("translation interface language"), control: .Menu(.Interface)
+        }
+        Setting { key: "appearance", title: s.t("Color scheme"), about: s.t("Whether vigia follows the system, or is always light or dark."), words: s.t("appearance theme mode"), control: .Menu(.Scheme) }
+        Setting {
+            key: "notifications", title: s.t("Notifications"), about: s.t("A macOS notification when a run finds something new while vigia is in the background.")
+            control: .Switch { on: s.prefs.notifications, does: .Notifications }
+        }
+        Setting { key: "confirm-fixes", title: s.t("Ask before applying fixes"), about: s.t("Show the exact command and wait for confirmation."), control: .Switch { on: s.prefs.confirm_fixes, does: .ConfirmFixes } }
+    ]
+}
+
+priv fn State.shortcut_settings(s: State) -> Vec<Setting> {
+    let all: Vec<Setting> = []
+    for (keys, what) in s.shortcuts() { all.push(Setting { key: "shortcut:$what", title: what.clone(), words: s.t("keyboard keys"), control: .Keys(keys.clone()) }) }
+    all
+}
+
+/// Who analyzes, with which model, how hard it thinks and in what language.
+priv fn State.analysis_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
+    let provider = d.agent.provider
+    let how = s.t(match provider {
+        .Claude => "Claude Code with your account, within your plan's limits."
+        .Anthropic => "Anthropic's API; every analysis is billed to your account."
+        .Opencode => "OpenCode with the accounts connected there; the model's vendor receives the data."
+    })
+    let all: Vec<Setting> = [
+        Setting {
+            key: "agent-enabled", title: s.t("Analyze with AI"), about: s.t("Off: vigia still inventories, scans and checks settings, without the provider.")
+            control: .Switch { on: d.agent.enabled, does: .Edit(.AgentEnabled) }
+        }
+        Setting {
+            key: "provider-setting", title: s.t("Provider"), about: s.f("{how} The AI sees names, versions and known advisories; never paths, settings or their values.", [("how", how)])
+            words: s.t("claude code anthropic api opencode privacy"), control: .Menu(.Provider)
+        }
+    ]
+    if provider is .Anthropic {
+        all.push(Setting { key: "api-key", title: s.t("API key"), control: .ApiKey
+            about: s.t(if s.api_key_saved() { "Saved in the macOS keychain." } else { "Checked with Anthropic, then kept in the macOS keychain and never in config.toml." })
+        })
+    }
+    all.push(Setting { key: "model-setting", title: s.t("Model"), about: s.model_words(d), control: .Model })
+    if s.custom_model || d.agent.model != "" {
+        let about = s.t("How much the model thinks before answering. More finds more and uses more tokens.")
+        if s.efforts().is_empty() {
+            all.push(Setting { key: "effort-setting", title: s.t("Effort"), about, control: .Words(s.t("Fixed by the model")) })
+        } else {
+            all.push(Setting { key: "effort-setting", title: s.t("Effort"), about, words: s.t("thinking reasoning cost"), control: .Menu(.Effort) })
+        }
+    }
+    all.push(Setting {
+        key: "language-setting", title: s.t("Analysis language"), words: s.t("translation"), control: .Language
+        about: s.t("Summaries, rationales and fixes are written in it. After a change, components are analyzed again gradually, within the per-run limit.")
+    })
+    all
+}
+
+/// What is known of the models: the chosen one, how many there are, or why there are none.
+priv fn State.model_words(s: State, d: vigia.Settings) -> str {
+    match s.models[provider_place(d.agent.provider)] {
+        .Loading => s.f("Asking {name} for its models…", [("name", d.agent.provider.name())])
+        .Failed(why) => s.f("The models could not be listed: {err}", [("err", s.told(why))])
+        .Ready(models) => {
+            let available = s.n("models available", models.len())
+            if !s.custom_model { for m in models { if m.id == d.agent.model && m.description != "" { return "${m.description} · $available" } } }
+            available
+        }
+        .Unasked => s.t("The list appears once the API key is saved.")
+    }
+}
+
+priv fn State.run_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
+    [
+        Setting {
+            key: "schedule-enabled", title: s.t("Daily run"), about: s.t("A run missed while the Mac slept catches up when it wakes."), words: s.t("schedule [search]")
+            control: .Switch { on: d.schedule.enabled, does: .Edit(.ScheduleEnabled) }
+        }
+        Setting {
+            key: "schedule", title: s.t("Time"), about: s.t("When it starts, as HH:MM local time."), words: s.t("schedule hour daily")
+            control: .Field { which: .Time, placeholder: "09:30", value: s.time_edit.clone(), w: 72.0 }
+        }
+        Setting {
+            key: "max-per-run", title: s.t("Components per run"), about: s.t("The most urgent go first; the rest wait for the next run."), words: s.t("limit maximum cost")
+            control: .Stepper { value: "${d.agent.max_per_run}", down: .Edit(.MaxPerRun(false)), up: .Edit(.MaxPerRun(true)) }
+        }
+        Setting {
+            key: "concurrency", title: s.t("Analyses at the same time"), about: s.t("More finish a run sooner; the tokens are the same."), words: s.t("parallel concurrency")
+            control: .Stepper { value: "${d.agent.concurrency}", down: .Edit(.Concurrency(false)), up: .Edit(.Concurrency(true)) }
+        }
+        Setting {
+            key: "timeout", title: s.t("Time limit"), about: s.t("Minutes an analysis may take before it counts as failed."), words: "timeout"
+            control: .Stepper { value: "${d.agent.timeout_minutes}", down: .Edit(.Timeout(false)), up: .Edit(.Timeout(true)) }
+        }
+    ]
+}
+
+priv fn State.source_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
+    let x = d.sources
+    [
+        s.toggle("source-homebrew", "Homebrew", "Formulae and casks", x.homebrew, .Homebrew)
+        s.toggle("source-npm", "npm", "Global packages", x.npm, .Npm)
+        s.toggle("source-pnpm", "pnpm", "Global packages", x.pnpm, .Pnpm)
+        s.toggle("source-bun", "Bun", "Global packages", x.bun, .Bun)
+        s.toggle("source-uv", "uv", "Python tools", x.uv, .Uv)
+        s.toggle("source-pipx", "pipx", "Python tools", x.pipx, .Pipx)
+        s.toggle("source-cargo", "Cargo", "Programs installed with cargo install", x.cargo, .CargoPackages)
+        s.toggle("source-apps", "Applications", "Apps in /Applications and ~/Applications", x.apps, .Apps)
+        s.toggle("source-apple", "Apple's apps", "Include com.apple.* apps, which macOS updates itself", x.apps_include_apple, .AppleApps)
+        s.toggle("checks-builtin", "Built-in checks", "Telemetry and install-script settings vigia checks without the AI", d.checks.builtin, .BuiltinChecks)
+    ]
+}
+
+priv fn State.toggle(s: State, key: str, title: str, about: str, on: bool, edit: Edit) -> Setting {
+    Setting { key: key.clone(), title: s.t(title), about: s.t(about), control: .Switch { on, does: .Edit(edit) } }
+}
+
+priv fn State.about_settings(s: State) -> Vec<Setting> {
+    let service = if s.connection is .Offline(_) { s.t("Not running") } else if s.health is .Some(h) { s.f("Running, {version}", [("version", h.version.clone())]) } else { s.t("Connecting…") }
+    let all: Vec<Setting> = [
+        Setting { key: "about-app", title: s.t("App"), about: s.t("This window: a client of the service, like the command line."), words: "version", control: .Words(vigia.VERSION) }
+        Setting { key: "about-service", title: s.t("Service"), about: s.t("Runs in the background, with or without this window."), words: s.t("version server"), control: .Words(service) }
+    ]
+    if s.settings is .Some(response) {
+        all.push(Setting {
+            key: "about-config", title: s.t("Settings file"), about: s.t("Everything but this app's preferences. You can also edit it by hand."), words: s.t("config.toml path")
+            control: .Path(response.config_file.clone())
+        })
+    }
+    all
+}

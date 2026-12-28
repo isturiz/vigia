@@ -1,0 +1,181 @@
+/// launchd integration and `vigia doctor`.
+namespace vigia.cli
+
+/// The name of the service.
+const LABEL: str = "local.vigia.server"
+/// Bundle id of the desktop app (`scripts/install-desktop.sh`).
+const DESKTOP_ID: str = "local.vigia.desktop"
+
+priv fn plist_path(paths: vigia.Paths) -> str { std.path.join(paths.home, "Library/LaunchAgents/$LABEL.plist") }
+
+/// Runs a program of macOS and answers how it ended.
+priv fn system(program: str, args: Vec<str>) -> vigia.Ended needs { std.sys.Host } fails { Failed } {
+    provide { vigia.Halt.Never } {
+        try { vigia.Exec { program: program.clone(), args: args.clone(), seconds: 60 }.run()? } catch { e => fail failed("cannot run $program: ${e.message()}") }
+    }
+}
+
+priv fn launchctl(args: Vec<str>) -> vigia.Ended needs { std.sys.Host } fails { Failed } { system("/bin/launchctl", args)? }
+
+/// Where launchd keeps the user's services.
+priv fn domain() -> str needs { std.sys.Host } fails { Failed } { "gui/${system("/usr/bin/id", ["-u"])?.stdout.trim()}" }
+
+priv fn wait(ms: i64) needs { std.sys.Host, std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms)) ?? () }
+
+/// Creates the private state directories.
+priv fn prepare(paths: vigia.Paths) needs { std.sys.Fs } fails { Failed } {
+    try { paths.ensure()? } catch { std.sys.IoError { path, kind } => fail failed("cannot create $path: ${vigia.describe(kind)}") }
+}
+
+priv fn read_config(paths: vigia.Paths) -> vigia.Config needs { std.sys.Fs } fails { Failed } {
+    try { vigia.Config.load(paths.config_file)? } catch { vigia.ConfigError { message } => fail failed(message) }
+}
+
+/// The launchd agent that runs this program.
+priv fn launch_agent(paths: vigia.Paths, program: str, variables: Vec<(str, str)>) -> str {
+    let dirs: Vec<str> = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    for dir in [".local/bin", ".cargo/bin", ".bun/bin"] { dirs.push(std.path.join(paths.home, dir)) }
+    let env: Vec<(str, std.json.Value)> = [("PATH", .Str(std.text.join(dirs, ":")))]
+    for v in variables { env.push((v.0.clone(), .Str(v.1.clone()))) }
+    let log = vigia.json_text(paths.server_log())
+    vigia.plist_xml(vigia.json_object([
+        ("Label", vigia.json_text(LABEL)), ("ProgramArguments", vigia.json_list([vigia.json_text(program), vigia.json_text("serve")])),
+        ("RunAtLoad", .Bool(true)), ("KeepAlive", .Bool(true)), ("ThrottleInterval", std.json.Value.from_u64(30)), ("ProcessType", vigia.json_text("Background")),
+        ("LowPriorityIO", .Bool(true)), ("EnvironmentVariables", vigia.json_object(env)), ("StandardOutPath", log.clone()), ("StandardErrorPath", log),
+    ]))
+}
+
+priv fn service_install(paths: vigia.Paths, client: vigia.Client) needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+    prepare(paths)?
+    let _ = try { read_config(paths)? } catch { Failed { why } => fail failed("fix the configuration before installing the service: $why") }
+    // Another vigia would use the same socket and database: both at once would fight for them.
+    if (try client.health()) is .Ok(health) {
+        let ours = launchctl(["print", "${domain()?}/$LABEL"])?
+        if !ours.success() || launchd_field(ours.stdout, "pid") != "${health.pid}" {
+            fail failed("another vigia server (pid ${health.pid}) already answers on ${client.socket}; stop it first, or give this one its own VIGIA_STATE_DIR")
+        }
+    }
+    let program = self_program()?
+    if program.contains("/build/") {
+        std.sys.Stdio.eprintln("warning: $program is a build artifact; install a stable binary first (`scripts/install.sh`).")
+    }
+    let variables: Vec<(str, str)> = []
+    // OpenCode keeps its accounts in XDG_DATA_HOME.
+    for name in ["VIGIA_STATE_DIR", "VIGIA_CONFIG", "VIGIA_SOCKET", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        if std.sys.Env.var(name) is .Some(value) { if !value.is_empty() { variables.push((name.clone(), value.clone())) } }
+    }
+    let file = plist_path(paths)
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+    std.sys.write_text(file, launch_agent(paths, program, variables))?
+
+    // Replace a previous installation. `bootout` returns before the old job is gone (the
+    // server takes a moment to shut down), and bootstrapping over it fails with "5:
+    // Input/output error": wait for it, and retry briefly.
+    let gui = domain()?
+    let target = "$gui/$LABEL"
+    if launchctl(["bootout", target.clone()])?.success() {
+        for _ in 0..40 {
+            if !launchctl(["print", target.clone()])?.success() { break }
+            wait(250)
+        }
+    }
+    for attempt in 1..=5 {
+        let ended = launchctl(["bootstrap", gui.clone(), file.clone()])?
+        if ended.success() { break }
+        if attempt == 5 { fail failed("launchctl bootstrap failed: ${ended.stderr.trim()}") }
+        wait(1000)
+    }
+    for _ in 0..40 {
+        if (try client.health()) is .Ok(health) {
+            say_line("vigia ${health.version} running (pid ${health.pid}) as $LABEL.\nPlist: $file\nLogs:  ${paths.server_log()}")?
+            return
+        }
+        wait(250)
+    }
+    fail failed("the service was loaded but does not answer yet; check `vigia service logs`")
+}
+
+priv fn service_uninstall(paths: vigia.Paths) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+    let _ = launchctl(["bootout", "${domain()?}/$LABEL"])?
+    let file = plist_path(paths)
+    if std.sys.Fs.exists(file)? {
+        std.sys.Fs.remove(file)?
+        say_line("Removed $file and stopped the service.")?
+    } else { say_line("The service is not installed.")? }
+}
+
+/// A value of what `launchctl print` says.
+priv fn launchd_field(text: str, name: str) -> str {
+    for line in text.lines() { if (try line.trim().strip_prefix("$name = ")) is .Ok(value) { return value.clone() } }
+    "?"
+}
+
+priv fn service_status(paths: vigia.Paths, client: vigia.Client) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+    let file = plist_path(paths)
+    say_line("plist   ${if std.sys.Fs.exists(file)? { file } else { "not installed" }}")?
+    let ended = launchctl(["print", "${domain()?}/$LABEL"])?
+    if ended.success() {
+        say_line("launchd state ${launchd_field(ended.stdout, "state")} · pid ${launchd_field(ended.stdout, "pid")} · last exit ${launchd_field(ended.stdout, "last exit code")}")?
+    } else { say_line("launchd not loaded")? }
+    match (try client.health()) {
+        .Ok(health) => {
+            say_line("server  vigia ${health.version} · pid ${health.pid} · socket ${client.socket}")?
+            if health.last_run is .Some(run) { say_line("        last run #${run.id} ${run.status.label()} ${ago(run.started_at)}")? }
+        }
+        .Err(e) => say_line("server  not reachable: ${e.message()}")?
+    }
+}
+
+priv fn service_logs(paths: vigia.Paths, lines: u64) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+    let file = paths.server_log()
+    let text = (try std.sys.Fs.read(file)).ok() ?? fail failed("no log at $file")
+    let all = std.text.from_utf8_lossy(text).lines()
+    for i in (if all.len() > lines { all.len() - lines } else { 0 })..all.len() { say_line(all[i])? }
+}
+
+priv fn doctor(paths: vigia.Paths, client: vigia.Client, s: Style) needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+    say_line(s.bold("Paths"))?
+    say_line("  config  ${paths.config_file}")?
+    let config = vigia.Config {}
+    match (try read_config(paths)) {
+        .Ok(read) => {
+            config = read.clone()
+            say_line("          ${s.green(if std.sys.Fs.exists(paths.config_file)? { "valid" } else { "missing (defaults)" })}")?
+        }
+        .Err(e) => say_line("          ${s.red(e.why)}")?
+    }
+    say_line("  state   ${paths.state_dir}")?
+
+    let tooling = vigia.Tooling.detect(paths.home)
+    say_line(s.bold("AI analysis"))?
+    for p in provider_states(config.agent, tooling) {
+        let mine = p.provider == config.agent.provider
+        let state = if p.problem() is .Some(why) { if mine && config.agent.enabled { s.red(why) } else { s.dim(why) } } else { s.green(p.ready()) }
+        say_line("  ${pad(p.provider.name(), 14)} $state${if mine { " ${s.bold("(in use, ${config.agent.model})")}" } else { "" }}")?
+    }
+
+    say_line(s.bold("Tools"))?
+    for tool in ["brew", "npm", "pnpm", "bun", "uv", "pipx", "cargo"] { say_line("  ${pad(tool, 7)} ${s.dim(tooling.resolve(tool) ?? "not installed")}")? }
+
+    say_line(s.bold("Service"))?
+    let app = std.sys.Fs.exists(std.path.join(paths.home, "Applications/vigia.app"))?
+    say_line("  desktop ${if app { s.green("installed (`vigia desktop` opens it)") } else { s.yellow("not installed (scripts/install-desktop.sh)") }}")?
+    say_line("  launchd ${if std.sys.Fs.exists(plist_path(paths))? { s.green("installed") } else { s.yellow("not installed (`vigia service install`)") }}")?
+    match (try client.health()) {
+        .Ok(health) => {
+            say_line("  server  ${s.green("running, pid ${health.pid}")}")?
+            say_line("  run     ${if health.last_run is .Some(run) { "#${run.id} ${run.status.label()} ${ago(run.started_at)}" } else { s.yellow("no runs yet (`vigia run`)") }}")?
+        }
+        .Err(_) => say_line("  server  ${s.red("not running")}")?
+    }
+}
+
+/// How each provider is, asked without the server.
+priv fn provider_states(config: vigia.AgentConfig, tooling: vigia.Tooling) -> Vec<vigia.ProviderStatus> needs { std.sys.Host, std.tasks.Tasks } {
+    provide { vigia.Halt.Never, vigia.Keychain.Login } { [vigia.claude_status(config, tooling), vigia.anthropic_status(), vigia.opencode_status(config, tooling)] }
+}
+
+priv fn open_desktop() needs { std.sys.Host } fails { Failed } {
+    let ended = system("/usr/bin/open", ["-b", DESKTOP_ID.clone()])?
+    if !ended.success() { fail failed("the desktop app is not installed; run scripts/install-desktop.sh from the vigia repository (${ended.stderr.trim()})") }
+}

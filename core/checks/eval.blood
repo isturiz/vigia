@@ -1,0 +1,198 @@
+/// Local evaluation of configuration checks, and applying their fixes.
+///
+/// Every check goes through read-only probe templates, so setting values (and any secret a
+/// probe happens to touch) never leave the machine and never reach the agent.
+namespace vigia
+
+@derive(Eq, Show)
+pub enum Observation {
+    Missing
+    Value(str)
+    /// Not as expected, in words that hold nothing private.
+    Unmet(str)
+    Error(str)
+}
+
+/// Runs probes and fixes in the environment of the user's login shell.
+pub struct Evaluator {
+    pub tooling: Tooling
+    pub shell: str
+    /// Environment of the login shell.
+    pub env: Vec<(str, str)>
+}
+
+/// The user's login shell: the configured one, else `$SHELL`, else the account's.
+priv fn login_shell(configured: Option<str>, tooling: Tooling) -> str needs { System, Halt } {
+    let named = if configured.is_some() { configured.clone() } else { tooling.variable("SHELL") }
+    if named is .Some(shell) { if !shell.is_empty() { return shell.clone() } }
+    let user = tooling.variable("USER") ?? ""
+    let ended = (try Exec { program: "/usr/bin/dscl", args: [".", "-read", "/Users/$user", "UserShell"], seconds: 10 }.run()).ok()
+    let words = if ended is .Some(e) { e.stdout.split_whitespace() } else { [] }
+    words.get_cloned(1) ?? "/bin/zsh"
+}
+
+/// An evaluator in the user's login-shell environment. When the shell does not say it, the
+/// environment is vigia's own and the second value tells why.
+pub fn Evaluator.open(configured: Option<str>, tooling: Tooling) -> (Evaluator, Option<str>) needs { System, Halt } {
+    let shell = login_shell(configured, tooling)
+    let out = Evaluator { tooling: tooling.clone(), shell: shell.clone(), env: tooling.env.clone() }
+    let command = Exec { program: shell.clone(), args: ["-l", "-c", "/usr/bin/env -0"], env: .Some(tooling.env.map { p => "${p.0}=${p.1}" }), seconds: 30 }
+    let ended = try { command.run()? } catch { e => return (out, .Some("$shell -l: ${e.message()}")) }
+    if !ended.success() { return (out, .Some("$shell -l: ${ended.failure()}")) }
+    out.env = []
+    for entry in ended.stdout.split("\0") {
+        if (try entry.split_once("=")) is .Ok(pair) { out.env.push((pair.before.clone(), pair.after.clone())) }
+    }
+    (out, .None)
+}
+
+priv fn Evaluator.exec(e: Evaluator, program: str, args: Vec<str>, seconds: u64) -> Exec {
+    Exec { program: program.clone(), args: args.clone(), env: .Some(e.tooling.environment(e.env, [])), cwd: e.tooling.home.clone(), seconds }
+}
+
+pub fn Evaluator.has_tool(e: Evaluator, program: str) -> bool needs { std.sys.Fs } { e.tooling.resolve(program).is_some() }
+
+pub fn Evaluator.evaluate(e: Evaluator, check: ConfigCheck, now: str) -> CheckResult needs { System, Halt } {
+    let seen = check.probes.map { p => e.observe(p) }
+    let (status, observed) = judge(check.expect, seen)
+    CheckResult { check: check.clone(), status, observed, evaluated_at: now.clone(), failing_since: .None, resolved: .None }
+}
+
+/// Evaluates every check, several at a time.
+pub fn Evaluator.evaluate_all(e: Evaluator, checks: Vec<ConfigCheck>, now: str) -> Vec<CheckResult> needs { System, Halt } {
+    std.tasks.par_map_dynamic<ConfigCheck, CheckResult>(checks, 1, { c => e.evaluate(c, now) })
+}
+
+priv fn Evaluator.observe(e: Evaluator, probe: Probe) -> Observation needs { System, Halt } {
+    match probe {
+        .Env(name) => {
+            for pair in e.env { if pair.0 == name { return .Value(pair.1.clone()) } }
+            .Missing
+        }
+        .ConfigGet { tool, key } => {
+            let args: Vec<str> = if tool is .Git { ["config", "--global", "--get", key.clone()] } else { ["config", "get", key.clone()] }
+            e.ask(wire(tool), args, true)
+        }
+        .Defaults { domain, key } => e.ask("/usr/bin/defaults", ["read", domain.clone(), key.clone()], true)
+        .FileKey { path, format, pointer } => read_file_key(e.tooling.home, path, format, pointer)
+        .Command { program, args } => e.ask(program, args, false)
+        .Record { source, name, path } => observe_record(source, name, path, e.tooling)
+    }
+}
+
+/// Values tools print for settings that are not set.
+priv fn is_unset(value: str) -> bool { value.is_empty() || value == "undefined" || value == "null" }
+
+/// Values that do not count as "present".
+pub fn is_falsy(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value.trim())
+    is_unset(lower) || lower == "0" || lower == "false" || lower == "no" || lower == "off" || lower == "none"
+}
+
+/// Runs a probe command. With `failure_is_missing`, a non-zero exit means "not set" (git,
+/// defaults, gh).
+priv fn Evaluator.ask(e: Evaluator, program: str, args: Vec<str>, failure_is_missing: bool) -> Observation needs { System, Halt } {
+    let .Some(path) = e.tooling.resolve(program) else { return .Error("$program is not installed") }
+    let ended = try { e.exec(path, args, 30).run()? } catch { err => return .Error(err.message()) }
+    if ended.success() {
+        let value = ended.stdout.trim()
+        return if is_unset(value) { .Missing } else { .Value(value) }
+    }
+    if failure_is_missing { .Missing } else { .Error("$program: ${ended.failure()}") }
+}
+
+priv fn observe_record(source: str, name: str, path: str, tooling: Tooling) -> Observation needs { System, Halt } {
+    if on_disk(expand_home(path, tooling.home)) { return .Value(ON_DISK) }
+    let listed = try { still_lists(source, name, tooling)? } catch { e => return .Error(e.message()) }
+    if listed { .Unmet("listed, but not on disk") } else { .Value(NOT_LISTED) }
+}
+
+/// Whether the package manager behind `source` still lists `name`.
+priv fn still_lists(source: str, name: str, tooling: Tooling) -> bool needs { System, Halt } fails { SourceError } {
+    if source == "cask" { return lists_cask(name, tooling)? }
+    let args: Vec<str> = match source {
+        "cargo" => ["install", "--list"]
+        "pnpm" => ["ls", "--global", "--json", "--depth=0"]
+        "bun" => ["pm", "ls", "--global"]
+        _ => fail SourceError.Command("$source keeps no records")
+    }
+    let reply = try { tooling.exec(source, args, ASK_SECONDS)?.run()? }
+    let answers = Answers { said: Map.new() }
+    answers.said.insert(source.clone(), reply)
+    let found = provide { std.Log.Null } { read_source(source, answers, tooling)? }
+    for c in found { if c.name == name { return true } }
+    false
+}
+
+/// Turns observations into a status plus a redacted description: raw values are only
+/// echoed when they equal an expected value.
+priv fn judge(expect: Expectation, observations: Vec<Observation>) -> (CheckStatus, str) {
+    let failed = observations.len() > 0
+    let reason = "not set"
+    let unmet: Option<str> = .None
+    let error: Option<str> = .None
+    for o in observations {
+        if !(o is .Error(_)) { failed = false }
+        match o {
+            .Value(raw) => {
+                let value = raw.trim()
+                match expect.matcher {
+                    .Exact => for v in expect.values { if v.eq_ignore_ascii_case(value) { return (.Pass, v.clone()) } }
+                    .Contains => for v in expect.values {
+                        if std.text.ascii_lower_str(value).contains(std.text.ascii_lower_str(v)) { return (.Pass, "contains \"$v\"") }
+                    }
+                    .Present => if !is_falsy(value) { return (.Pass, "set") }
+                }
+                reason = "set to a different value"
+            }
+            .Missing => if expect.pass_if_missing { return (.Pass, "not set (safe default)") }
+            .Unmet(words) => if unmet.is_none() { unmet = .Some(words.clone()) }
+            .Error(words) => if error.is_none() { error = .Some(words.clone()) }
+        }
+    }
+    if failed { return (.Unknown, error ?? "") }
+    (.Fail, unmet ?? reason)
+}
+
+/// Why a fix could not be applied, ready to show.
+@derive(Eq, Show)
+pub struct FixError { pub message: str }
+
+/// Applies `action`; returns what ran. Every action is a fixed argument vector run in the
+/// login-shell environment, never a shell string.
+pub fn Evaluator.apply(e: Evaluator, action: FixAction) -> str needs { System, Halt } fails { FixError } {
+    let program = ""
+    let args: Vec<str> = []
+    match action {
+        .ConfigSet { tool, key, value } => {
+            program = wire(tool)
+            args = if tool is .Git { ["config", "--global", key.clone(), value.clone()] } else { ["config", "set", key.clone(), value.clone()] }
+        }
+        .DefaultsWrite { domain, key, value } => {
+            let (kind, text): (str, str) = match value {
+                .Bool(b) => ("-bool", "$b")
+                .Int(i) => ("-int", "$i")
+                .String(s) => ("-string", s.clone())
+            }
+            program = "/usr/bin/defaults"
+            args = ["write", domain.clone(), key.clone(), kind, text]
+        }
+        .Env { name, value } => {
+            if file_name(e.shell) != "fish" {
+                fail FixError { message: "automatic environment fixes need fish; add `export $name=$value` to your shell profile" }
+            }
+            // A universal variable persists across sessions; values arrive as $argv, so
+            // nothing is interpolated into the script.
+            program = e.shell.clone()
+            args = ["-c", "set -Ux $$argv[1] $$argv[2]", name.clone(), value.clone()]
+        }
+        .Command { program: p, args: a } => {
+            program = p.clone()
+            args = a.clone()
+        }
+    }
+    let .Some(path) = e.tooling.resolve(program) else { fail FixError { message: "$program is not installed" } }
+    let ended = try { e.exec(path, args, 60).run()? } catch { err => fail FixError { message: err.message() } }
+    if !ended.success() { fail FixError { message: ended.failure() } }
+    command_line(program, args)
+}

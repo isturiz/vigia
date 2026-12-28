@@ -1,0 +1,200 @@
+/// What the menus of the window offer: the options of a setting and the actions of a row.
+namespace vigia.desktop
+
+/// An option of a setting.
+@derive(Eq, Show)
+struct Choice { label: str, detail: str = "", chosen: bool = false }
+
+fn State.open_menu(mut s: State, menu: Menu, at: Anchor) {
+    if s.menu == .Some(menu) {
+        s.close_menus()
+        return
+    }
+    s.menu = .Some(menu)
+    s.menu_at = at.clone()
+    s.model_search = ""
+    s.go_to_chosen()
+    if menu is .Model { s.deeds.push(.Focus(.ModelSearch)) }
+}
+
+/// Puts the keyboard on what is chosen in the open menu.
+fn State.go_to_chosen(mut s: State) {
+    s.menu_row = 0
+    let options = s.options()
+    for i in 0..options.len() { if options[i].chosen { s.menu_row = i } }
+    s.menu_moved = true
+}
+
+/// What a setting shows as chosen; empty when nothing is.
+fn State.chosen(s: State, menu: Menu) -> str {
+    if menu is .Model {
+        // The search of its list does not change it.
+        if s.custom_model { return s.t("Another model…") }
+        let Some(d) = s.draft else { return "" }
+        for m in s.listed_models() { if m.id == d.agent.model { return m.name.clone() } }
+        return d.agent.model.clone()
+    }
+    for o in s.options_of(menu) { if o.chosen { return o.label.clone() } }
+    ""
+}
+
+fn State.options(s: State) -> Vec<Choice> { if s.menu is .Some(menu) { s.options_of(menu) } else { [] } }
+
+/// The models the search leaves, and the ids they stand for. The last one is typed by hand.
+priv fn State.model_choices(s: State) -> Vec<(Option<str>, Choice)> {
+    let all: Vec<(Option<str>, Choice)> = []
+    let .Some(d) = s.draft else { return all }
+    let current = d.agent.model.clone()
+    let listed = s.listed_models()
+    let query = s.model_search.trim().lower()
+    let known = false
+    for m in listed { if m.id == current { known = true } }
+    // Typed by hand, or chosen before the list arrived.
+    if current != "" && !known { all.push((.Some(current.clone()), Choice { label: current.clone(), chosen: !s.custom_model })) }
+    for m in listed { all.push((.Some(m.id.clone()), Choice { label: m.name.clone(), detail: m.description.clone(), chosen: !s.custom_model && m.id == current })) }
+    let kept: Vec<(Option<str>, Choice)> = []
+    for (id, c) in all {
+        if query == "" || c.label.lower().contains(query) || (if id is .Some(i) { i.lower().contains(query) } else { false }) { kept.push((id.clone(), c.clone())) }
+    }
+    kept.push((.None, Choice { label: s.t("Another model…"), chosen: s.custom_model }))
+    kept
+}
+
+/// The levels of effort to choose from, the provider's usual one first.
+priv fn State.effort_choices(s: State) -> Vec<(Option<str>, Choice)> {
+    let .Some(d) = s.draft else { return [] }
+    let all: Vec<(Option<str>, Choice)> = [(.None, Choice { label: s.t("Default"), chosen: d.agent.effort.is_none() })]
+    for level in s.efforts() { all.push((.Some(level.clone()), Choice { label: capitalize(s.effort_words(level)), chosen: d.agent.effort == .Some(level.clone()) })) }
+    all
+}
+
+priv fn State.options_of(s: State, menu: Menu) -> Vec<Choice> {
+    let options: Vec<Choice> = []
+    match menu {
+        .Interface => {
+            options.push(Choice { label: s.t("System"), chosen: s.prefs.language.is_none() })
+            for (id, name) in SPOKEN { options.push(Choice { label: name.clone(), chosen: s.prefs.language == .Some(id.clone()) }) }
+        }
+        .Scheme => for a in APPEARANCES { options.push(Choice { label: s.t(a.title()), chosen: s.prefs.appearance == a }) }
+        .Provider => for p in vigia.PROVIDERS { options.push(Choice { label: p.name(), chosen: if s.draft is .Some(d) { d.agent.provider == p } else { false } }) }
+        .Model => for (_, c) in s.model_choices() { options.push(c.clone()) }
+        .Effort => for (_, c) in s.effort_choices() { options.push(c.clone()) }
+        .Language => {
+            let current = if s.draft is .Some(d) { d.agent.language.clone() } else { "" }
+            for (code, _, native) in vigia.LANGUAGES { options.push(Choice { label: native.clone(), chosen: !s.custom_language && code == current }) }
+            options.push(Choice { label: s.t("Other…"), chosen: s.custom_language })
+        }
+    }
+    options
+}
+
+/// Takes an option of the open menu: the one at `row` or, without one, the one the
+/// keyboard is on.
+fn State.choose(mut s: State, row: Option<u64>) {
+    let .Some(menu) = s.menu else { return }
+    let at = row ?? s.menu_row
+    if at >= s.options().len() { return }
+    match menu {
+        .Interface => {
+            s.close_menus()
+            s.set_language(if at == 0 { .None } else { .Some(SPOKEN[at - 1].0.clone()) })
+        }
+        .Scheme => {
+            s.close_menus()
+            s.set_appearance(APPEARANCES[at])
+        }
+        .Provider => {
+            s.close_menus()
+            s.choose_provider(vigia.PROVIDERS[at])
+        }
+        .Model => {
+            let id = s.model_choices()[at].0.clone()
+            s.choose_model(id)
+        }
+        .Effort => {
+            let level = s.effort_choices()[at].0.clone()
+            s.close_menus()
+            s.choose_effort(level)
+        }
+        .Language => {
+            s.close_menus()
+            s.choose_language(if at < vigia.LANGUAGES.len() { .Some(vigia.LANGUAGES[at].0.clone()) } else { .None })
+        }
+    }
+}
+
+// --- The actions of a row --------------------------------------------------------------------
+
+enum Item {
+    Line
+    Action { label: str, keys: str, disabled: bool, does: Msg }
+}
+
+priv fn State.add(s: State, mut items: Vec<Item>, label: str, keys: str, disabled: bool, move does: Msg) {
+    items.push(.Action { label: s.t(label), keys: keys.clone(), disabled, does: move does })
+}
+
+/// The actions of the row whose menu is open.
+fn State.context_items(s: State) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let .Some(about) = s.context else { return items }
+    let idle = s.can_act()
+    match about {
+        .Component(key) => {
+            let .Some(f) = s.finding(key) else { return items }
+            s.add(mut items, "Re-analyze", "⌥⌘R", s.running() || !idle || f.component.is_missing(), .Reanalyze(key.clone()))
+            if f.needs_attention() { s.add(mut items, "Ignore…", "", !idle, .IgnoreVerdict(key.clone())) }
+            items.push(.Line)
+            s.add(mut items, "Chat About This", "⇧⌘C", false, .Chat(about.clone()))
+            s.add(mut items, "Copy Name", "", false, .CopyFromMenu(key.clone()))
+            if f.upgrade_way() is .Some(way) { if way.command() is .Some(line) { s.add(mut items, "Copy Upgrade Command", "", false, .CopyFromMenu(line.clone())) } }
+            if f.component.homepage is .Some(url) {
+                items.push(.Line)
+                s.add(mut items, "Open Homepage", "", false, .Open(url.clone()))
+            }
+        }
+        .Check(id) => {
+            let .Some(c) = s.check(id) else { return items }
+            if c.status is .Fail {
+                if c.check.fix is .Some(fix) {
+                    items.push(.Action { label: s.told_check(c.check, fix.label), keys: "", disabled: !idle, does: .Fix(id.clone()) })
+                    items.push(.Line)
+                }
+            }
+            s.add(mut items, "Check Again", "⇧⌘K", !idle, .Command(.Recheck))
+            s.add(mut items, "Ignore…", "", !idle, .IgnoreCheck(id.clone()))
+            items.push(.Line)
+            s.add(mut items, "Chat About This", "⇧⌘C", false, .Chat(about.clone()))
+            if !c.check.probes.is_empty() { s.add(mut items, "Copy Check Command", "", false, .CopyFromMenu(c.check.probes[0].describe())) }
+            s.add(mut items, "Copy Fix Instructions", "", false, .CopyFromMenu(s.told_check(c.check, c.check.remediation)))
+            s.add(mut items, "Copy Check ID", "", false, .CopyFromMenu(id.clone()))
+        }
+        .Ignored { component, finding } => {
+            let .Some(i) = s.ignored_entry(component, finding) else { return items }
+            s.add(mut items, "Stop Ignoring", "", !idle, .StopIgnoring { component: component.clone(), finding: finding.clone() })
+            items.push(.Line)
+            // What no longer applies has nothing to ask about.
+            if i.subject.is_some() { s.add(mut items, "Chat About This", "⇧⌘C", false, .Chat(about.clone())) }
+            s.add(mut items, "Copy ID", "", false, .CopyFromMenu(finding.clone()))
+        }
+        .Run(_) => {}
+    }
+    items
+}
+
+/// Moves to the next action that can be taken.
+fn State.step_context(mut s: State, down: bool) {
+    let items = s.context_items()
+    let n = items.len()
+    if n == 0 { return }
+    let at = s.context_row ?? (if down { n - 1 } else { 0 })
+    for _ in 0..n {
+        at = if down { (at + 1) % n } else { (at + n - 1) % n }
+        if items[at] is .Action { disabled, .. } {
+            if !disabled {
+                s.context_row = .Some(at)
+                return
+            }
+        }
+    }
+}

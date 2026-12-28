@@ -1,0 +1,164 @@
+/// Claude Code in print mode (`claude -p`), signed in with the user's own plan.
+///
+/// The process only gets WebSearch and WebFetch: no shell, no file access, no MCP servers,
+/// no user hooks or plugins, and an empty working directory. The prompt goes through stdin,
+/// and the answer must match [[vigia.OUTPUT_SCHEMA]].
+namespace vigia
+
+/// How long Claude Code may take to list its models.
+const LIST_SECONDS: u64 = 30
+
+pub fn claude_args(config: AgentConfig) -> Vec<str> {
+    let args: Vec<str> = [
+        "--print", "--model", config.model.clone(), "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch", "--permission-mode", "dontAsk",
+        "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "project", "--output-format", "json", "--json-schema", OUTPUT_SCHEMA.clone(),
+    ]
+    if config.effort is .Some(effort) {
+        args.push("--effort")
+        args.push(effort.clone())
+    }
+    args
+}
+
+priv fn claude_exec(config: AgentConfig, tooling: Tooling, args: Vec<str>, seconds: u64) -> Exec needs { std.sys.Fs } fails { AnalyzeError } {
+    try { tooling.exec(config.claude, args, seconds)? } catch { _ => fail AnalyzeError.Process("${config.claude} not found; install Claude Code") }
+}
+
+priv fn claude_run(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str) -> Ended needs { System, Halt } fails { AnalyzeError } {
+    let command = claude_exec(config, tooling, claude_args(config), config.timeout_minutes * 60)?
+    make_work_dir(work_dir)?
+    command.cwd = work_dir.clone()
+    command.stdin = .Some("$PROMPT\n${agent_input(job, config.language)}")
+    try { command.run()? } catch { e => fail AnalyzeError.Process(e.message()) }
+}
+
+pub fn claude_analyze(job: Job, config: AgentConfig, tooling: Tooling, work_dir: str) -> Analysis needs { System, Halt } fails { Failure } {
+    let ended = try { claude_run(job, config, tooling, work_dir)? } catch { e => fail Failure { error: e } }
+    if ended.stdout.trim().is_empty() { fail Failure { error: .Process(ended.failure()) } }
+    parse_envelope(ended.stdout)?
+}
+
+pub fn claude_status(config: AgentConfig, tooling: Tooling) -> ProviderStatus needs { System, Halt } {
+    let status = ProviderStatus.new(.Claude)
+    let asked: Vec<Exec> = []
+    try {
+        asked.push(claude_exec(config, tooling, ["--version"], 20)?)
+        asked.push(claude_exec(config, tooling, ["auth", "status"], 20)?)
+    } catch {
+        e => {
+            status.error = .Some(e.message())
+            return status
+        }
+    }
+    status.binary = .Some(asked[0].program.clone())
+    let said = run_all(asked)
+    if said[0] is .Ok(ended) { if ended.success() { status.version = .Some(ended.stdout.trim()) } }
+    if said[1] is .Ok(ended) {
+        let answer = std.json.Value.parse(ended.stdout) ?? .Null
+        if answer.get_view("loggedIn") is .Some(v) { status.signed_in = v.as_bool() }
+    }
+    status
+}
+
+/// The models of the signed-in account, with the effort levels each one accepts. They come
+/// with the greeting Claude Code gives a program that drives it, before any prompt, so
+/// listing them uses no tokens.
+pub fn claude_models(config: AgentConfig, tooling: Tooling, work_dir: str) -> Vec<ModelInfo> needs { System, Halt } fails { AnalyzeError } {
+    let args: Vec<str> = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "project"]
+    let command = claude_exec(config, tooling, args, LIST_SECONDS)?
+    make_work_dir(work_dir)?
+    command.cwd = work_dir.clone()
+    let greeting = try {
+        let session = Session.open(command)?
+        let listed = try claude_greeting(mut session)
+        session.kill()
+        listed?
+    } catch {
+        ExecError.TimedOut { .. } => fail AnalyzeError.Process("Claude Code did not list its models")
+        e => fail AnalyzeError.Process(e.message())
+    }
+    if greeting.is_empty() { fail AnalyzeError.Output("Claude Code listed no models; update it with `claude update`") }
+    greeting
+}
+
+priv fn claude_greeting(mut session: Session) -> Vec<ModelInfo> needs { System, Halt } fails { ExecError } {
+    session.send("{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n")?
+    while session.line()? is .Some(line) {
+        if parse_claude_models(line) is .Some(models) { return models.clone() }
+    }
+    []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ClaudeModel {
+    value: str
+    display_name: str
+    description: str = ""
+    supported_effort_levels: Vec<str> = []
+}
+
+/// The models in the reply to `initialize`, or `None` for any other line.
+pub fn parse_claude_models(line: str) -> Option<Vec<ModelInfo>> {
+    let message = (try std.json.Value.parse(line)).ok()?
+    if json_str(message, "/type") != .Some("control_response") { return .None }
+    let listed = json_at(message, "/response/response/models")?
+    if !listed.is_array() { return .None }
+    let out: Vec<ModelInfo> = []
+    for i in 0..listed.len() {
+        let m = std.json.decode<ClaudeModel>((listed.at(i) ?? .Null).encode()) ?? continue
+        // An alias of another one in the list.
+        if m.value == "default" { continue }
+        out.push(ModelInfo { id: m.value.clone(), name: m.display_name.clone(), description: m.description.clone(), efforts: m.supported_effort_levels.clone() })
+    }
+    .Some(out)
+}
+
+@derive(std.Json)
+struct ClaudeEnvelope {
+    is_error: bool = false
+    subtype: Option<str> = .None
+    result: Option<str> = .None
+    structured_output: Option<std.json.Value> = .None
+    total_cost_usd: Option<f64> = .None
+    /// By model: reading a page goes through a smaller one.
+    @std.Json(rename: "modelUsage", default: true) model_usage: Map<str, ClaudeModelUsage>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ClaudeModelUsage {
+    input_tokens: u64 = 0
+    output_tokens: u64 = 0
+    cache_read_input_tokens: u64 = 0
+    cache_creation_input_tokens: u64 = 0
+    web_search_requests: u64 = 0
+    @std.Json(rename: "costUSD") cost_usd: f64 = 0.0
+}
+
+/// Extracts the structured output from the `--output-format json` envelope.
+pub fn parse_envelope(stdout: str) -> Analysis fails { Failure } {
+    let envelope = try { std.json.decode<ClaudeEnvelope>(stdout.trim())? } catch {
+        e => fail Failure { error: .Output("not a result envelope ($e): ${head(stdout)}") }
+    }
+    let used = Usage {}
+    // The model that did the analysis: the one most of the cost went to.
+    let model: Option<str> = .None
+    let most = -1.0
+    envelope.model_usage.for_each { id, u =>
+        used.add(Usage { input: u.input_tokens, cache_read: u.cache_read_input_tokens, cache_write: u.cache_creation_input_tokens, output: u.output_tokens, web_searches: u.web_search_requests })
+        if u.cost_usd > most {
+            most = u.cost_usd
+            model = .Some(id.clone())
+        }
+    }
+    if envelope.total_cost_usd is .Some(cost) { if cost > 0.0 { used.cost_usd = .Some(cost) } }
+    let usage: Option<Usage> = if used.is_empty() { .None } else { .Some(used) }
+    if envelope.is_error { fail Failure { error: .Agent(head(envelope.result ?? envelope.subtype ?? "unknown error")), usage } }
+    let answer = if envelope.structured_output is .Some(value) { value.encode() } else {
+        // Some builds put the JSON in `result`.
+        envelope.result ?? fail Failure { error: .Output("no structured output"), usage }
+    }
+    let output = try { parse_answer(answer)? } catch { e => fail Failure { error: e, usage } }
+    Analysis { output, model, usage }
+}

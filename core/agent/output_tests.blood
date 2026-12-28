@@ -1,0 +1,82 @@
+namespace vigia
+
+pub fn sample_output(key: str, verdict: Verdict) -> AgentOutput {
+    AgentOutput { component: key.clone(), verdict, risk: .Low, summary: "Nothing to see.", vulnerabilities: [], upgrade: .None, config_checks: [], sources: ["https://example.com/advisory"] }
+}
+
+priv fn proposed(probe: ProbeKind) -> AgentCheck {
+    AgentCheck {
+        title: "Telemetry off", problem: "Telemetry is on", category: .Telemetry, severity: .Low, probe, env_name: .Some("TOOL_TELEMETRY"), tool: .None, key: .None,
+        domain: .None, path: .None, format: .None, pointer: .None, matcher: .Exact, values: ["1"], pass_if_missing: false, remediation: "set -Ux TOOL_TELEMETRY 1",
+        fix_value: .Some("1"), fix_label: .Some("Turn off telemetry"), sources: ["https://docs.example.com/telemetry"],
+    }
+}
+
+priv fn why(output: AgentOutput, job: Job) -> str { if (try into_assessment(output, job, "opus", NOW)) is .Err(e) { e.why.clone() } else { "" } }
+
+test "an answer is found in the text around it" {
+    let json = std.json.encode(sample_output("brew:x", .Clean))
+    let odd = std.json.encode(AgentOutput { summary: "a } \" { \\ b", ..sample_output("brew:x", .Clean) })
+    for text in [json.clone(), "```json\n$json\n```", "Here is the result:\n$json\nLet me know {if you} need more.", odd] { assert parse_answer(text)?.component == "brew:x" }
+    for text in ["", "I could not do it.", "} {", "{\"component\": 1}", "{\"component\": \"x\"}", json.replace("\"sources\"", "\"extra\":1,\"sources\"")] { assert (try parse_answer(text)).is_err() }
+}
+
+test "the prompt keeps local facts on the machine" {
+    let job = sample_job("app:com.example.editor", "1.2.0")
+    job.item.component.location = .Some("/Users/someone/Applications/Editor.app")
+    set_attribute(mut job.item.component, "version_command", "/Users/someone/bin/editor --version")
+    set_attribute(mut job.item.component, "updater", "sparkle")
+    let text = provide { std.sys.Clock.Live } { agent_input(job, "es") }
+    assert !text.contains("/Users/someone") && !text.contains("version_command") && !text.contains("location")
+    assert text.contains("\"updater\": \"sparkle\"") && text.contains("\"version\": \"1.2.0\"") && text.contains("\"language\": \"Spanish\"")
+}
+
+test "the schema names exactly the fields vigia reads" {
+    let schema = std.json.Value.parse(OUTPUT_SCHEMA)?
+    let answer = std.json.Value.parse(std.json.encode(AgentOutput { config_checks: [proposed(.Env)], ..sample_output("x", .Clean) }))?
+    for pair in [("/properties", ""), ("/properties/config_checks/items/properties", "/config_checks/0")] {
+        let described = json_at(schema, pair.0) ?? .Null
+        let read = json_at(answer, pair.1) ?? .Null
+        assert described.len() == read.len()
+        if read is .Object { keys, .. } { for i in 0..keys.len() { assert described.get_view(keys[i]).is_some() } }
+    }
+    assert !OUTPUT_SCHEMA.contains("$$defs") && !OUTPUT_SCHEMA.contains("$$schema") && PROMPT.contains("## Verdicts")
+}
+
+test "answers about something else or without evidence are rejected" {
+    let job = sample_job("brew:ffmpeg", "9.1")
+    let (a, warnings) = into_assessment(sample_output("brew:ffmpeg", .Clean), job, "opus", NOW)?
+    assert a.component == "brew:ffmpeg" && a.fingerprint == job.fingerprint && warnings.is_empty()
+    assert why(sample_output("brew:other", .Clean), job).contains("does not match")
+    assert why(AgentOutput { summary: " ", ..sample_output("brew:ffmpeg", .Clean) }, job) == "empty summary"
+    assert why(AgentOutput { sources: ["not a url"], ..sample_output("brew:ffmpeg", .UpgradeNow) }, job) == "verdict upgrade_now without any source"
+}
+
+test "bad and repeated checks are dropped, claims without sources lose weight" {
+    let out = sample_output("brew:ffmpeg", .Clean)
+    let bad = AgentCheck { tool: .Some(.Npm), key: .Some("x; rm -rf ~"), ..proposed(.ConfigGet) }
+    out.config_checks = [proposed(.Env), bad, proposed(.Env), proposed(.FileKey)]
+    out.vulnerabilities = [AgentVuln { id: "CVE-2026-1", applies: .Yes, severity: .High, fixed_in: .Some(" "), rationale: "trust me", sources: [] }]
+    let (a, warnings) = into_assessment(out, sample_job("brew:ffmpeg", "9.1"), "opus", NOW)?
+    assert a.checks.len() == 1 && a.checks[0].id.starts_with("agent:brew:ffmpeg:") && a.checks[0].problem == "Telemetry is on"
+    assert a.checks[0].fix == .Some(Fix { label: "Turn off telemetry", action: .Env { name: "TOOL_TELEMETRY", value: "1" } })
+    assert a.vulnerabilities[0].applies is .Uncertain && a.vulnerabilities[0].fixed_in == .None && warnings.len() == 4
+}
+
+test "unsafe or useless fixes are dropped and their checks stay" {
+    let out = sample_output("npm:thing", .Clean)
+    let wrong = AgentCheck { fix_value: .Some("0"), ..proposed(.Env) }
+    let sensitive = AgentCheck { tool: .Some(.Npm), key: .Some("strict-ssl"), values: ["false"], fix_value: .Some("false"), ..proposed(.ConfigGet) }
+    let number = AgentCheck { domain: .Some("com.example"), key: .Some("Stats"), values: ["0"], fix_value: .Some("0"), fix_label: .None, ..proposed(.Defaults) }
+    out.config_checks = [wrong, sensitive, number]
+    let (a, warnings) = into_assessment(out, sample_job("npm:thing", "1"), "opus", NOW)?
+    assert a.checks.len() == 3 && a.checks[0].fix == .None && a.checks[1].fix == .None && warnings.len() == 2
+    assert a.checks[2].fix == .Some(Fix { label: "Apply fix", action: .DefaultsWrite { domain: "com.example", key: "Stats", value: .Int(0) } })
+}
+
+test "long texts are cut at a character" {
+    let long = std.text.repeat("ñ", 2500)
+    let out = AgentOutput { summary: long.clone(), ..sample_output("brew:x", .Clean) }
+    let (a, _) = into_assessment(out, sample_job("brew:x", "1"), "opus", NOW)?
+    assert a.summary == "${std.text.repeat("ñ", 2000)}…"
+}

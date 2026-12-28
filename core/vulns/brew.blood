@@ -1,0 +1,64 @@
+/// `brew vulns --json`: Homebrew's own scanner (OSV.dev plus Homebrew's advisory data on
+/// backported patches).
+namespace vigia
+
+const BREW_VULNS_SECONDS: u64 = 600
+
+priv fn scan_brew(formulae: [Component], tooling: Tooling) -> Scan needs { System, Halt } {
+    let ended = try { brew_exec(tooling, ["vulns", "--json", "--max-summary", "0"], BREW_VULNS_SECONDS)?.run()? } catch {
+        e => return Scan.failed("brew vulns: ${e.message()}")
+    }
+    // Exit 1 means "findings present"; the JSON is what matters.
+    if ended.stdout.trim().is_empty() { return Scan.failed("brew vulns: ${ended.failure()}") }
+    try { parse_brew_vulns(ended.stdout, formulae)? } catch { e => Scan.failed("brew vulns: cannot parse output: ${json_problem(e)}") }
+}
+
+@derive(std.Json)
+struct BrewReport {
+    findings: Vec<BrewFinding> = []
+    skipped_formulae: Vec<str> = []
+    /// Object or list of formula names the scanner could not cover.
+    unscanned_formulae: std.json.Value = .Null
+}
+
+@derive(std.Json)
+struct BrewFinding {
+    formula: str
+    repo_url: Option<str>
+    vulnerabilities: Vec<BrewVuln> = []
+}
+
+@derive(std.Json)
+struct BrewVuln {
+    id: str
+    severity: Option<str> = .None
+    summary: Option<str> = .None
+    aliases: Vec<str> = []
+    fixed_versions: Vec<str> = []
+}
+
+pub fn parse_brew_vulns(output: str, formulae: [Component]) -> Scan fails { std.json.Bad } {
+    let report = std.json.decode<BrewReport>(output)?
+    // brew vulns names formulae by short name; taps can make full names differ.
+    let by_name: Map<str, str> = Map.new()
+    for c in formulae { by_name.insert(c.name.clone(), c.key()) }
+    for c in formulae { if !by_name.contains(file_name(c.name)) { by_name.insert(file_name(c.name), c.key()) } }
+    let skipped = report.skipped_formulae.clone()
+    match report.unscanned_formulae {
+        .Object { keys, .. } => for i in 0..keys.len() { skipped.push(keys[i].clone()) }
+        .List(items) => for i in 0..items.len() { if items[i].as_str() is .Some(name) { skipped.push(name) } }
+        _ => {}
+    }
+    let scan = Scan.new()
+    for c in formulae { let _ = scan.scanned.insert(c.key()) }
+    for name in skipped { if by_name.lookup(name) is .Some(key) { let _ = scan.scanned.remove(key) } }
+    for finding in report.findings {
+        let key = by_name.lookup(finding.formula) ?? continue
+        if finding.repo_url is .Some(url) { scan.repositories.insert(key.clone(), url.clone()) }
+        scan.add(key, finding.vulnerabilities.map { v => Vulnerability {
+            id: v.id.clone(), aliases: v.aliases.clone(), severity: Severity.parse(v.severity ?? ""), summary: v.summary.clone() ?? "",
+            fixed: v.fixed_versions.clone(), provider: "brew-vulns",
+        } })
+    }
+    scan
+}

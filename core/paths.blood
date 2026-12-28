@@ -1,0 +1,86 @@
+/// Where vigia keeps its files.
+///
+/// Defaults follow XDG: state in `$XDG_STATE_HOME/vigia` (`~/.local/state/vigia`) and
+/// config in `$XDG_CONFIG_HOME/vigia/config.toml` (`~/.config/vigia/config.toml`).
+/// `VIGIA_STATE_DIR`, `VIGIA_CONFIG` and `VIGIA_SOCKET` override them, e.g. for a
+/// development server.
+namespace vigia
+
+@derive(Eq, Show)
+pub struct Paths {
+    pub home: str
+    pub state_dir: str
+    pub config_file: str
+    /// Unix socket of the server. macOS limits socket paths to 103 bytes.
+    pub socket: str
+}
+
+/// `sun_path` holds 104 bytes on macOS, including the terminating NUL.
+pub const SOCKET_MAX: u64 = 103
+
+/// Permission bits only the user gets.
+pub const PRIVATE_DIR: u32 = 0o700
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+/// The paths the environment asks for, or `None` when `HOME` is not set.
+pub fn Paths.from_env() -> Option<Paths> needs { std.sys.Env } {
+    let home = env_or("HOME", "")
+    if home.is_empty() { return .None }
+    let state_home = env_or("XDG_STATE_HOME", std.path.join(home, ".local/state"))
+    let config_home = env_or("XDG_CONFIG_HOME", std.path.join(home, ".config"))
+    let state_dir = env_or("VIGIA_STATE_DIR", std.path.join(state_home, "vigia"))
+    let config_file = env_or("VIGIA_CONFIG", std.path.join(config_home, "vigia/config.toml"))
+    let socket = env_or("VIGIA_SOCKET", std.path.join(state_dir, "vigia.sock"))
+    .Some(Paths { home, state_dir, config_file, socket })
+}
+
+pub fn Paths.db(p: Paths) -> str { std.path.join(p.state_dir, "state.db") }
+
+/// Marker the shell checks with a single `stat` before asking for notices.
+pub fn Paths.notice_marker(p: Paths) -> str { std.path.join(p.state_dir, "notice") }
+
+pub fn Paths.logs_dir(p: Paths) -> str { std.path.join(p.state_dir, "logs") }
+pub fn Paths.server_log(p: Paths) -> str { std.path.join(p.logs_dir(), "server.log") }
+
+/// Empty directory OpenCode reads instead of the user's `~/.config/opencode`.
+pub fn Paths.opencode_config_dir(p: Paths) -> str { std.path.join(p.state_dir, "opencode") }
+
+/// Creates the private state directories.
+pub fn Paths.ensure(p: Paths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(p.state_dir) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    for dir in [p.state_dir.clone(), p.logs_dir(), p.opencode_config_dir()] {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)? }
+    }
+}
+
+/// Expands a leading `~/` to the home directory.
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { std.path.join(home, "${path[2..]}") } else { path.clone() }
+}
+
+/// The path as a person writes it, which also keeps the account name out of it.
+pub fn tilde(path: str, home: str) -> str {
+    if path.starts_with("$home/") { "~/${path[home.len() + 1..]}" } else { path.clone() }
+}
+
+/// Sets the permission bits of a file.
+pub fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "the environment moves every file" {
+    let env = std.sys.EnvMap.from([("HOME", "/u"), ("VIGIA_STATE_DIR", "/s"), ("XDG_CONFIG_HOME", "")])?
+    provide { std.sys.Env.Fixed(env) } {
+        let p = Paths.from_env() ?? Paths { home: "", state_dir: "", config_file: "", socket: "" }
+        assert p == Paths { home: "/u", state_dir: "/s", config_file: "/u/.config/vigia/config.toml", socket: "/s/vigia.sock" }
+    }
+    assert expand_home("~/x", "/u") == "/u/x" && expand_home("/x", "/u") == "/x" && tilde("/u/x", "/u") == "~/x"
+}

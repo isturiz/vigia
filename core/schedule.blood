@@ -1,0 +1,75 @@
+/// Daily schedule with catch-up: if the machine slept through the scheduled time, the run
+/// happens at the first check after it wakes up.
+namespace vigia
+
+/// Seconds the local time zone is ahead of UTC at an instant. It changes with the season.
+pub shareable service Zone { fn offset(at: std.time.Timestamp) -> i64 }
+
+/// The time zone of this machine.
+pub layer Zone.Local: Zone needs { std.sys.Clock } {
+    fn offset(at: std.time.Timestamp) -> i64 {
+        let here = std.time.local(at) ?? std.time.utc(at)
+        seconds_of(here) - at.ns.div_floor(NS)
+    }
+}
+
+const NS: i64 = 1_000_000_000
+const DAY: i64 = 86_400
+
+/// Seconds since 1970 of a date and time read as if it were UTC.
+priv fn seconds_of(t: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(t.date) * DAY + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64()
+}
+
+/// The slot of the local day `days` after the one `now` is in.
+priv fn slot(now: std.time.Timestamp, at: (u64, u64), days: i64) -> std.time.Timestamp needs { Zone } {
+    let local = now.ns.div_floor(NS) + Zone.offset(now)
+    let wanted = (local.div_floor(DAY) + days) * DAY + at.0.to_i64() * 3600 + at.1.to_i64() * 60
+    // The offset at the slot may not be today's: look again from there.
+    let guess = wanted - Zone.offset(now)
+    std.time.Timestamp { ns: (wanted - Zone.offset(std.time.Timestamp { ns: guess * NS })) * NS }
+}
+
+/// A scheduled run is due once the slot passed and no scheduled run started since.
+pub fn schedule_is_due(now: std.time.Timestamp, at: (u64, u64), last_start: Option<std.time.Timestamp>) -> bool needs { Zone } {
+    let today = slot(now, at, 0)
+    if now.ns < today.ns { return false }
+    if last_start is .Some(last) { last.ns < today.ns } else { true }
+}
+
+/// When the next scheduled run should start (`now` if it is already due).
+pub fn schedule_next(now: std.time.Timestamp, at: (u64, u64), last_start: Option<std.time.Timestamp>) -> std.time.Timestamp needs { Zone } {
+    if schedule_is_due(now, at, last_start) { return now }
+    let today = slot(now, at, 0)
+    if now.ns < today.ns { today } else { slot(now, at, 1) }
+}
+
+/// Madrid: UTC+1, and UTC+2 between the last Sundays of March and October of 2026.
+layer Madrid: Zone {
+    fn offset(at: std.time.Timestamp) -> i64 {
+        if at.ns >= instant("2026-03-29T01:00:00Z").ns && at.ns < instant("2026-10-25T01:00:00Z").ns { 7200 } else { 3600 }
+    }
+}
+
+test "due once the slot passed, once a day" {
+    provide { Madrid } {
+        let at: (u64, u64) = (9, 30)
+        assert !schedule_is_due(instant("2026-01-10T08:29:00Z"), at, .None)
+        assert schedule_is_due(instant("2026-01-10T08:30:00Z"), at, .None)
+        assert !schedule_is_due(instant("2026-01-10T20:00:00Z"), at, .Some(instant("2026-01-10T08:31:00Z")))
+        // It slept through two days.
+        assert schedule_is_due(instant("2026-01-12T22:00:00Z"), at, .Some(instant("2026-01-10T08:31:00Z")))
+        assert schedule_next(instant("2026-01-10T07:00:00Z"), at, .None) == instant("2026-01-10T08:30:00Z")
+        assert schedule_next(instant("2026-01-10T20:00:00Z"), at, .Some(instant("2026-01-10T08:31:00Z"))) == instant("2026-01-11T08:30:00Z")
+        // Near midnight the local day is not the UTC one.
+        assert schedule_next(instant("2026-01-10T23:30:00Z"), at, .Some(instant("2026-01-10T08:31:00Z"))) == instant("2026-01-11T08:30:00Z")
+    }
+}
+
+test "the slot follows the clock change" {
+    provide { Madrid } {
+        let at: (u64, u64) = (9, 30)
+        assert schedule_next(instant("2026-03-28T20:00:00Z"), at, .Some(instant("2026-03-28T08:31:00Z"))) == instant("2026-03-29T07:30:00Z")
+        assert schedule_next(instant("2026-10-24T20:00:00Z"), at, .Some(instant("2026-10-24T07:31:00Z"))) == instant("2026-10-25T08:30:00Z")
+    }
+}

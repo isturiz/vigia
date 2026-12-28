@@ -1,0 +1,58 @@
+/// The window as `ui` sees it: what it draws and what each message does.
+namespace vigia.desktop
+
+impl ui.App<Msg> for State {
+    fn draw(s: State, mut v: ui.View<Msg>) { window(s, mut v) }
+    fn on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) { update(mut s, msg.clone(), mut cmds) }
+}
+
+/// Does what a message says. What `ui` can do itself is asked to it; the rest of the deeds
+/// wait for whoever runs the window.
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    s.on(move msg)
+    s.hand_over(mut cmds)
+}
+
+fn State.hand_over(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let rest: Vec<Deed> = []
+    let all = std.mem.replace(mut s.deeds, [])
+    for deed in move all {
+        match move deed {
+            .Focus(field) => cmds.focus(s.id_of(field))
+            .Unfocus => cmds.focus(ui.Id.none())
+            .Later { ms, msg } => cmds.after(std.time.Duration { ns: ms.to_i64() * 1_000_000 }, move msg)
+            other => rest.push(move other)
+        }
+    }
+    s.deeds = move rest
+}
+
+/// The identity of a field in the window: the names of what it is in.
+fn State.id_of(s: State, field: Field) -> ui.Id {
+    let window = ui.key("window")
+    let settings = window.child("settings").child("page").child("settings:${if s.settings_search.trim() == "" { s.section.title() } else { "search" }}").child("content")
+    let card = if s.settings_search.trim() == "" { settings.child("card") } else { settings.child("found:${Section.Analysis.title()}").child("card") }
+    let of = match field {
+        .Search => window.child("findings").child("list").child("filters").child("search")
+        .Reason => {
+            let page = window.child("findings").child("detail").child(s.page_name()).child("content")
+            s.vulnerability_place(page) ?? page.child("ignoring")
+        }.child("form").child("line").child("reason")
+        .SettingsSearch => window.child("settings").child("side").child("panel").child("search-room").child("settings-search")
+        .ModelSearch => window.child("menu").child("place").child("panel").child("model-search")
+        .Model => card.child("model-setting").child("model").child("model-id")
+        .Time => card.child("schedule").child("field")
+        .Language => card.child("language-setting").child("language").child("language-name")
+    }
+    of.child("text")
+}
+
+/// Where the reason is asked for when what is being accepted is a vulnerability.
+priv fn State.vulnerability_place(s: State, page: ui.Id) -> Option<ui.Id> {
+    let .Some(a) = s.accepting else { return .None }
+    let .Some(f) = s.finding(a.component) else { return .None }
+    for i in 0..f.vulnerabilities.len() {
+        if f.vulnerabilities[i].id == a.finding { return .Some(page.child("reported").child("card").child("vulnerability").index(i)) }
+    }
+    .None
+}

@@ -1,0 +1,6 @@
+/// Domain types and the API contract, shared by the service and its clients. No IO.
+Package {
+    name: "vigia.schema"
+    version: "0.1.0"
+    caps: []
+}

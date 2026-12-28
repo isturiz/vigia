@@ -1,0 +1,11 @@
+/// Typed client for the service, for the command line and the desktop app.
+Package {
+    name: "vigia.client"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "vigia.schema", source: .Path { path: "../schema" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

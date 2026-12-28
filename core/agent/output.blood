@@ -1,0 +1,262 @@
+/// What the agent answers, and turning it into an assessment. Nothing is stored before it
+/// passes through here: the model reads pages anyone can write.
+namespace vigia
+
+/// Structured output the agent must return, whichever provider runs it. It is what
+/// [[vigia.OUTPUT_SCHEMA]] describes.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AgentOutput {
+    pub component: str
+    pub verdict: Verdict
+    pub risk: Risk
+    pub summary: str
+    pub vulnerabilities: Vec<AgentVuln>
+    pub upgrade: Option<AgentUpgrade>
+    pub config_checks: Vec<AgentCheck>
+    pub sources: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AgentVuln {
+    pub id: str
+    pub applies: Applies
+    pub severity: Severity
+    pub fixed_in: Option<str>
+    pub rationale: str
+    pub sources: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AgentUpgrade {
+    pub target_version: str
+    pub security_fixes: Vec<str>
+    pub regressions: Vec<Regression>
+    pub recommendation: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ProbeKind {
+    Env
+    ConfigGet
+    Defaults
+    FileKey
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AgentCheck {
+    pub title: str
+    pub problem: str
+    pub category: CheckCategory
+    pub severity: Risk
+    pub probe: ProbeKind
+    pub env_name: Option<str>
+    pub tool: Option<ConfigTool>
+    pub key: Option<str>
+    pub domain: Option<str>
+    pub path: Option<str>
+    pub format: Option<FileFormat>
+    pub pointer: Option<str>
+    pub matcher: Matcher
+    pub values: Vec<str>
+    pub pass_if_missing: bool
+    pub remediation: str
+    pub fix_value: Option<str>
+    pub fix_label: Option<str>
+    pub sources: Vec<str>
+}
+
+/// The answer of a model that writes it as text: the first JSON object in it, with or
+/// without a code fence and words around. Fails with what is wrong with it.
+pub fn parse_answer(text: str) -> AgentOutput fails { AnalyzeError } {
+    let start = text.find("{") ?? fail AnalyzeError.Output("no JSON object: ${head(text)}")
+    let object = "${text[start..object_end(text, start)]}"
+    try { std.json.decode<AgentOutput>(object)? } catch { e => fail AnalyzeError.Output("${json_problem(e)}: ${head(object)}") }
+}
+
+/// Where the object that starts at `from` ends.
+priv fn object_end(text: str, from: u64) -> u64 {
+    let depth: u64 = 0
+    let quoted = false
+    let at = from
+    while at < text.len() {
+        let c = text.byte(at)
+        if quoted {
+            if c == '\\' { at += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true }
+        else if c == '{' { depth += 1 }
+        else if c == '}' {
+            depth -= 1
+            if depth == 0 { return at + 1 }
+        }
+        at += 1
+    }
+    text.len()
+}
+
+/// The first `max` characters, with an ellipsis when there is more.
+priv fn first_chars(text: str, max: u64) -> str {
+    let whole = text.trim()
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < whole.len() && count < max {
+        at += 1
+        while at < whole.len() && !whole.is_char_boundary(at) { at += 1 }
+        count += 1
+    }
+    if at < whole.len() { "${whole[..at]}…" } else { whole }
+}
+
+/// The start of a text, for error messages.
+pub fn head(text: str) -> str { first_chars(text, 400) }
+
+const MAX_TEXT: u64 = 2000
+const MAX_CHECKS: u64 = 12
+
+priv fn clip(text: str) -> str { first_chars(text, MAX_TEXT) }
+
+priv fn is_url(text: str) -> bool {
+    (text.starts_with("https://") || text.starts_with("http://")) && text.len() < 2048 && text.split_whitespace().len() == 1
+}
+
+priv fn clean_urls(urls: Vec<str>, mut warnings: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    for raw in urls {
+        let url = raw.trim()
+        if !is_url(url) { warnings.push("dropped non-URL source \"$url\"") } else if !kept.contains(url) { kept.push(url) }
+    }
+    kept
+}
+
+/// An optional field that has something in it.
+priv fn filled(field: Option<str>, name: str) -> str fails { Rejected } {
+    if field is .Some(value) { if !value.trim().is_empty() { return value.clone() } }
+    fail Rejected { why: "$name is required" }
+}
+
+/// Why vigia does not take something the agent answered.
+@derive(Eq, Show)
+pub struct Rejected { pub why: str }
+
+priv fn AgentCheck.probe_of(c: AgentCheck) -> Probe fails { Rejected } {
+    match c.probe {
+        .Env => .Env(filled(c.env_name, "env_name")?)
+        .ConfigGet => {
+            let .Some(tool) = c.tool else { fail Rejected { why: "tool is required" } }
+            .ConfigGet { tool, key: filled(c.key, "key")? }
+        }
+        .Defaults => .Defaults { domain: filled(c.domain, "domain")?, key: filled(c.key, "key")? }
+        .FileKey => {
+            let .Some(format) = c.format else { fail Rejected { why: "format is required" } }
+            .FileKey { path: filled(c.path, "path")?, format, pointer: filled(c.pointer, "pointer")? }
+        }
+    }
+}
+
+priv fn AgentCheck.check(c: AgentCheck, component: str, mut warnings: Vec<str>) -> ConfigCheck fails { Rejected } {
+    let probe = c.probe_of()?
+    if refuse_probe(probe) is .Some(why) { fail Rejected { why } }
+    let expect = Expectation { matcher: c.matcher, values: c.values.clone(), pass_if_missing: c.pass_if_missing }
+    if refuse_expectation(expect) is .Some(why) { fail Rejected { why } }
+    if c.title.trim().is_empty() || c.remediation.trim().is_empty() { fail Rejected { why: "title and remediation are required" } }
+    let fix: Option<Fix> = .None
+    let value = (c.fix_value ?? "").trim()
+    if !value.is_empty() {
+        match (try fix_for(probe, expect, value)) {
+            .Ok(action) => {
+                let label = clip(c.fix_label ?? "")
+                fix = .Some(Fix { label: if label.is_empty() { "Apply fix" } else { label }, action })
+            }
+            .Err(e) => warnings.push("dropped fix for \"${c.title}\": ${e.why}")
+        }
+    }
+    let probes: Vec<Probe> = [probe]
+    ConfigCheck {
+        id: agent_check_id(component, probes), title: clip(c.title), problem: clip(c.problem), category: c.category, severity: c.severity,
+        probes, expect, remediation: clip(c.remediation), fix, sources: clean_urls(c.sources, mut warnings), origin: .Agent(component.clone()),
+    }
+}
+
+/// The fix that writes `value` to the setting the probe reads, if vigia may apply it and it
+/// actually satisfies the check.
+priv fn fix_for(probe: Probe, expect: Expectation, value: str) -> FixAction fails { Rejected } {
+    if !(judge(expect, [.Value(value.clone())]).0 is .Pass) { fail Rejected { why: "\"$value\" does not satisfy the check" } }
+    let action: FixAction = match probe {
+        .Env(name) => .Env { name: name.clone(), value: value.clone() }
+        .ConfigGet { tool, key } => .ConfigSet { tool, key: key.clone(), value: value.clone() }
+        .Defaults { domain, key } => {
+            let lower = std.text.ascii_lower_str(value)
+            let typed: DefaultsValue = match lower {
+                "true" | "yes" => .Bool(true)
+                "false" | "no" => .Bool(false)
+                _ => .Int(std.num.parse_i64(lower) ?? fail Rejected { why: "\"$value\" is not a boolean or integer" })
+            }
+            .DefaultsWrite { domain: domain.clone(), key: key.clone(), value: typed }
+        }
+        .FileKey { .. } => fail Rejected { why: "settings in files are changed by hand" }
+        _ => fail Rejected { why: "built-in probes have no agent fix" }
+    }
+    if refuse_fix(action) is .Some(why) { fail Rejected { why } }
+    action
+}
+
+/// Validates agent output against the job. Recoverable problems (a bad check, a non-URL
+/// source) are dropped and reported as warnings; a wrong component or an unsupported
+/// actionable verdict rejects the whole result.
+pub fn into_assessment(output: AgentOutput, job: Job, model: str, now: str) -> (Assessment, Vec<str>) fails { Rejected } {
+    let warnings: Vec<str> = []
+    if output.component != job.item.key { fail Rejected { why: "component \"${output.component}\" does not match \"${job.item.key}\"" } }
+    if output.summary.trim().is_empty() { fail Rejected { why: "empty summary" } }
+
+    let evidence = false
+    let vulnerabilities: Vec<VulnAssessment> = []
+    for v in output.vulnerabilities {
+        let id = v.id.trim()
+        if id.is_empty() { continue }
+        let sources = clean_urls(v.sources, mut warnings)
+        let applies = v.applies
+        if applies is .Yes && sources.is_empty() {
+            warnings.push("$id: `applies: yes` without sources, downgraded to uncertain")
+            applies = .Uncertain
+        }
+        if !sources.is_empty() { evidence = true }
+        let fixed_in: Option<str> = if (v.fixed_in ?? "").trim().is_empty() { .None } else { v.fixed_in.clone() }
+        vulnerabilities.push(VulnAssessment { id, applies, severity: v.severity, fixed_in, rationale: clip(v.rationale), sources })
+    }
+
+    let upgrade: Option<UpgradeAssessment> = .None
+    if output.upgrade is .Some(u) {
+        let regressions: Vec<Regression> = []
+        for r in u.regressions {
+            if is_url(r.source.trim()) { regressions.push(Regression { description: clip(r.description), source: r.source.trim() }) }
+            else { warnings.push("dropped regression without a URL: ${r.description}") }
+        }
+        if !regressions.is_empty() { evidence = true }
+        upgrade = .Some(UpgradeAssessment {
+            target_version: u.target_version.clone(), security_fixes: u.security_fixes.map { f => clip(f) }, regressions, recommendation: clip(u.recommendation),
+        })
+    }
+
+    let sources = clean_urls(output.sources, mut warnings)
+    if output.verdict.is_actionable() && !evidence && sources.is_empty() { fail Rejected { why: "verdict ${wire(output.verdict)} without any source" } }
+
+    let checks: Vec<ConfigCheck> = []
+    let ids: Set<str> = Set.new()
+    for i in 0..std.num.min(output.config_checks.len(), MAX_CHECKS) {
+        let proposed = output.config_checks[i]
+        match (try proposed.check(job.item.key, mut warnings)) {
+            .Ok(check) => if ids.insert(check.id.clone()) { checks.push(check.clone()) } else { warnings.push("duplicate check \"${proposed.title}\"") }
+            .Err(e) => warnings.push("dropped check \"${proposed.title}\": ${e.why}")
+        }
+    }
+    let assessment = Assessment {
+        component: job.item.key.clone(), version: job.item.component.version.clone(), verdict: output.verdict, risk: output.risk,
+        summary: clip(output.summary), vulnerabilities, upgrade, checks, sources, fingerprint: job.fingerprint.clone(),
+        provider: .None, model: model.clone(), effort: .None, usage: .None, assessed_at: now.clone(),
+    }
+    (assessment, warnings)
+}

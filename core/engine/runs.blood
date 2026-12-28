@@ -1,0 +1,271 @@
+/// The run lifecycle: starting (by hand or on schedule), carrying it out, recording each
+/// analysis, cancelling, and the notice at the end.
+namespace vigia
+
+/// Why a run ended before its time.
+@derive(Eq, Show)
+enum Broken {
+    Halted
+    Failed(str)
+}
+
+priv fn plan_options(config: Config, options: RunOptions) -> PlanOptions {
+    PlanOptions { only: options.only.clone(), force: options.force, max: options.max ?? config.agent.max_per_run, language: config.agent.language.clone() }
+}
+
+/// What a run would analyze, without analyzing or storing anything.
+pub fn dry_run(options: RunOptions, tooling: Tooling) -> RunResponse needs { sql.Db, System, Halt, std.Log, ConfigFile, http.Client } fails { StoreError, ConfigError, RunError } {
+    let config = ConfigFile.load()?
+    let (items, _) = provide { Events.Nobody } { try { collect_items(config, tooling, .None)? } catch { _ => fail RunError.Provider("cancelled") } }
+    let p = plan(items, store_latest_assessments()?, config.accept, plan_options(config, options), std.sys.Clock.wall())
+    let jobs = p.jobs.map { j => PlannedJob { key: j.item.key.clone(), version: j.item.component.version.clone(), tasks: j.tasks.clone(), reason: j.reason.clone() } }
+    RunResponse { run_id: .None, plan: jobs, deferred: p.deferred }
+}
+
+/// Takes the place of the run in progress and hands the run over to the thread that carries
+/// it out. Answers its id.
+pub fn start_run(trigger: RunTrigger, options: RunOptions) -> i64 needs { sql.Db, std.sys.Clock, ConfigFile, Runs } fails { StoreError, ConfigError, RunError } {
+    let config = ConfigFile.load()?
+    if Runs.take() is .Some(id) { fail RunError.Busy(id) }
+    let created = try store_create_run(trigger, now_text())
+    match created {
+        .Ok(summary) => {
+            Runs.assign(.Some(summary.id))
+            Runs.submit(RunOrder { summary: summary.clone(), config, options: options.clone() })
+            summary.id
+        }
+        .Err(e) => {
+            Runs.assign(.None)
+            fail e.clone()
+        }
+    }
+}
+
+priv fn last_scheduled() -> Option<std.time.Timestamp> needs { sql.Db } fails { StoreError } {
+    let last = store_last_run(.Some(.Schedule))?
+    if last is .Some(run) { .Some(instant(run.started_at)) } else { .None }
+}
+
+/// Starts the scheduled run when it is due. Answers its id if one started.
+pub fn schedule_tick() -> Option<i64> needs { sql.Db, std.sys.Clock, ConfigFile, Runs, Zone } fails { StoreError, ConfigError } {
+    let config = ConfigFile.load()?
+    if !config.schedule.enabled || Runs.active().is_some() { return .None }
+    let slot = config.schedule.hour_minute()?
+    if !schedule_is_due(std.sys.Clock.wall(), slot, last_scheduled()?) { return .None }
+    try { .Some(start_run(.Schedule, RunOptions {})?) } catch {
+        RunError.Busy(_) => .None
+        RunError.NotFound(_) | RunError.Fix(_) | RunError.Provider(_) => .None
+        _ => ?
+    }
+}
+
+pub fn next_scheduled() -> Option<str> needs { sql.Db, std.sys.Clock, ConfigFile, Zone } {
+    let config = (try ConfigFile.load()).ok()?
+    if !config.schedule.enabled { return .None }
+    let last = (try last_scheduled()).ok()?
+    .Some(std.time.format_rfc3339(schedule_next(std.sys.Clock.wall(), config.schedule.hour_minute()?, last)))
+}
+
+/// The inventory with its vulnerabilities, and what could not be read.
+priv fn collect_items(config: Config, tooling: Tooling, run_id: Option<i64>) -> (Vec<InventoryItem>, Vec<str>) needs { System, Halt, std.Log, Events, http.Client } fails { Broken } {
+    if run_id is .Some(id) { Events.emit(.RunProgress { run_id: id, message: "collecting inventory" }) }
+    let collected = try { collect(config, tooling)? } catch { _ => fail Broken.Halted }
+    if run_id is .Some(id) { Events.emit(.RunProgress { run_id: id, message: "found ${collected.components.len()} components; scanning for known vulnerabilities" }) }
+    let found = scan(collected.components, tooling)
+    if Halt.requested() { fail Broken.Halted }
+    let errors = collected.errors.clone()
+    for e in found.errors { errors.push(e.clone()) }
+    (join_scan(collected.components, found), errors)
+}
+
+/// Carries out one run and stores how it ended.
+pub fn execute(order: RunOrder, paths: Paths, tooling: Tooling) needs { sql.Db, System, std.Log, Events, Runs, http.Client, Analyst, Halt } {
+    let summary = order.summary.clone()
+    let outcome = try carry_out(mut summary, order, paths, tooling)
+    close_run(summary, outcome, paths)
+}
+
+/// Stores how a run ended and tells it.
+priv fn close_run(last: RunSummary, outcome: Result<(), Broken>, paths: Paths) needs { sql.Db, System, std.Log, Events, Runs } {
+    let summary = last.clone()
+    match outcome {
+        .Ok(_) => summary.status = if summary.failed > 0 || !summary.errors.is_empty() { .Partial } else { .Succeeded }
+        .Err(.Halted) => {
+            // The server going away is not the user's choice.
+            let closing = Runs.closing()
+            summary.status = if closing { .Failed } else { .Cancelled }
+            summary.errors.push(if closing { "interrupted: the server stopped during the run" } else { "cancelled" })
+        }
+        .Err(.Failed(why)) => {
+            std.Log.error("run #${summary.id} failed: $why")
+            summary.status = .Failed
+            summary.errors.push(why.clone())
+            raise_notice(summary.id, [NoticeItem { kind: "run", subject: "run #${summary.id}", message: "failed: $why" }], paths)
+        }
+    }
+    summary.finished_at = .Some(now_text())
+    if (try store_update_run(summary)) is .Err(e) { std.Log.error("cannot store run #${summary.id}: ${e.message}") }
+    Runs.assign(.None)
+    std.Log.info("run #${summary.id} finished: ${wire(summary.status)}, ${summary.analyzed} analyzed, ${summary.failed} failed")
+    Events.emit(.RunFinished { run_id: summary.id, status: summary.status, summary })
+}
+
+priv fn raise_notice(run_id: i64, items: Vec<NoticeItem>, paths: Paths) needs { sql.Db, System, std.Log, Events } {
+    match (try store_create_notice(run_id, items, now_text())) {
+        .Ok(notice) => {
+            write_marker(paths, notice.id)
+            Events.emit(.NoticeCreated(notice.clone()))
+        }
+        .Err(e) => std.Log.error("cannot store the notice: ${e.message}")
+    }
+}
+
+/// What a run accumulates for its notice.
+struct Tally {
+    notice: Vec<NoticeItem> = []
+    failures: Vec<str> = []
+}
+
+priv fn carry_out(mut summary: RunSummary, order: RunOrder, paths: Paths, tooling: Tooling) needs { sql.Db, System, std.Log, Events, http.Client, Analyst, Halt } fails { Broken } {
+    let config = order.config
+    let run_id = summary.id
+    let (items, errors) = collect_items(config, tooling, .Some(run_id))?
+    for e in errors { summary.errors.push(e.clone()) }
+    summary.components = items.len()
+    try {
+        store_sync_inventory(items, now_text())?
+        let p = plan(items, store_latest_assessments()?, config.accept, plan_options(config, order.options), std.sys.Clock.wall())
+        if !config.agent.enabled {
+            p.deferred += p.jobs.len()
+            p.jobs.clear()
+        }
+        summary.planned = p.jobs.len()
+        store_update_run(summary)?
+        Events.emit(.RunStarted { run_id, planned: p.jobs.len(), deferred: p.deferred })
+
+        let tally = Tally {}
+        analyze_all(p.jobs, config, mut summary, mut tally)?
+        if Halt.requested() { fail Broken.Halted }
+
+        Events.emit(.RunProgress { run_id, message: "evaluating configuration checks" })
+        let (results, problem) = evaluate_checks(config, items, tooling)?
+        if Halt.requested() { fail Broken.Halted }
+        if problem is .Some(why) { summary.errors.push("checks: $why") }
+        for r in store_save_check_results(results)? {
+            tally.notice.push(NoticeItem {
+                kind: std.text.ascii_lower_str(r.check.category.concern().title()), subject: r.check.headline(r.status), message: r.check.remediation.clone(),
+            })
+        }
+        if !tally.failures.is_empty() {
+            tally.notice.push(NoticeItem {
+                kind: "run", subject: "run #$run_id",
+                message: "${counted(tally.failures.len(), "component")} could not be analyzed; first error: ${tally.failures[0]}",
+            })
+        }
+        if !tally.notice.is_empty() { raise_notice(run_id, tally.notice, paths) }
+    } catch {
+        StoreError { message } => fail Broken.Failed(message)
+        _ => ?
+    }
+}
+
+/// An analysis that ended, one way or the other.
+struct Done {
+    job: Job
+    result: Result<Analysis, Failure>
+}
+
+/// Analyzes the jobs, at most `concurrency` at a time and started in priority order, and
+/// records each one as it ends. When someone asks to stop, the ones in flight are abandoned
+/// and their processes killed; what was recorded stays.
+priv fn analyze_all(jobs: Vec<Job>, config: Config, mut summary: RunSummary, mut tally: Tally) needs { sql.Db, System, std.Log, Events, Analyst, Halt } fails { StoreError } {
+    if jobs.is_empty() { return }
+    let run_id = summary.id
+    let workers = std.num.min(std.num.max(config.agent.concurrency, 1), jobs.len())
+    let results: std.sync.Channel<Done> = std.sync.Channel.new<Done>(0)
+    defer std.sync.Channel.release<Done>(move results)
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let broken: Option<StoreError> = .None
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { analysis_worker(jobs, next, results, config.agent, run_id, stop) }
+            running.push_linear(move task)
+        }
+        let left = jobs.len()
+        while left > 0 && broken.is_none() && !Halt.requested() {
+            if results.recv_timeout(SECOND / 10) is .Ok(done) {
+                // One that was told to stop did not fail.
+                if done.result.is_err() && Halt.requested() { break }
+                left -= 1
+                broken = (try record(done, config, mut summary, mut tally)).err()
+            }
+        }
+        if left > 0 { stop.store(true, .Release) }
+        for task in move running { std.tasks.Task.join_ok<()>(move task) }
+    }
+    if broken is .Some(e) { fail e.clone() }
+}
+
+/// Takes jobs in order until there are none left.
+priv fn analysis_worker(jobs: Vec<Job>, next: std.sync.Atomic<u64>, results: std.sync.Channel<Done>, config: AgentConfig, run_id: i64, stop: std.sync.Atomic<bool>) needs { std.tasks.Tasks, Events, Analyst, Halt } {
+    loop {
+        let at = next.fetch_add(1, .AcqRel)
+        if at >= jobs.len() || Halt.requested() || stop.load(.Acquire) { return }
+        let job = jobs[at]
+        Events.emit(.ComponentStarted { run_id, key: job.item.key.clone(), version: job.item.component.version.clone() })
+        let result = try Analyst.analyze(job, config)
+        let _ = results.send(Done { job: job.clone(), result })
+    }
+}
+
+/// Validates and stores one finished analysis.
+priv fn record(done: Done, config: Config, mut summary: RunSummary, mut tally: Tally) needs { sql.Db, std.sys.Clock, std.Log, Events } fails { StoreError } {
+    let run_id = summary.id
+    let key = done.job.item.key.clone()
+    let settings = config.agent
+    let usage: Option<Usage> = .None
+    let outcome: Result<Assessment, str> = match done.result {
+        .Ok(analysis) => {
+            usage = analysis.usage.clone()
+            match (try into_assessment(analysis.output, done.job, analysis.model ?? settings.model, now_text())) {
+                .Ok(pair) => {
+                    for w in pair.1 { std.Log.warn("$key: agent output adjusted: $w") }
+                    .Ok(Assessment { provider: .Some(settings.provider), effort: settings.effort.clone(), usage: usage.clone(), ..pair.0.clone() })
+                }
+                .Err(e) => .Err(e.why.clone())
+            }
+        }
+        .Err(failure) => {
+            usage = failure.usage.clone()
+            .Err(failure.error.describe())
+        }
+    }
+    // What an analysis used counts even when it leads nowhere.
+    if usage is .Some(used) { summary.usage.add(used) }
+    match outcome {
+        .Ok(a) => {
+            store_insert_assessment(run_id, a)?
+            summary.analyzed += 1
+            if verdict_notice(done.job, a, config.accept) is .Some(item) { tally.notice.push(item.clone()) }
+            Events.emit(.ComponentAnalyzed { run_id, key, verdict: a.verdict, summary: a.summary.clone(), usage })
+        }
+        .Err(error) => {
+            std.Log.warn("$key: analysis failed: $error")
+            summary.failed += 1
+            summary.errors.push("$key: $error")
+            tally.failures.push(error.clone())
+            Events.emit(.ComponentFailed { run_id, key, error: error.clone() })
+        }
+    }
+    store_update_run(summary)?
+}
+
+/// Notice for an actionable verdict that is new or changed and not ignored.
+priv fn verdict_notice(job: Job, a: Assessment, accepted: Vec<AcceptEntry>) -> Option<NoticeItem> {
+    if !a.verdict.is_actionable() { return .None }
+    for entry in accepted { if entry.covers(a, job.item.vulnerabilities) { return .None } }
+    if job.previous is .Some(p) { if p.verdict == a.verdict && p.version == a.version { return .None } }
+    .Some(NoticeItem { kind: "verdict", subject: "${a.component} ${a.version}", message: "${wire(a.verdict)}: ${a.summary}" })
+}

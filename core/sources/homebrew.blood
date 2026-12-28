@@ -1,0 +1,191 @@
+/// Homebrew formulae (`brew:`) and casks (`cask:`).
+namespace vigia
+
+pub struct Found {
+    pub components: Vec<Listed>
+    /// App bundles installed by casks, so the app source does not list them twice.
+    pub app_paths: Vec<str>
+}
+
+/// A Homebrew command that leaves its catalogue as it is.
+pub fn brew_exec(tooling: Tooling, args: Vec<str>, seconds: u64) -> Exec needs { std.sys.Fs } fails { ExecError } {
+    let command = tooling.exec("brew", args, seconds)?
+    command.env = .Some(tooling.environment(tooling.env, [("HOMEBREW_NO_AUTO_UPDATE", "1"), ("HOMEBREW_NO_ENV_HINTS", "1")]))
+    command
+}
+
+priv fn read_homebrew(answers: Answers) -> Found fails { SourceError } {
+    let info = try { answers.success("brew")? } catch {
+        SourceError.Command(message) => fail SourceError.Command("brew info: $message")
+        _ => ?
+    }
+    let .Some(said) = info else { return Found { components: [], app_paths: [] } }
+    // `brew outdated` exits non-zero when something is outdated; only the JSON matters.
+    let newer = try { answers.output("brew outdated")? } catch {
+        SourceError.Command(_) => .None
+        _ => ?
+    }
+    parse_homebrew(said, newer)?
+}
+
+/// Whether Homebrew still has a cask on record. It exits 1 without a word when not.
+pub fn lists_cask(token: str, tooling: Tooling) -> bool needs { System, Halt } fails { SourceError } {
+    let ended = try { brew_exec(tooling, ["list", "--cask", "--versions", token.clone()], ASK_SECONDS)?.run()? } catch { e => fail SourceError.Exec(e) }
+    if !ended.success() && !ended.stderr.trim().is_empty() { fail SourceError.Command("brew list: ${ended.failure()}") }
+    ended.success()
+}
+
+@derive(std.Json)
+struct BrewInfo {
+    formulae: Vec<Formula> = []
+    casks: Vec<Cask> = []
+}
+
+@derive(std.Json)
+struct Formula {
+    name: str
+    full_name: str
+    tap: Option<str>
+    desc: Option<str>
+    homepage: Option<str>
+    installed: Vec<Keg> = []
+    urls: Option<FormulaUrls>
+    linked_keg: Option<str>
+    pinned: bool = false
+    deprecated: bool = false
+    disabled: bool = false
+}
+
+@derive(std.Json)
+struct Keg {
+    version: str
+    installed_on_request: bool = false
+}
+
+@derive(std.Json)
+struct FormulaUrls { stable: Option<FormulaUrl> }
+
+@derive(std.Json)
+struct FormulaUrl { url: str }
+
+@derive(std.Json)
+struct Cask {
+    token: str
+    full_token: str
+    tap: Option<str>
+    name: Vec<str> = []
+    desc: Option<str>
+    homepage: Option<str>
+    version: str
+    installed: Option<str>
+    auto_updates: Option<bool>
+    artifacts: Vec<std.json.Value> = []
+    deprecated: bool = false
+    disabled: bool = false
+}
+
+@derive(std.Json)
+struct BrewOutdated {
+    formulae: Vec<OutdatedEntry> = []
+    casks: Vec<OutdatedEntry> = []
+}
+
+@derive(std.Json)
+struct OutdatedEntry {
+    name: str
+    current_version: str
+}
+
+/// What a cask installed that is of use by itself. Shell completions and manuals come with
+/// something else, and outlive it.
+priv fn main_files(artifacts: [std.json.Value]) -> Vec<str> {
+    let out: Vec<str> = []
+    for artifact in artifacts {
+        let extra = false
+        for kind in ["bash_completion", "fish_completion", "zsh_completion", "manpage"] {
+            if artifact.get_view(kind).is_some() { extra = true }
+        }
+        if !extra && json_str(artifact, "/target") is .Some(target) { out.push(target.clone()) }
+    }
+    out
+}
+
+/// The app bundle an executable of the cask is in, the nearest one. A cask that runs an
+/// installer package says nothing else about the app it installs.
+priv fn app_of_binary(artifacts: [std.json.Value]) -> Option<str> {
+    for artifact in artifacts {
+        let source = json_str(artifact, "/binary/0") ?? continue
+        if !source.starts_with("/") { continue }
+        let parts = source.split("/")
+        for end in 0..parts.len() {
+            let last = parts.len() - end
+            if parts[last - 1].ends_with(".app") { return .Some(std.text.join(parts.slice(0, last), "/")) }
+        }
+    }
+    .None
+}
+
+pub fn parse_homebrew(info: str, outdated: Option<str>) -> Found fails { SourceError } {
+    let known = try { std.json.decode<BrewInfo>(info)? } catch { e => fail SourceError.Parse(json_problem(e)) }
+    let latest: Map<str, str> = Map.new()
+    if outdated is .Some(text) {
+        let newer = try { std.json.decode<BrewOutdated>(text)? } catch { e => fail SourceError.Parse(json_problem(e)) }
+        for e in newer.formulae { latest.insert(e.name.clone(), e.current_version.clone()) }
+        for e in newer.casks { latest.insert(e.name.clone(), e.current_version.clone()) }
+    }
+    let found = Found { components: [], app_paths: [] }
+    for f in known.formulae {
+        let version = f.linked_keg.clone()
+        if version.is_none() && !f.installed.is_empty() { version = .Some(f.installed[f.installed.len() - 1].version.clone()) }
+        let .Some(installed) = version else { continue }
+        let c = new_component("brew", f.full_name, installed, .Homebrew)
+        c.latest_version = latest.lookup(f.full_name)
+        if c.latest_version.is_none() { c.latest_version = latest.lookup(f.name) }
+        c.description = f.desc.clone()
+        c.homepage = f.homepage.clone()
+        if f.urls is .Some(urls) { if urls.stable is .Some(stable) { c.repository = repository_from_url(stable.url) } }
+        if c.repository.is_none() && f.homepage is .Some(page) { c.repository = repository_from_url(page) }
+        c.requested = false
+        for keg in f.installed { if keg.installed_on_request { c.requested = true } }
+        if f.tap is .Some(tap) { set_attribute(mut c, "tap", tap) }
+        if f.pinned { set_attribute(mut c, "pinned", "true") }
+        if f.deprecated { set_attribute(mut c, "deprecated", "true") }
+        if f.disabled { set_attribute(mut c, DISABLED, "true") }
+        // Formulae are listed from the Cellar: what is gone is not listed.
+        found.components.push(Listed { component: c })
+    }
+    for k in known.casks {
+        let .Some(installed) = k.installed else { continue }
+        let apps: Vec<str> = []
+        for artifact in k.artifacts {
+            if artifact.get_view("app").is_some() && json_str(artifact, "/target") is .Some(target) { apps.push(target.clone()) }
+        }
+        if apps.is_empty() { if app_of_binary(k.artifacts) is .Some(app) { apps.push(app.clone()) } }
+        for app in apps { found.app_paths.push(app.clone()) }
+        let c = new_component("cask", k.full_token, installed, .HomebrewCask)
+        c.latest_version = latest.lookup(k.full_token)
+        if c.latest_version.is_none() { c.latest_version = latest.lookup(k.token) }
+        if c.latest_version.is_none() && k.version != installed && k.version != "latest" { c.latest_version = .Some(k.version.clone()) }
+        c.description = if k.desc.is_some() { k.desc.clone() } else { k.name.get_cloned(0) }
+        c.homepage = k.homepage.clone()
+        if k.homepage is .Some(page) { c.repository = repository_from_url(page) }
+        c.location = apps.get_cloned(0)
+        if k.tap is .Some(tap) { set_attribute(mut c, "tap", tap) }
+        if k.auto_updates is .Some(auto) { set_attribute(mut c, "auto_updates", "$auto") }
+        if k.deprecated { set_attribute(mut c, "deprecated", "true") }
+        if k.disabled { set_attribute(mut c, DISABLED, "true") }
+        found.components.push(Listed { component: c, files: main_files(k.artifacts) })
+    }
+    found
+}
+
+/// `owner/repo` URL of a GitHub, GitLab or Codeberg project the URL points into.
+pub fn repository_from_url(url: str) -> Option<str> {
+    let rest = if url.starts_with("https://") { "${url[8..]}" } else if url.starts_with("http://") { "${url[7..]}" } else { return .None }
+    let parts = (if rest.starts_with("www.") { "${rest[4..]}" } else { rest }).split("/")
+    if parts.len() < 3 || parts[1].is_empty() || parts[2].is_empty() { return .None }
+    let host = parts[0]
+    if host != "github.com" && host != "gitlab.com" && host != "codeberg.org" { return .None }
+    let repo = parts[2].strip_suffix(".git") ?? parts[2].clone()
+    .Some("https://$host/${parts[1]}/$repo")
+}

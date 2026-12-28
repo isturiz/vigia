@@ -1,0 +1,112 @@
+namespace vigia
+
+const T1: str = "2026-12-23T10:00:00Z"
+const T2: str = "2026-12-23T11:00:00Z"
+
+pub fn sample_check(id: str) -> ConfigCheck {
+    ConfigCheck {
+        id: id.clone(), title: "safe", problem: "unsafe", category: .Telemetry, severity: .Low, probes: [.Env("X")],
+        expect: Expectation { values: ["1"] }, remediation: "do it", origin: .Builtin,
+    }
+}
+
+pub fn sample_result(id: str, status: CheckStatus, at: str) -> CheckResult {
+    CheckResult { check: sample_check(id), status, observed: "", evaluated_at: at.clone(), failing_since: .None, resolved: .None }
+}
+
+test "the inventory is replaced and history stays" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_migrate()?
+        store_migrate()?
+        store_sync_inventory([sample_item("brew:a", "1"), sample_item("brew:b", "1")], T1)?
+        store_insert_assessment(1, sample_assessment(sample_job("brew:b", "1"), .Watch, T1))?
+        store_sync_inventory([sample_item("brew:a", "2")], T2)?
+        let items = store_inventory()?
+        assert items.len() == 1 && items[0].component.version == "2"
+        assert store_history("brew:b", 10)?.len() == 1 && store_latest_actionable()?.contains("brew:b")
+        store_sync_inventory([sample_item("brew:a", "2"), sample_item("brew:b", "3")], T2)?
+        assert store_inventory()?.len() == 2
+        assert sql.scalar<str>("SELECT first_seen FROM components WHERE key = 'brew:b'", [])? == T1
+    }
+}
+
+test "checks remember since when they fail and who fixed them" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_migrate()?
+        assert store_save_check_results([sample_result("x", .Fail, T1), sample_result("y", .Pass, T1)])?.len() == 1
+        // Still failing: not news.
+        assert store_save_check_results([sample_result("x", .Fail, T2), sample_result("y", .Pass, T2)])?.is_empty()
+        assert store_check_results()?[0].failing_since == .Some(T1)
+        // Not being able to tell changes nothing.
+        let _ = store_upsert_check_result(sample_result("x", .Unknown, T2), .Elsewhere)?
+        let fixed = store_upsert_check_result(sample_result("x", .Pass, T2), .Vigia)?
+        assert fixed.failing_since == .None && fixed.resolved == .Some(Resolution { at: T2, by: .Some(.Vigia) })
+        assert store_save_check_results([sample_result("y", .Pass, T2)])?.is_empty() && store_check_results()?.len() == 1
+    }
+}
+
+test "runs, their bounds and the ones that were cut short" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_migrate()?
+        let first = store_create_run(.Schedule, T1)?
+        let second = store_create_run(.Manual, T2)?
+        assert second.id == first.id + 1 && store_last_run(.None)? == .Some(second.clone())
+        assert store_last_run(.Some(.Schedule))? == .Some(first.clone())
+        store_fail_interrupted_runs(T2)?
+        let closed = store_run(first.id)? ?? second.clone()
+        assert closed.status is .Failed && closed.finished_at == .Some(T2) && closed.errors[0].starts_with("interrupted")
+        for i in 0..5 { store_insert_assessment(1, sample_assessment(sample_job("brew:a", "$i"), .Clean, T1))? }
+        store_prune(3, 1)?
+        assert store_history("brew:a", 10)?.len() == 3 && store_runs(10)?.len() == 1 && store_history("brew:a", 1)?[0].version == "4"
+    }
+}
+
+test "a notice is claimed once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_migrate()?
+        let item = NoticeItem { kind: "verdict", subject: "brew:a 1", message: "watch: it" }
+        let _ = store_create_notice(1, [item.clone()], T1)?
+        let _ = store_create_notice(2, [item.clone()], T1)?
+        assert store_has_unclaimed_notice()?
+        let claimed = store_claim_notices(T2)?
+        assert claimed.len() == 2 && claimed[0].id < claimed[1].id && claimed[0].items == [item]
+        assert store_claim_notices(T2)?.is_empty() && !store_has_unclaimed_notice()?
+    }
+}
+
+priv fn old_check(id: str, title: str, problem: str) needs { sql.Db } fails { sql.Error } {
+    let r = sample_result(id, .Pass, T1)
+    r.check.title = title.clone()
+    r.check.problem = problem.clone()
+    let _ = sql"INSERT INTO check_results (check_id, status, data, evaluated_at) VALUES ($id, 'pass', ${std.json.encode(r)}, $T1)".exec()?
+}
+
+test "the migration finds checks fixed before it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate_with([MIGRATIONS[0].clone()])?
+        old_check("by-title", "A is off", "A is on")?
+        old_check("by-problem", "B is off", "B is on")?
+        old_check("never-failed", "C is off", "C is on")?
+        // One this version cannot read whole does not stop the rest.
+        let _ = sql.exec("INSERT INTO check_results (check_id, status, data, evaluated_at) VALUES ('older', 'pass', '{\"check\":{\"title\":\"D\"}}', '')", [])?
+        let items = r#"[{"kind":"check","subject":"A is off","message":""},{"kind":"privacy","subject":"B is on","message":""},{"kind":"verdict","subject":"C is on","message":""}]"#
+        let _ = sql"INSERT INTO notices (run_id, created_at, items) VALUES (1, $T1, $items)".exec()?
+        store_migrate()?
+        let _ = sql.exec("DELETE FROM check_results WHERE check_id = 'older'", [])?
+        let fixed: Vec<str> = []
+        for r in store_check_results()? { if r.resolved is .Some(how) { fixed.push("${r.check.id} ${how.at} ${how.by.is_none()}") } }
+        assert fixed == ["by-problem $T1 true", "by-title $T1 true"]
+        // It is on record the way the Rust version writes it, and not done again.
+        store_migrate()?
+        assert sql.scalar<str>("SELECT group_concat(version || ' ' || description || ' ' || length(checksum)) FROM _sqlx_migrations WHERE success", [])? == "1 init 48,2 resolutions 48"
+    }
+}
+
+test "a database from another version is left alone" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_migrate()?
+        let _ = sql.exec("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (3, 'later', TRUE, x'00', 0)", [])?
+        let refusal = if (try store_migrate()) is .Err(StoreError { message }) { message.clone() } else { "" }
+        assert refusal == "the database is from another version of vigia"
+    }
+}

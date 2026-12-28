@@ -1,0 +1,153 @@
+/// What the agent may ask vigia to read and to change.
+///
+/// The agent reads pages anyone can write, so its proposals are treated as hostile: a probe
+/// may only observe one setting, never a credential, and a fix may only flip switch-like
+/// values, never trust, credential or execution settings, never commands.
+namespace vigia
+
+/// Whether every byte of `text` is in `allowed` (letters and digits always are), it does not
+/// look like an option and it has between 1 and `max` bytes.
+priv fn plain(text: str, allowed: str, max: u64) -> bool {
+    if text.is_empty() || text.len() > max || text.starts_with("-") { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_alnum(c) { continue }
+        let ok = false
+        for j in 0..allowed.len() { if allowed.byte(j) == c { ok = true } }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_env_name(name: str) -> bool { plain(name, "_", 128) && !std.text.is_ascii_digit(name.byte(0)) }
+priv fn is_config_key(key: str) -> bool { plain(key, "._@/-", 128) }
+priv fn is_defaults_domain(domain: str) -> bool { plain(domain, "._-", 200) }
+/// `defaults` keys may start with anything: they always follow the domain.
+priv fn is_defaults_key(key: str) -> bool { plain(key.trim_matches("-"), "._ -", 200) }
+
+/// Whether a setting's name says it holds a credential. vigia never reads those for the
+/// agent's checks, even though values stay on the machine.
+pub fn names_a_secret(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for part in ["auth", "token", "password", "passwd", "secret", "credential", "private", "apikey", "api_key", "api-key", "session", "cookie"] {
+        if lower.contains(part) { return true }
+    }
+    lower.ends_with("_key") || lower.ends_with("-key")
+}
+
+/// Files and folders that hold credentials or keys. The agent's checks never read them,
+/// whatever key they point at.
+priv fn credential_store(path: str) -> bool {
+    if names_a_secret(path) { return true }
+    for part in std.text.ascii_lower_str(path).split("/") {
+        for store in [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store", ".netrc", "keychains"] { if part == store { return true } }
+    }
+    false
+}
+
+/// Why vigia does not accept a probe the agent proposes, or `None` when it does.
+pub fn refuse_probe(probe: Probe) -> Option<str> {
+    let name = match probe {
+        .Env(name) => name.clone()
+        .ConfigGet { key, .. } => key.clone()
+        .Defaults { key, .. } => key.clone()
+        .FileKey { pointer, .. } => pointer.clone()
+        _ => ""
+    }
+    if names_a_secret(name) { return .Some("\"$name\" looks like a credential; vigia does not read those") }
+    match probe {
+        .Env(name) => if is_env_name(name) { .None } else { .Some("invalid environment variable name \"$name\"") }
+        .ConfigGet { key, .. } => if is_config_key(key) { .None } else { .Some("invalid config key \"$key\"") }
+        .Defaults { domain, key } => if is_defaults_domain(domain) && is_defaults_key(key) { .None } else { .Some("invalid defaults domain/key \"$domain\" \"$key\"") }
+        .FileKey { path, pointer, .. } => if credential_store(path) { .Some("$path holds credentials; vigia does not read it") } else { refuse_file(path, pointer) }
+        _ => .Some("this probe is reserved for built-in checks")
+    }
+}
+
+/// Why vigia does not read `pointer` in the file at `path`, or `None` when it does.
+pub fn refuse_file(path: str, pointer: str) -> Option<str> {
+    let rest = path.strip_prefix("~/") ?? return .Some("path \"$path\" must start with ~/")
+    for part in rest.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.contains("\0") { return .Some("path \"$path\" must stay inside the home directory") }
+    }
+    if !pointer.starts_with("/") || pointer.len() > 256 { return .Some("pointer \"$pointer\" must be a JSON pointer such as /section/key") }
+    .None
+}
+
+pub fn refuse_expectation(expect: Expectation) -> Option<str> {
+    if !(expect.matcher is .Present) && expect.values.is_empty() { return .Some("expectation needs at least one value") }
+    let long = false
+    for v in expect.values { if v.len() > 200 { long = true } }
+    if long || expect.values.len() > 10 { .Some("too many or too long expected values") } else { .None }
+}
+
+/// Package-manager keys an agent fix must never touch: they move trust (registries,
+/// certificates, proxies), credentials or code execution.
+priv fn sensitive_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    for whole in ["ca", "key", "git", "editor", "browser", "unsafe-perm", "cache", "store-dir", "global-dir"] { if lower == whole { return true } }
+    for part in ["auth", "token", "password", "registry", "proxy", "ssl", "cert", "shell", "node-options", "prefix", "config", "cafile"] {
+        if lower.contains(part) { return true }
+    }
+    false
+}
+
+/// Environment variables an agent fix must never set.
+priv fn sensitive_env(name: str) -> bool {
+    let upper = std.text.ascii_upper_str(name)
+    for whole in ["PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "EDITOR", "VISUAL", "PAGER", "BROWSER", "LANG"] { if upper == whole { return true } }
+    for start in ["DYLD_", "LD_", "LC_", "NODE_", "NPM_CONFIG_", "PYTHON", "RUBY", "PERL", "GIT_", "SSH_", "GPG", "XDG_"] { if upper.starts_with(start) { return true } }
+    for part in ["PROXY", "OPTIONS", "_PATH", "_HOME", "TOKEN", "KEY", "SECRET", "PASSWORD", "CERT", "SSL", "TLS", "VERIFY", "INSECURE", "TRUST", "CA_"] {
+        if upper.contains(part) { return true }
+    }
+    false
+}
+
+/// Apple's and the global defaults domains.
+priv fn system_domain(domain: str) -> bool {
+    let lower = std.text.ascii_lower_str(domain)
+    lower.starts_with("com.apple.") || lower == "nsglobaldomain" || lower == "apple global domain" || lower == "-g"
+}
+
+priv fn is_switch(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value)
+    for word in ["0", "1", "true", "false", "yes", "no", "on", "off", "enabled", "disabled", "enable", "disable", "none"] { if lower == word { return true } }
+    false
+}
+
+/// Why vigia does not apply a fix the agent proposes, or `None` when it does.
+pub fn refuse_fix(action: FixAction) -> Option<str> {
+    match action {
+        .ConfigSet { tool, key, value } => {
+            if tool is .Git { return .Some("git settings are not fixed automatically") }
+            if !is_config_key(key) { return .Some("invalid config key \"$key\"") }
+            if sensitive_key(key) { return .Some("$key is a sensitive setting") }
+            let lower = std.text.ascii_lower_str(key)
+            if lower == "ignore-scripts" && value != "true" { return .Some("ignore-scripts may only be turned on") }
+            if lower == "dangerously-allow-all-builds" && value != "false" { return .Some("all builds may not be allowed") }
+            if plain(value, "._-", 64) { .None } else { .Some("invalid value \"$value\"") }
+        }
+        .DefaultsWrite { domain, key, value } => {
+            if !is_defaults_domain(domain) || !is_defaults_key(key) { return .Some("invalid defaults domain/key \"$domain\" \"$key\"") }
+            // macOS's own and global settings (Gatekeeper, quarantine, firewall, …) are the
+            // user's call, never a one-click fix.
+            if system_domain(domain) { return .Some("$domain is a macOS system domain") }
+            if value is .String(_) { .Some("defaults fixes may only write booleans or integers") } else { .None }
+        }
+        .Env { name, value } => {
+            if !is_env_name(name) || sensitive_env(name) { return .Some("$name cannot be set automatically") }
+            if is_switch(value) { .None } else { .Some("environment fixes take on/off values, got \"$value\"") }
+        }
+        .Command { .. } => .Some("command fixes are reserved for built-in checks")
+    }
+}
+
+/// Stable id for an agent check, so results can be compared between runs.
+pub fn agent_check_id(component: str, probes: Vec<Probe>) -> str { "agent:$component:${short_hash(std.json.encode(probes))}" }
+
+/// Twelve hex digits of the SHA-256 of a text.
+priv fn short_hash(text: str) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(text)
+    "${std.enc.hex_32(hash.finish())[..12]}"
+}

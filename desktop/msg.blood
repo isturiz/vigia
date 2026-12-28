@@ -1,0 +1,200 @@
+/// Everything that can happen in the window, and what each thing does.
+namespace vigia.desktop
+
+enum Msg {
+    Command(Command)
+    /// Up or down the list, the sections of the settings or an open menu.
+    Step(bool)
+    Dismiss
+    Tab(Tab)
+    Select(Selection)
+    OpenInAttention(Selection)
+    Origin(Option<Origin>)
+    Components(ComponentFilter)
+    FollowRun(i64)
+    FirstRun
+    ChooseProvider
+    Reanalyze(str)
+    BeginAccept { component: str, finding: str }
+    IgnoreCheck(str)
+    IgnoreVerdict(str)
+    StopIgnoring { component: str, finding: str }
+    SuggestReason(str)
+    ConfirmAccept
+    CancelAccept
+    Fix(str)
+    ConfirmFix
+    CancelFix
+    Copy { key: str, words: str }
+    CopyFromMenu(str)
+    Chat(Selection)
+    ChatVulnerability { key: str, component: str, id: str }
+    Open(str)
+    OpenContext { about: Selection, x: f32, y: f32 }
+    CloseContext
+    Titlebar(u32)
+    Mark(Marked)
+    MarkTo(Spot)
+    MarkDone
+    CopyMarked
+    Typed { field: Field, text: str }
+    TypedKey(ui.FieldChange)
+    CloseSettings
+    Section(Section)
+    OpenMenu { menu: Menu, at: Anchor }
+    CloseMenu
+    /// The option of the open menu the keyboard is on, or the one of a click.
+    Choose(Option<u64>)
+    Edit(Edit)
+    Notifications
+    ConfirmFixes
+    ReloadModels(vigia.Provider)
+    SaveApiKey
+    ForgetApiKey
+    SaveSettings
+    DiscardSettings
+    RetrySettings
+    CloseShortcuts
+    CloseBanner
+    BannerOver(u64)
+    CopiedOver(u64)
+    Rest { key: str, words: str, at: Anchor }
+    Leave(str)
+    RestOver(u64)
+    /// Whether the window is in front.
+    Focused(bool)
+    /// Something outside the window has news: the service, the system or the menu bar.
+    Woken
+    /// Time went by, and what tells how long ago something was is no longer right.
+    Clock
+}
+
+/// How long the pointer rests on something before it says what it does, in milliseconds.
+const REST_FOR: u64 = 500
+
+fn State.on(mut s: State, move msg: Msg) {
+    // Whatever is done with it, the pointer is no longer just resting.
+    if !(msg is .Rest { .. } | .Leave(_) | .RestOver(_) | .BannerOver(_) | .CopiedOver(_) | .Woken | .Clock) { s.tip = .None }
+    match msg {
+        .Command(command) => s.command(command)
+        .Step(down) => s.step(down)
+        .Dismiss => s.dismiss()
+        .Tab(tab) => s.select_tab(tab)
+        .Select(about) => s.select(about)
+        .OpenInAttention(about) => s.open_in_attention(about)
+        .Origin(origin) => s.filter_origin(origin)
+        .Components(filter) => s.filter_components(filter)
+        .FollowRun(id) => s.follow_run(id)
+        .FirstRun => s.start_first_run()
+        .ChooseProvider => {
+            s.open_settings()
+            s.show_section(.Analysis)
+        }
+        .Reanalyze(key) => s.reanalyze(key)
+        .BeginAccept { component, finding } => s.begin_accept(component, finding)
+        .IgnoreCheck(id) => s.begin_ignore(id)
+        .IgnoreVerdict(key) => s.begin_ignore_verdict(key)
+        .StopIgnoring { component, finding } => s.stop_ignoring(component, finding)
+        .SuggestReason(reason) => s.suggest_reason(reason)
+        .ConfirmAccept => s.confirm_accept()
+        .CancelAccept => s.accepting = .None
+        .Fix(id) => s.request_fix(id)
+        .ConfirmFix => s.confirm_fix()
+        .CancelFix => s.confirming = .None
+        .Copy { key, words } => s.copy_words(key, words)
+        .CopyFromMenu(words) => {
+            s.context = .None
+            s.deeds.push(.Copy(words.clone()))
+        }
+        .Chat(about) => s.chat_about(about)
+        .ChatVulnerability { key, component, id } => s.chat_about_vulnerability(key, component, id)
+        .Open(url) => {
+            s.context = .None
+            s.deeds.push(.Open(url.clone()))
+        }
+        .OpenContext { about, x, y } => {
+            s.select(about)
+            s.context = .Some(about.clone())
+            s.context_at = Anchor { x, y }
+            s.context_row = .None
+        }
+        .CloseContext => s.context = .None
+        .Mark(marked) => s.mark(marked.clone())
+        .MarkTo(to) => s.mark_to(to)
+        .MarkDone => s.mark_done()
+        .CopyMarked => if s.marked is .Some(m) { s.deeds.push(.Copy(m.words())) }
+        .Titlebar(clicks) => s.deeds.push(.Titlebar(clicks))
+        .Typed { field, text } => s.typed(field, text)
+        .TypedKey(change) => { let _ = s.key_edit.apply_change(change) }
+        .CloseSettings => s.close_settings()
+        .Section(section) => s.show_section(section)
+        .OpenMenu { menu, at } => s.open_menu(menu, at)
+        .CloseMenu => s.close_menus()
+        .Choose(row) => s.choose(row)
+        .Edit(edit) => s.edit(edit)
+        .Notifications => {
+            s.prefs.notifications = !s.prefs.notifications
+            s.deeds.push(.SavePrefs)
+        }
+        .ConfirmFixes => {
+            s.prefs.confirm_fixes = !s.prefs.confirm_fixes
+            s.deeds.push(.SavePrefs)
+        }
+        .ReloadModels(provider) => s.load_models(provider, true)
+        .SaveApiKey => s.save_api_key()
+        .ForgetApiKey => s.forget_api_key()
+        .SaveSettings => s.save_settings()
+        .DiscardSettings => s.discard_settings()
+        .RetrySettings => s.open_settings()
+        .CloseShortcuts => s.shortcuts_open = false
+        .CloseBanner => s.banner = .None
+        .BannerOver(turn) => if turn == s.banner_turn { s.banner = .None }
+        .CopiedOver(turn) => if turn == s.copied_turn { s.copied = .None }
+        .Rest { key, words, at } => {
+            s.tip_turn += 1
+            s.tip = .Some(Tip { key: key.clone(), words: words.clone(), at })
+            s.deeds.push(.Later { ms: REST_FOR, msg: .RestOver(s.tip_turn) })
+        }
+        .Leave(key) => if s.tip is .Some(tip) { if tip.key == key { s.tip = .None } }
+        .Focused(focused) => {
+            s.focused = focused
+            // What brought it to the front may be a notification: that is known a bit later.
+            if focused { s.deeds.push(.Later { ms: 300, msg: .Clock }) }
+        }
+        .Woken | .Clock => {}
+        .RestOver(turn) => if turn == s.tip_turn { if s.tip.clone() is .Some(tip) { s.tip = .Some(Tip { shown: true, ..tip }) } }
+    }
+}
+
+priv fn State.typed(mut s: State, field: Field, text: str) {
+    match field {
+        .Search => {
+            s.search = text.clone()
+        }
+        .Reason => s.reason = text.clone()
+        .SettingsSearch => s.settings_search = text.clone()
+        .ModelSearch => {
+            s.model_search = text.clone()
+            s.menu_row = 0
+            s.menu_moved = true
+        }
+        .Model => s.model_edit = text.clone()
+        .Time => s.time_edit = text.clone()
+        .Language => s.language_edit = text.clone()
+    }
+}
+
+/// Moves through what is on top: a menu, the sections of the settings or the list.
+priv fn State.step(mut s: State, down: bool) {
+    if s.menu.is_some() {
+        let n = s.options().len()
+        if n > 0 { s.menu_row = if down { (s.menu_row + 1) % n } else { (s.menu_row + n - 1) % n } }
+        s.menu_moved = true
+    } else if s.context.is_some() {
+        s.step_context(down)
+    } else if s.page is .Settings {
+        s.step_section(down)
+    } else {
+        s.move_selection(down)
+    }
+}

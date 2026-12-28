@@ -1,0 +1,172 @@
+/// The providers against stand-ins: shell scripts for the programs and scripted answers for
+/// the API. Nothing here reaches a real model.
+namespace vigia
+
+/// Writes a shell script that stands in for a program.
+pub fn stand_in(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, "#!/bin/sh\n$body\n")?
+    set_mode(path, 0o755)?
+}
+
+/// Runs what is asked to clean up at once.
+layer Cleanup.Now: Cleanup needs { System, Halt } {
+    fn later(command: Exec, _seconds: u64) { let _ = (try command.run()).ok() }
+}
+
+priv fn answer_json(key: str) -> str { std.json.encode(sample_output(key, .Clean)) }
+
+test "claude envelopes" {
+    let ok = "{\"type\":\"result\",\"is_error\":false,\"total_cost_usd\":0.42,\"result\":\"done\",\"structured_output\":${answer_json("brew:x")},\"modelUsage\":{\"claude-haiku-5-5\":{\"inputTokens\":40000,\"outputTokens\":3000,\"costUSD\":0.02},\"claude-opus-5-5\":{\"inputTokens\":10,\"outputTokens\":2000,\"cacheReadInputTokens\":90000,\"cacheCreationInputTokens\":8000,\"webSearchRequests\":3,\"costUSD\":0.4}}}"
+    let a = parse_envelope(ok)?
+    assert a.output.component == "brew:x" && a.model == .Some("claude-opus-5-5")
+    assert a.usage == .Some(Usage { input: 40_010, cache_read: 90_000, cache_write: 8_000, output: 5_000, web_searches: 3, cost_usd: .Some(0.42) })
+    // Older versions report nothing and put the answer in a text.
+    let fenced = json_object([("result", .Str("```json\n${answer_json("brew:x")}\n```"))]).encode()
+    assert parse_envelope(fenced)?.usage == .None
+    let failed = (try parse_envelope(r#"{"is_error":true,"subtype":"error_during_execution","result":"Overloaded","modelUsage":{"claude-opus-5-5":{"inputTokens":1200,"outputTokens":30}}}"#)).err()
+    assert failed == .Some(Failure { error: .Agent("Overloaded"), usage: .Some(Usage { input: 1200, output: 30 }) })
+    if (try parse_envelope("Error: not logged in")) is .Err(e) { assert e.error is .Output(_) && e.usage == .None } else { assert false }
+}
+
+test "claude gets the web, the prompt and nothing else" {
+    provide { std.sys.SystemEnv, System, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("claude")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        stand_in("$home/claude", "echo \"$$@\" > ${home}/args; pwd > ${home}/cwd; cat > ${home}/stdin; cat ${home}/reply")?
+        std.sys.write_text("$home/reply", "{\"structured_output\":${answer_json("brew:x")}}")?
+        let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
+        let config = AgentConfig { language: "es" }
+        assert claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work")?.output.component == "brew:x"
+        let args = std.sys.Fs.read_text("$home/args")?
+        assert args.starts_with("--print --model opus --tools WebSearch,WebFetch --allowedTools WebSearch,WebFetch --permission-mode dontAsk --strict-mcp-config") && !args.contains("--effort")
+        assert claude_args(AgentConfig { effort: .Some("xhigh") }).slice(17, 19) == ["--effort", "xhigh"]
+        assert std.sys.Fs.read_text("$home/cwd")?.trim().ends_with("/work") && std.sys.Fs.read_text("$home/stdin")?.contains("\"component_key\": \"brew:x\"")
+        std.sys.write_text("$home/reply", "")?
+        if (try claude_analyze(sample_job("brew:x", "1"), config, tooling, "$home/work")) is .Err(e) { assert e.error is .Process(_) } else { assert false }
+    }
+}
+
+test "claude lists the models of the account and waits for more" {
+    provide { std.sys.SystemEnv, System, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("claude")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        std.sys.write_text("$home/reply", r#"{"type":"control_response","response":{"response":{"account":{"email":"x"},"models":[{"value":"default","displayName":"Default"},{"value":"opus","displayName":"Opus","description":"Opus 5.5","supportedEffortLevels":["low","high"]},{"value":"claude-haiku-4-5","displayName":"Haiku 4.5"}]}}}"#)?
+        stand_in("$home/claude", "[ \"$$1\" = --version ] && echo '2.1.341 (Claude Code)' && exit\n[ \"$$1\" = auth ] && echo '{\"loggedIn\":true}' && exit\nread -r request\necho '{\"type\":\"system\"}'\ncat ${home}/reply; echo\nread -r more")?
+        let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
+        let models = claude_models(AgentConfig {}, tooling, "$home/work")?
+        assert models.map { m => m.id.clone() } == ["opus", "claude-haiku-4-5"] && models[0].efforts == ["low", "high"] && models[1].efforts.is_empty()
+        assert claude_status(AgentConfig {}, tooling).ready() == "Signed in · 2.1.341 (Claude Code)"
+        let missing = AgentConfig { claude: "nothing-here" }
+        assert (claude_status(missing, tooling).problem() ?? "").contains("install Claude Code")
+        assert (try claude_models(missing, tooling, "$home/work")) is .Err(_)
+    }
+}
+
+/// Stands in for OpenCode: the first `run` prints `first`, the next ones `then`, and every
+/// call leaves its arguments and input behind.
+priv fn install_opencode(home: str, first: str, then: str, code: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$home/first", first)?
+    std.sys.write_text("$home/then", then)?
+    stand_in("$home/opencode", """
+        echo "$$@" >> $home/calls
+        [ "$$1" = run ] || exit 0
+        echo "$$OPENCODE_CONFIG_DIR $$OPENCODE_DISABLE_PROJECT_CONFIG" >> $home/env
+        cat > $home/input.$$(wc -l < $home/env | tr -d ' ')
+        if [ -e $home/seen ]; then cat $home/then; else touch $home/seen; cat $home/first; fi
+        exit $code
+        """)?
+}
+
+priv fn step(input: u64, output: u64, reasoning: u64, cost: str) -> str {
+    "{\"type\":\"step_finish\",\"part\":{\"cost\":$cost,\"tokens\":{\"input\":$input,\"output\":$output,\"reasoning\":$reasoning,\"cache\":{\"read\":500,\"write\":0}}}}\n"
+}
+
+priv fn said(message: str, text: str) -> str {
+    let part = json_object([("messageID", json_text(message)), ("text", json_text(text))])
+    "${json_object([("type", json_text("text")), ("part", part)]).encode()}\n"
+}
+
+test "opencode corrects an answer once and deletes the session" {
+    provide { std.sys.SystemEnv, System, Halt.Never, std.Log.Null, Cleanup.Now } {
+        let dir = std.test.TempDir.with_prefix("opencode")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        install_opencode(home, "${said("m1", "Let me search.")}{\"type\":\"tool_use\",\"part\":{\"tool\":\"websearch\"}}\n{\"type\":\"tool_use\",\"part\":{\"tool\":\"webfetch\"}}\nnot json\n${step(1000, 50, 10, "0.02")}${said("m2", "{\"component\": \"brew:ffmpeg\"}")}${step(2000, 70, 0, "0.03")}", "${said("m3", answer_json("brew:ffmpeg"))}${step(100, 300, 0, "0.0")}", 0)?
+        let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
+        let dirs = OpencodeDirs { work: "$home/work", config: "$home/config" }
+        let config = AgentConfig { provider: .Opencode, model: "openai/gpt-6.2-sol", effort: .Some("high") }
+        let a = opencode_analyze(sample_job("brew:ffmpeg", "9.1"), config, tooling, dirs)?
+        assert a.output.component == "brew:ffmpeg"
+        assert a.usage == .Some(Usage { input: 3100, cache_read: 1500, output: 430, web_searches: 1, cost_usd: .Some(0.05) })
+        let calls = std.sys.Fs.read_text("$home/calls")?.lines()
+        assert calls.len() == 3 && calls[0] == calls[1] && calls[0].starts_with("run --standalone --format json --archived --agent vigia --model openai/gpt-6.2-sol#high")
+        let words = calls[0].split(" ")
+        assert calls[2] == "session delete --standalone ${words[words.len() - 1]}"
+        assert std.sys.Fs.read_text("$home/env")?.lines()[0] == "$home/config 1"
+        assert std.sys.Fs.read_text("$home/input.1")?.contains("<schema>") && std.sys.Fs.read_text("$home/input.2")?.contains("not a valid answer")
+    }
+}
+
+test "opencode failures keep their usage and explain themselves" {
+    for pair in [("Model is overloaded", "overloaded"), ("Cancelled a request for input this run cannot answer: Web Search", "no web search provider")] {
+        provide { std.sys.SystemEnv, System, Halt.Never, std.Log.Null, Cleanup.Never } {
+            let dir = std.test.TempDir.with_prefix("opencode")?
+            defer dir.close()?
+            let home = dir.path().clone()
+            install_opencode(home, "${step(1000, 5, 0, "0.0")}{\"type\":\"error\",\"error\":{\"message\":\"${pair.0}\"}}\n", "", 1)?
+            let tooling = Tooling.of(home, [("PATH", "$home:/usr/bin:/bin")])
+            let config = AgentConfig { provider: .Opencode, model: "openai/gpt" }
+            if (try opencode_analyze(sample_job("brew:x", "1"), config, tooling, OpencodeDirs { work: "$home/w", config: "$home/c" })) is .Err(e) {
+                assert e.error.message().contains(pair.1) && (e.usage ?? Usage {}).total() == 1505
+            } else { assert false }
+        }
+    }
+}
+
+test "the opencode agent can only read the public web" {
+    let rules = json_at(std.json.Value.parse(opencode_config())?, "/agents/vigia/permissions") ?? .Null
+    for row in [
+        ("websearch", "ffmpeg CVE", true), ("webfetch", "https://nvd.nist.gov/vuln/detail/CVE-2026-1", true), ("shell", "ls", false), ("read", "~/.ssh/id_ed25519", false),
+        ("some_mcp_tool", "*", false), ("webfetch", "http://example.com/", false), ("webfetch", "https://localhost:8080/admin", false), ("webfetch", "https://127.0.0.1/", false),
+        ("webfetch", "https://192.168.1.1/", false), ("webfetch", "https://172.16.0.1/", false), ("webfetch", "https://[::1]/", false), ("webfetch", "https://nas.local/", false),
+        ("webfetch", "https://example.com@10.0.0.1/", false),
+    ] {
+        let allowed = false
+        for i in 0..rules.len() {
+            let rule = rules.at(i)?
+            if wildcard(json_str(rule, "/action") ?? "", row.0) && wildcard(json_str(rule, "/resource") ?? "", row.1) { allowed = json_str(rule, "/effect") == .Some("allow") }
+        }
+        assert allowed == row.2
+    }
+}
+
+/// Whether `text` matches a pattern with the wildcards OpenCode uses, `*` and `?`.
+priv fn wildcard(pattern: str, text: str) -> bool {
+    if pattern.is_empty() { return text.is_empty() }
+    if pattern.byte(0) == '*' {
+        for i in 0..=text.len() { if wildcard("${pattern[1..]}", "${text[i..]}") { return true } }
+        return false
+    }
+    !text.is_empty() && (pattern.byte(0) == '?' || pattern.byte(0) == text.byte(0)) && wildcard("${pattern[1..]}", "${text[1..]}")
+}
+
+test "the opencode catalog keeps models that can do the job, and old versions are refused" {
+    let model = r#"{"id":"MODEL","providerID":"VENDOR","name":"N","enabled":true,"status":"STATUS","capabilities":{"tools":TOOLS,"input":["text"]},"variants":[{"id":"low"}]}"#
+    let entries: Vec<str> = []
+    for m in [("openai", "gpt-b", "active", "true"), ("anthropic", "claude", "beta", "true"), ("openai", "gpt-a", "active", "true"), ("openai", "speech", "active", "false"), ("openai", "ancient", "deprecated", "true")] {
+        entries.push(model.replace("VENDOR", m.0).replace("MODEL", m.1).replace("STATUS", m.2).replace("TOOLS", m.3))
+    }
+    let models = parse_catalog("{\"location\":{},\"data\":[${std.text.join(entries, ",")}]}")
+    assert models.map { m => m.id.clone() } == ["anthropic/claude", "openai/gpt-b", "openai/gpt-a"] && models[1].description == "OpenAI" && models[1].efforts == ["low"]
+    provide { std.sys.SystemEnv, System, Halt.Never } {
+        for row in [("opencode v2.5.0", ""), ("1.18.2", "too old"), ("what?", "could not read")] {
+            let dir = std.test.TempDir.with_prefix("opencode")?
+            defer dir.close()?
+            stand_in("${dir.path()}/opencode", "echo '${row.0}'")?
+            let status = opencode_status(AgentConfig {}, Tooling.of(dir.path(), [("PATH", "${dir.path()}:/bin")]))
+            assert if row.1.is_empty() { status.ready() == "Installed · 2.5.0" } else { (status.problem() ?? "").contains(row.1) }
+        }
+    }
+}

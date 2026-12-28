@@ -1,0 +1,87 @@
+/// The navigation: the app's views with their counts, the run in progress, and the way
+/// into the settings at the bottom (which have their own panel).
+namespace vigia.desktop
+
+fn Tab.icon(t: Tab) -> str {
+    match t {
+        .Overview => "gauge.with.dots.needle.33percent"
+        .Attention => "exclamationmark.triangle"
+        .Fixed => "checkmark.circle"
+        .Ignored => "eye.slash"
+        .Components => "shippingbox"
+        .Configuration => "checklist"
+        .Runs => "clock.arrow.circlepath"
+    }
+}
+
+/// Where the traffic lights end, drawn by macOS over the content.
+const LIGHTS: f32 = 78.0
+
+fn nav(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let paper = v.style(ui.Style { bg: .Some(rgb(t.deep)) })
+    v.col("nav", ui.Box { w: .Fixed { pt: NAV_WIDTH }, h: .Fill, style: paper }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: BAR }, align: .Center, pad: ui.Insets { left: LIGHTS + 12.0 } }) { mut v => say(mut v, .UiStrong, "vigia", t.text) }
+        titlebar(mut v)
+        v.col("views", ui.Box { gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0 } }) { mut v =>
+            for tab in TABS {
+                if tab.heading() is .Some(heading) {
+                    v.row("heading:$heading", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, top: 16.0, bottom: 5.0 } }) { mut v => say(mut v, .SmallStrong, s.t(heading), t.faint) }
+                }
+                view_row(s, mut v, tab)
+            }
+        }
+        v.space()
+        v.col("foot", ui.Box { gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+            if s.run is .Some(run) { run_card(s, mut v, run) }
+            // Why the window may be out of date, when there is something to show anyway.
+            if s.connection is .Offline(why) && s.data.is_some() {
+                v.row("connection", ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.row("mark", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => dot(mut v, "dot", 7.0, t.danger.icon) }
+                    paragraph(s, mut v, "why", .Caption, s.t(why), t.muted, NAV_WIDTH - 16.0 - 16.0 - 15.0)
+                }
+            }
+            side_row(s, mut v, "open-settings", "gearshape", s.t("Settings"), if s.settings_dirty() { s.t("Unsaved") } else { "⌘," }, false, false, .Command(.Settings))
+        }
+    }
+}
+
+/// A row of a side panel: something to go to, with a detail at its end.
+fn side_row(s: State, mut v: ui.View<Msg>, key: str, icon: str, title: str, end: str, badge: bool, on: bool, move does: Msg) {
+    let t = s.theme
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(if on { rgb(t.layer2) } else { ui.Color.clear() }), hover_bg: .Some(if on { rgb(t.layer2) } else { t.touched() }) })
+    let g = v.open_row(key, ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st })
+    press(mut v, if end == "" { title.clone() } else { "$title, $end" }, if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, move does)
+    symbol(mut v, icon, 13.0, if on { t.text } else { t.icon })
+    say(mut v, .Ui, title, t.text)
+    v.space()
+    if badge { pill(s, mut v, "badge", Pill { words: end.clone(), tint: t.warning }) } else if end != "" { say(mut v, .Caption, end, t.faint) }
+    v.end(move g)
+}
+
+priv fn view_row(s: State, mut v: ui.View<Msg>, tab: Tab) {
+    let n = s.count(tab) ?? 0
+    // What needs attention stands out; the rest is there to consult.
+    side_row(s, mut v, "view:${tab.title()}", tab.icon(), s.t(tab.title()), if n > 0 { "$n" } else { "" }, tab is .Attention && n > 0, s.tab == tab, .Tab(tab))
+}
+
+fn State.run_title(s: State, id: i64) -> str { if id == 0 { s.t("Starting a run") } else { s.f("Run #{id}", [("id", "$id")]) } }
+
+/// The run in progress: how far it is and what it is on.
+priv fn run_card(s: State, mut v: ui.View<Msg>, run: RunView) {
+    let t = s.theme
+    let w = NAV_WIDTH - 16.0 - 20.0
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(t.layer1)), hover_bg: .Some(t.shaded(t.layer1, t.hover)), border_w: 1.0, border: .Some(t.rule()) })
+    let g = v.open_col("run-card", ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: st })
+    press(mut v, s.run_title(run.id), 0, .FollowRun(run.id))
+    v.row("head", ui.Box { align: .Center }) { mut v =>
+        say(mut v, .UiStrong, s.run_title(run.id), t.text)
+        v.space()
+        if run.planned > 0 { say(mut v, .Caption, s.f("{done} of {total}", [("done", "${run.done}"), ("total", "${run.planned}")]), t.muted) }
+    }
+    if run.planned > 0 { progress(s, mut v, "progress", run.done, run.planned, w) }
+    if run.current.is_empty() { say(mut v, .Caption, s.metrics.fitted(.Caption, s.told(run.message), w), t.muted) }
+    for key in run.current { say(mut v, .Caption, s.metrics.fitted(.Caption, s.name_of(key), w), t.muted) }
+    v.end(move g)
+    listen(s, mut v, "run-card", s.t("Follow the run"), .None)
+}

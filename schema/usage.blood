@@ -1,0 +1,98 @@
+/// What an analysis used, so its cost can be judged.
+namespace vigia
+
+/// Tokens of one analysis, or the sum of several. The counts never overlap: every token
+/// is in exactly one of them, whatever the provider's own accounting is.
+@derive(Eq, Show, std.Json)
+pub struct Usage {
+    /// Input read at full price: neither read from nor written to a cache.
+    pub input: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    /// Everything generated, thinking included.
+    pub output: u64 = 0
+    pub web_searches: u64 = 0
+    /// What the provider reports it costs, in US dollars; `None` when it says nothing.
+    @std.Json(omit_empty: true) pub cost_usd: Option<f64> = .None
+}
+
+pub fn Usage.total(u: Usage) -> u64 { u.input + u.cache_read + u.cache_write + u.output }
+
+/// Nothing was recorded, as in analyses from before usage was tracked.
+pub fn Usage.is_empty(u: Usage) -> bool { u.total() == 0 }
+
+pub fn Usage.add(mut u: Usage, other: Usage) {
+    u.input += other.input
+    u.cache_read += other.cache_read
+    u.cache_write += other.cache_write
+    u.output += other.output
+    u.web_searches += other.web_searches
+    if other.cost_usd is .Some(more) { u.cost_usd = .Some((u.cost_usd ?? 0.0) + more) }
+}
+
+/// The total and the cost: `182k tokens · ≈ $0.42`.
+pub fn Usage.brief(u: Usage) -> str {
+    let words = "${compact(u.total())} tokens"
+    if u.cost() is .Some(cost) { words.push(" · $cost") }
+    words
+}
+
+/// Where the tokens went: `12k input, 150k cached, 8.1k cache writes, 12k output, 6 searches`.
+pub fn Usage.breakdown(u: Usage) -> str {
+    let parts: Vec<str> = ["${compact(u.input)} input"]
+    if u.cache_read > 0 { parts.push("${compact(u.cache_read)} cached") }
+    if u.cache_write > 0 { parts.push("${compact(u.cache_write)} cache writes") }
+    parts.push("${compact(u.output)} output")
+    if u.web_searches == 1 { parts.push("1 search") }
+    if u.web_searches > 1 { parts.push("${u.web_searches} searches") }
+    std.text.join(parts, ", ")
+}
+
+/// The reported cost in words, if there is one.
+pub fn Usage.cost(u: Usage) -> Option<str> {
+    let .Some(usd) = u.cost_usd else { return .None }
+    .Some(if usd < 0.01 { "< $$0.01" } else { "≈ $$${fixed(usd, 2)}" })
+}
+
+/// A count in three digits or so: `950`, `8.1k`, `182k`, `1.2M`.
+pub fn compact(count: u64) -> str {
+    if count < 1_000 { return "$count" }
+    if count < 999_500 { scaled(count, 1e3, "k") } else { scaled(count, 1e6, "M") }
+}
+
+/// `value` with exactly `decimals` digits after the point.
+pub fn fixed(value: f64, decimals: u64) -> str {
+    let unit: u64 = 1
+    for _ in 0..decimals { unit *= 10 }
+    let scaled = (value.abs() * unit.to_f64()).round().to_u64()
+    let out = if value < 0.0 && scaled > 0 { "-" } else { "" }
+    out.push_u64(scaled / unit)
+    if decimals == 0 { return out }
+    let digits = "${scaled % unit}"
+    out.push(".")
+    for _ in digits.len()..decimals { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn scaled(count: u64, unit: f64, suffix: str) -> str {
+    let value = count.to_f64() / unit
+    "${fixed(value, if value < 9.95 { 1 } else { 0 })}$suffix"
+}
+
+test "counts read in about three digits" {
+    let expected: Vec<(u64, str)> = [(950, "950"), (8_100, "8.1k"), (182_400, "182k"), (999_499, "999k"), (999_500, "1.0M"), (12_345_678, "12M")]
+    for pair in expected { assert compact(pair.0) == pair.1 }
+}
+
+test "fixed keeps its zeros" {
+    assert fixed(0.0, 2) == "0.00" && fixed(1.05, 1) == "1.1" && fixed(12.0, 0) == "12" && fixed(-0.5, 1) == "-0.5"
+}
+
+test "usage adds up, costs included" {
+    let u = Usage { input: 1_000, output: 500 }
+    u.add(Usage { cache_read: 150_000, web_searches: 2, cost_usd: .Some(0.42) })
+    assert u.brief() == "152k tokens · ≈ $$0.42"
+    assert u.breakdown() == "1.0k input, 150k cached, 500 output, 2 searches"
+    assert Usage { cost_usd: .Some(0.001) }.cost() == .Some("< $$0.01")
+}

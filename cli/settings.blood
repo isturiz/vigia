@@ -1,0 +1,74 @@
+/// `vigia settings set <key> <value>`: edits one setting by its dotted path
+/// (`agent.language`), with the type of the value it replaces.
+namespace vigia.cli
+
+/// Every setting as `section.key` and its value, by name.
+pub fn flatten(settings: vigia.Settings) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Object { keys: sections, values: tables } = std.json.Value.parse(std.json.encode(settings)) ?? .Null else { return out }
+    for t in 0..sections.len() {
+        let .Object { keys, values } = tables[t] else { continue }
+        for k in 0..keys.len() { out.push(("${sections[t]}.${keys[k]}", if values[k].is_null() { "(not set)" } else { values[k].encode() })) }
+    }
+    out.sort_by_key { p => p.0.clone() }
+    out
+}
+
+/// Settings that may have no value.
+priv fn is_optional(key: str) -> bool { key == "agent.effort" || key == "checks.shell" }
+
+/// `settings` with `key` set to `value`, parsed as the type the key holds now: `true`/`false`
+/// (or on/off, yes/no), a whole number, a comma-separated list or text. The server validates
+/// the result when it is saved.
+pub fn set(settings: vigia.Settings, key: str, value: str) -> vigia.Settings fails { Failed } {
+    let .Object { keys: sections, values: tables } = std.json.Value.parse(std.json.encode(settings)) ?? .Null else { fail failed("settings are not a table") }
+    let out = std.json.object()
+    let found = false
+    for t in 0..sections.len() {
+        let .Object { keys, values } = tables[t] else { continue }
+        let section = std.json.object()
+        for k in 0..keys.len() {
+            if "${sections[t]}.${keys[k]}" == key {
+                found = true
+                section.push(keys[k], typed(key, values[k], value)?)
+            } else { section.push(keys[k], values[k]) }
+        }
+        out.push(sections[t], section.finish())
+    }
+    if !found { fail failed("unknown setting \"$key\"; `vigia settings keys` lists them") }
+    try { std.json.decode<vigia.Settings>(out.finish().encode())? } catch { _ => fail failed("invalid value for $key") }
+}
+
+/// `text` as a value of the same type as `now`.
+priv fn typed(key: str, now: std.json.Value, text: str) -> std.json.Value fails { Failed } {
+    match now {
+        .Bool(_) => match std.text.ascii_lower_str(text) {
+            "true" | "on" | "yes" | "1" => .Bool(true)
+            "false" | "off" | "no" | "0" => .Bool(false)
+            _ => fail failed("$key is on or off: use true or false")
+        }
+        .Number(_) => std.json.Value.from_u64(std.num.parse_u64(text) ?? fail failed("$key is a whole number"))
+        .List(_) => {
+            let items: Vec<str> = []
+            for part in text.split(",") { if !part.trim().is_empty() { items.push(part.trim()) } }
+            std.json.Value.parse(std.json.encode(items)) ?? .Null
+        }
+        // Optional text: an empty value leaves it unset.
+        _ => if text.is_empty() && is_optional(key) { .Null } else { .Str(text.clone()) }
+    }
+}
+
+test "values take the type of what they replace" {
+    let base = vigia.Settings {}
+    assert set(base, "agent.language", "Brazilian Portuguese")?.agent.language == "Brazilian Portuguese" && set(base, "agent.max_per_run", "5")?.agent.max_per_run == 5
+    assert !set(base, "schedule.enabled", "off")?.schedule.enabled && set(base, "sources.app_dirs", "/A, ~/B,")?.sources.app_dirs == ["/A", "~/B"]
+    let high = set(base, "agent.effort", "high")?
+    assert high.agent.effort == .Some("high") && set(high, "agent.effort", "")? == base && set(base, "checks.shell", "/bin/zsh")?.checks.shell == .Some("/bin/zsh")
+    for bad in [("agent", "x"), ("agent.colour", "x"), ("agent.language.code", "x"), ("agent.max_per_run", "many"), ("schedule.enabled", "maybe"), ("agent.provider", "nobody")] {
+        assert (try set(base, bad.0, bad.1)).is_err()
+    }
+    let keys = flatten(base).map { p => p.0.clone() }
+    assert keys.contains("schedule.time") && lookup_pair(flatten(base), "agent.effort") == "(not set)" && lookup_pair(flatten(base), "agent.model") == "\"opus\""
+}
+
+priv fn lookup_pair(pairs: Vec<(str, str)>, name: str) -> str { vigia.lookup(pairs, name) ?? "" }

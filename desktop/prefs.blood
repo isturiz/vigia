@@ -1,0 +1,45 @@
+/// Preferences of this app (not the analysis): appearance and behaviour. They live with the
+/// app, in `~/Library/Application Support/vigia/desktop.json`, and apply at once; the
+/// analysis settings live in the service's `config.toml`.
+namespace vigia.desktop
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+enum Appearance { System, Light, Dark }
+
+const APPEARANCES: [Appearance; 3] = [.System, .Light, .Dark]
+
+fn Appearance.title(a: Appearance) -> str { match a { .System => "System", .Light => "Light", .Dark => "Dark" } }
+
+fn Appearance.dark(a: Appearance, system_dark: bool) -> bool {
+    match a {
+        .System => system_dark
+        .Light => false
+        .Dark => true
+    }
+}
+
+@derive(Eq, Show, std.Json)
+struct Prefs {
+    appearance: Appearance = .System
+    /// Language of the interface, by its id; none follows the system.
+    @std.Json(omit_empty: true) language: Option<str> = .None
+    /// Post a macOS notification when a run finds something new while the app is in the
+    /// background.
+    notifications: bool = true
+    /// Ask before running a fix.
+    confirm_fixes: bool = true
+}
+
+fn prefs_path(home: str) -> str { std.path.join(home, "Library/Application Support/vigia/desktop.json") }
+
+/// The saved preferences; the usual ones when there are none or they cannot be read.
+fn load_prefs(path: str) -> Prefs needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return Prefs {}
+    std.json.decode<Prefs>(text) ?? Prefs {}
+}
+
+fn save_prefs(path: str, prefs: Prefs) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode_pretty(prefs)}\n"))?
+}

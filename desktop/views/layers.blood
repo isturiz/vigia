@@ -1,0 +1,218 @@
+/// What goes over the window: menus, dialogs, messages and what the pointer rests on.
+namespace vigia.desktop
+
+const MENU_ROW: f32 = 28.0
+
+/// The style of something that floats. `ui` paints what overlaps in a layer of its own.
+priv fn floating(s: State, mut v: ui.View<Msg>, radius: f32, pad: f32) -> ui.StyleId {
+    let t = s.theme
+    v.style(ui.Style {
+        overlay: true, blocks_input: true, radius, bg: .Some(rgb(if t.dark { t.layer1 } else { t.base })), border_w: 1.0, border: .Some(if t.dark { t.edge() } else { t.rule() })
+        pad: ui.Insets.all(pad), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: if t.dark { 0.5 } else { 0.18 }
+    })
+}
+
+/// Something at a place of the window over everything, that goes away when pressing
+/// anywhere else.
+@inline
+priv fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack(key, ui.Box { h: .Fill, style: layer }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true })
+        v.rect("backdrop", ui.Box { h: .Fill, style: clear })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v => body(mut v) }
+    }
+}
+
+/// The options of the setting whose menu is open.
+fn menu_layer(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let .Some(menu) = s.menu else { return }
+    let t = s.theme
+    let options = s.options()
+    let searches = menu is .Model
+    let wide: f32 = if searches { 320.0 } else { std.num.max<f32>(s.menu_at.w, 160.0) }
+    let listed = std.num.min<f32>(options.len().to_f32() * MENU_ROW, 320.0)
+    let tall = listed + 10.0 + (if searches { 38.0 } else { 0.0 })
+    // Under the setting, or over it when there is no room.
+    let below = s.menu_at.y + s.menu_at.h + 4.0
+    let y = if below + tall > h - 8.0 { std.num.max<f32>(s.menu_at.y - tall - 4.0, 8.0) } else { below }
+    let x = std.num.min<f32>(std.num.max<f32>(s.menu_at.x + s.menu_at.w - wide, 8.0), w - wide - 8.0)
+    placed(mut v, "menu", x, y, .CloseMenu) { mut v =>
+        let paper = floating(s, mut v, 8.0, 4.0)
+        v.col("panel", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, gap: 4.0, style: paper }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .CloseMenu)
+            v.key(.Enter, ui.Mods {}, .Choose(.None))
+            v.key(.Up, ui.Mods {}, .Step(false))
+            v.key(.Down, ui.Mods {}, .Step(true))
+            if searches { field(s, mut v, "model-search", .ModelSearch, s.t("Search models"), s.model_search, .Fill, "magnifyingglass") }
+            v.scroll("options", ui.Box.fill()) { mut v =>
+                for i in 0..options.len() {
+                    let o = options[i]
+                    let on = i == s.menu_row
+                    let st = v.style(ui.Style { overlay: true, radius: 5.0, bg: .Some(if on { t.veil(t.ink, t.pressed) } else { ui.Color.clear() }), hover_bg: .Some(t.veil(t.ink, t.pressed)) })
+                    let g = v.open_row_at("option", i, ui.Box { h: .Fixed { pt: MENU_ROW }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st })
+                    press(mut v, o.label, if o.chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, .Choose(.Some(i)))
+                    say(mut v, if o.chosen { .UiStrong } else { .Ui }, s.metrics.fitted(.Ui, o.label, wide - 50.0), t.text)
+                    let left = wide - 50.0 - s.metrics.width(.Ui, o.label) - 8.0
+                    if o.detail != "" && left > 40.0 { say(mut v, .Caption, s.metrics.fitted(.Caption, o.detail, left), t.muted) }
+                    v.space()
+                    if o.chosen { symbol(mut v, "checkmark", 11.0, t.text) }
+                    v.end(move g)
+                }
+            }
+        }
+    }
+}
+
+/// The actions of a row, where the pointer asked for them.
+fn context_layer(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if s.context.is_none() { return }
+    let t = s.theme
+    let items = s.context_items()
+    if items.is_empty() { return }
+    let wide: f32 = 256.0
+    let tall: f32 = 10.0
+    for item in items { tall += if item is .Line { 9.0 } else { MENU_ROW } }
+    let x = std.num.min<f32>(s.context_at.x, w - wide - 8.0)
+    let y = std.num.min<f32>(s.context_at.y, h - tall - 8.0)
+    placed(mut v, "context", x, y, .CloseContext) { mut v =>
+        let paper = floating(s, mut v, 8.0, 4.0)
+        v.col("panel", ui.Box { w: .Fixed { pt: wide }, style: paper }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .CloseContext)
+            v.key(.Up, ui.Mods {}, .Step(false))
+            v.key(.Down, ui.Mods {}, .Step(true))
+            if s.context_row is .Some(at) { if at < items.len() { if items[at] is .Action { does, .. } { v.key(.Enter, ui.Mods {}, does.clone()) } } }
+            for i in 0..items.len() {
+                match items[i] {
+                    .Line => v.col_at("line", i, ui.Box { h: .Fixed { pt: 9.0 }, pad: ui.Insets.xy(4.0, 4.0) }) { mut v => rule(s, mut v, "rule") }
+                    .Action { label, keys, disabled, does } => {
+                        let on = s.context_row == .Some(i)
+                        let st = v.style(ui.Style {
+                            overlay: true, radius: 5.0, bg: .Some(if on { t.veil(t.ink, t.pressed) } else { ui.Color.clear() })
+                            hover_bg: if disabled { .None } else { .Some(t.veil(t.ink, t.pressed)) }, opacity: if disabled { 0.45 } else { 1.0 }
+                        })
+                        let g = v.open_row_at("action", i, ui.Box { h: .Fixed { pt: MENU_ROW }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st })
+                        if disabled { v.describe(ui.DISABLED, label) } else { press(mut v, label, 0, does.clone()) }
+                        say(mut v, .Ui, s.metrics.fitted(.Ui, label, wide - 40.0 - s.metrics.width(.Caption, keys)), t.text)
+                        v.space()
+                        say(mut v, .Caption, keys, t.muted)
+                        v.end(move g)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A dialog in the middle of the window, over a shade.
+@inline
+priv fn dialog(s: State, mut v: ui.View<Msg>, key: str, title: str, about: str, wide: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let t = s.theme
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.veil(0x000000, t.scrim)) })
+    v.stack(key, ui.Box { h: .Fill, style: shade }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true })
+        v.rect("backdrop", ui.Box { h: .Fill, style: clear })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let paper = floating(s, mut v, 10.0, 16.0)
+            v.col("panel", ui.Box { w: .Fixed { pt: wide }, gap: 12.0, style: paper }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, close.clone())
+                v.row("head", ui.Box { align: .Center }) { mut v =>
+                    say(mut v, .Heading, s.metrics.fitted(.Heading, title, wide - 70.0), t.text)
+                    v.space()
+                    icon_button(s, mut v, "close", "xmark", s.t("Close"), "", .Ghost, 24.0, false, close.clone())
+                }
+                if about != "" { paragraph(s, mut v, "about", .Ui, about, t.muted, wide - 32.0) }
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// "Turn off telemetry?" with the exact command, before a fix runs.
+fn confirm_layer(s: State, mut v: ui.View<Msg>) {
+    let .Some(id) = s.confirming else { return }
+    let .Some(c) = s.check(id) else { return }
+    let .Some(fix) = c.check.fix else { return }
+    let t = s.theme
+    let label = s.told_check(c.check, fix.label)
+    let wide: f32 = 520.0
+    dialog(s, mut v, "confirm-fix", s.f("{what}?", [("what", label.clone())]), s.headline(c.check, c.status), wide, .CancelFix) { mut v =>
+        v.key(.Enter, ui.Mods {}, .ConfirmFix)
+        paragraph(s, mut v, "words", .Caption, s.t("vigia will run this command, then check the setting again:"), t.muted, wide - 32.0)
+        let paper = v.style(ui.Style { overlay: true, radius: 6.0, bg: .Some(rgb(t.layer2)) })
+        v.col("command", ui.Box { pad: ui.Insets.all(10.0), style: paper }) { mut v => passage(s, mut v, "words", .Mono, fix.action.describe(), wide - 52.0) }
+        v.row("acts", ui.Box { gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            button(s, mut v, Button { key: "cancel-fix", label: s.t("Cancel"), look: .Ghost, does: .CancelFix })
+            button(s, mut v, Button { key: "confirm-fix-button", label: label.clone(), look: .Contrast, does: .ConfirmFix })
+        }
+    }
+}
+
+/// ⌘/: every shortcut, from the same table the menu bar uses.
+fn shortcuts_layer(s: State, mut v: ui.View<Msg>) {
+    if !s.shortcuts_open { return }
+    let all = s.shortcuts()
+    let half = (all.len() + 1) / 2
+    let wide: f32 = 760.0
+    dialog(s, mut v, "shortcuts", s.t("Keyboard shortcuts"), "", wide, .CloseShortcuts) { mut v =>
+        // Two columns: one would be taller than the smallest window.
+        v.row("columns", ui.Box { gap: 24.0 }) { mut v =>
+            for c in 0..2u64 {
+                v.col_ix(c, ui.Box { gap: 8.0 }) { mut v =>
+                    for i in c * half..std.num.min<u64>((c + 1) * half, all.len()) {
+                        v.row_at("shortcut", i, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                            say_in(s, mut v, "keys", .Mono, all[i].0, s.theme.text, 104.0)
+                            say_in(s, mut v, "what", .Ui, all[i].1, s.theme.text, (wide - 32.0 - 24.0) / 2.0 - 116.0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What just happened, at the bottom corner for a few seconds.
+fn message_layer(s: State, mut v: ui.View<Msg>) {
+    let .Some(banner) = s.banner else { return }
+    let t = s.theme
+    let (icon, color) = if banner.tone is .Info { ("checkmark.circle", t.success.fg) } else { ("exclamationmark.triangle", t.danger.fg) }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("message-layer", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(16.0), style: layer }) { mut v =>
+        let paper = floating(s, mut v, 8.0, 0.0)
+        v.row("message", ui.Box { w: .Fixed { pt: 340.0 }, gap: 10.0, pad: ui.Insets.xy(12.0, 10.0), style: paper }) { mut v =>
+            v.describe(0, banner.text)
+            v.row("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v => symbol(mut v, icon, 14.0, color) }
+            paragraph(s, mut v, "words", .Ui, banner.text, t.text, 340.0 - 24.0 - 26.0 - 32.0)
+            v.space()
+            icon_button(s, mut v, "dismiss-message", "xmark", s.t("Dismiss"), "", .Ghost, 22.0, false, .CloseBanner)
+        }
+    }
+}
+
+/// What the thing under the pointer does.
+fn tip_layer(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let .Some(tip) = s.tip else { return }
+    if !tip.shown { return }
+    let t = s.theme
+    let lines = s.metrics.lines(.Small, tip.words, 260.0, 0, false)
+    let text_w: f32 = 0.0
+    for line in lines { for piece in line { text_w = std.num.max<f32>(text_w, s.metrics.width(.Small, piece.text)) } }
+    let wide = std.f32.ceil(text_w) + 18.0
+    let tall = lines.len().to_f32() * Type.Small.line() + 12.0
+    let x = std.num.max<f32>(std.num.min<f32>(tip.at.x + tip.at.w / 2.0 - wide / 2.0, w - wide - 6.0), 6.0)
+    let below = tip.at.y + tip.at.h + 6.0
+    let y = if below + tall > h - 6.0 { tip.at.y - tall - 6.0 } else { below }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tip-layer", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y }, style: layer }) { mut v =>
+        let paper = v.style(ui.Style {
+            overlay: true, blocks_input: false, radius: 5.0, bg: .Some(rgb(if t.dark { 0x3a3a3a } else { 0x242424 })), shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.25
+        })
+        v.col("tip", ui.Box { w: .Fixed { pt: wide }, pad: ui.Insets.xy(8.0, 6.0), style: paper }) { mut v => paragraph(s, mut v, "words", .Small, tip.words, 0xfafafa, wide - 16.0) }
+        v.decorative()
+    }
+}

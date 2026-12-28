@@ -1,0 +1,87 @@
+/// Text the user marks with the pointer, to copy it. `ui` marks what is typed only, and
+/// here the lines are known.
+namespace vigia.desktop
+
+/// A place in a paragraph: its line, and the bytes before it in that line.
+@derive(Copy, Eq, Ord, Show)
+struct Spot { line: u64 = 0, at: u64 = 0 }
+
+/// What is marked: in which paragraph, from where and to where.
+@derive(Eq, Show)
+struct Marked { place: u64, lines: Vec<str>, from_: Spot, to: Spot, dragging: bool = false }
+
+/// The marked part of a line, in bytes, when there is any.
+fn Marked.part(m: Marked, line: u64) -> Option<(u64, u64)> {
+    let (first, last) = if m.to < m.from_ { (m.to, m.from_) } else { (m.from_, m.to) }
+    if line < first.line || line > last.line || line >= m.lines.len() { return .None }
+    let begins = if line == first.line { first.at } else { 0 }
+    let ends = if line == last.line { last.at } else { m.lines[line].len() }
+    if begins < ends { .Some((begins, ends)) } else { .None }
+}
+
+/// The marked words. The lines are only how the paragraph fitted: they are one text.
+fn Marked.words(m: Marked) -> str {
+    let parts: Vec<str> = []
+    for i in 0..m.lines.len() { if m.part(i) is .Some((begins, ends)) { parts.push(m.lines[i][begins..ends].clone()) } }
+    std.text.join(parts, " ")
+}
+
+/// The place under the pointer: between which two characters of which line.
+fn Metrics.spot(m: Metrics, t: Type, lines: Vec<Vec<Piece>>, x: f32, y: f32) -> Spot {
+    if lines.is_empty() { return Spot {} }
+    let line: u64 = if y <= 0.0 { 0 } else { std.num.min<u64>((y / t.line()).to_u64(), lines.len() - 1) }
+    let (at, left): (u64, f32) = (0, 0.0)
+    for piece in lines[line] {
+        let kind = if piece.code { Type.Mono } else { t }
+        for c in std.text.chars(piece.text) {
+            let glyph = std.text.from_scalar(c)
+            let wide = m.width(kind, glyph)
+            if x < left + wide / 2.0 { return Spot { line, at } }
+            left += wide
+            at += glyph.len()
+        }
+    }
+    Spot { line, at }
+}
+
+/// Where a place of a line is drawn, from its left.
+fn Metrics.reach(m: Metrics, t: Type, line: Vec<Piece>, at: u64) -> f32 {
+    let (left, before): (f32, u64) = (0.0, 0)
+    for piece in line {
+        let kind = if piece.code { Type.Mono } else { t }
+        let n = piece.text.len()
+        if at < before + n { return left + m.width(kind, piece.text[0..at - before]) }
+        left += m.width(kind, piece.text)
+        before += n
+    }
+    left
+}
+
+fn State.mark(mut s: State, move marked: Marked) { s.marked = .Some(move marked) }
+
+fn State.mark_to(mut s: State, to: Spot) {
+    if s.marked.clone() is .Some(m) { if m.dragging { s.marked = .Some(Marked { to, ..m }) } }
+}
+
+/// The button was released. A press that marked nothing leaves nothing marked.
+fn State.mark_done(mut s: State) {
+    if s.marked.clone() is .Some(m) { s.marked = if m.words() == "" { .None } else { .Some(Marked { dragging: false, ..m }) } }
+}
+
+test "what is marked is read in one line, whichever way it was dragged" {
+    let m = Metrics {}
+    let lines = m.lines(.Ui, "Run `brew upgrade` and look at the result again", 140.0, 0, true)
+    let flat: Vec<str> = []
+    for line in lines {
+        let text = ""
+        for piece in line { text.push(piece.text) }
+        flat.push(move text)
+    }
+    let wide = 13.0f32 * 0.52
+    // From the second letter to the end of the second line.
+    let (a, b) = (m.spot(.Ui, lines, wide, 5.0), m.spot(.Ui, lines, 1000.0, 25.0))
+    assert a == Spot { line: 0, at: 1 } && b == Spot { line: 1, at: flat[1].len() }
+    let whole = "${flat[0][1..flat[0].len()]} ${flat[1]}"
+    assert Marked { place: 1, lines: flat.clone(), from_: a, to: b }.words() == whole && Marked { place: 1, lines: flat, from_: b, to: a }.words() == whole
+    assert m.reach(.Ui, lines[0], 4) > 4.0 * wide - 1.0 && m.spot(.Ui, lines, -5.0, -5.0) == Spot {}
+}

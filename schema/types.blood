@@ -1,0 +1,391 @@
+/// Domain types shared by every part of vigia. No IO lives here.
+///
+/// They read and write the same JSON as the Rust `vigia-schema` crate: the store keeps
+/// them as JSON and existing clients parse them. Timestamps stay as the RFC 3339 text
+/// they were written with, so storing and serving one never changes its precision.
+namespace vigia
+
+/// The name of an enum value in JSON, `config.toml` and the database.
+pub fn wire<T: std.Json>(value: T) -> str {
+    let text = std.json.encode(value)
+    "${text[1..text.len() - 1]}"
+}
+
+/// Why some JSON could not be read, in words.
+pub fn json_problem(e: std.json.Bad) -> str {
+    let place = if e.field is .Some(name) { " in \"$name\"" } else { "" }
+    "expected ${e.expected}$place at byte ${e.at}"
+}
+
+/// An operating system failure in words.
+pub fn describe(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .NotPermitted => "operation not permitted"
+        .Exists => "it already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected end of file"
+        .WouldBlock => "not ready"
+        .Other { code } => "error $code"
+    }
+}
+
+/// "1 component", "2 components".
+pub fn counted(count: u64, one: str) -> str { if count == 1 { "1 $one" } else { "$count ${one}s" } }
+
+/// Package ecosystem, used to pick a vulnerability database.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Ecosystem {
+    Homebrew
+    HomebrewCask
+    Npm
+    @std.Json(rename: "pypi") PyPi
+    CratesIo
+    MacosApp
+    Other
+}
+
+/// Name of the ecosystem in the OSV.dev schema, when OSV covers it.
+pub fn Ecosystem.osv_name(e: Ecosystem) -> Option<str> {
+    match e {
+        .Npm => .Some("npm")
+        .PyPi => .Some("PyPI")
+        .CratesIo => .Some("crates.io")
+        _ => .None
+    }
+}
+
+/// Whether a deterministic vulnerability scanner covers the component.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Coverage {
+    Scanned
+    None
+}
+
+/// Something installed on the machine that vigia tracks.
+@derive(Eq, Show, std.Json)
+pub struct Component {
+    /// Inventory source that found it, e.g. `brew`, `cask`, `pnpm`, `app`, `manual`.
+    pub source: str
+    pub name: str
+    pub ecosystem: Ecosystem
+    pub version: str
+    /// Newer version known to the package manager, when the component is outdated.
+    pub latest_version: Option<str>
+    pub description: Option<str>
+    pub homepage: Option<str>
+    pub repository: Option<str>
+    /// Installed on purpose (a leaf) rather than as a dependency.
+    pub requested: bool
+    pub location: Option<str>
+    /// Source-specific facts worth passing to the agent, sorted by name.
+    @std.Json(omit_empty: true) pub attributes: Map<str, str>
+}
+
+/// Attribute: version of the bundle an app was installed from, when the app runs newer
+/// code it downloaded itself.
+pub const INSTALLER_VERSION: str = "installer_version"
+/// Attribute: version of the Electron framework inside the app bundle.
+pub const ELECTRON: str = "electron"
+/// Attribute, `unknown`: the app updates its own code and vigia could not read which
+/// version it runs, so its version is only the installer's.
+pub const RUNNING_VERSION: str = "running_version"
+/// Attribute: version its package manager has on record, when the installed app is newer
+/// because it updated itself.
+pub const RECORDED_VERSION: str = "recorded_version"
+/// Attribute: where its package manager says it is, when nothing is left there.
+pub const MISSING: str = "missing"
+/// Attribute of what its package manager no longer installs or upgrades.
+pub const DISABLED: str = "disabled"
+/// Attribute: the program that installed what is watched by hand.
+pub const INSTALLED_BY: str = "installed_by"
+/// Attribute: what that program calls it.
+pub const INSTALLED_AS: str = "installed_as"
+
+/// Stable identity across versions: `source:name`.
+pub fn Component.key(c: Component) -> str { "${c.source}:${c.name}" }
+
+/// What to call it: an app by its name rather than its bundle id.
+pub fn Component.display_name(c: Component) -> str {
+    if c.source == "app" && c.description is .Some(name) {
+        if !name.is_empty() { return name.clone() }
+    }
+    c.name.clone()
+}
+
+/// Where it should be, when its package manager lists it but nothing is there.
+pub fn Component.missing(c: Component) -> Option<str> { c.attributes.lookup(MISSING) }
+pub fn Component.is_missing(c: Component) -> bool { c.attributes.contains(MISSING) }
+
+/// The package manager that keeps the record of it, by its name.
+pub fn Component.manager(c: Component) -> str {
+    match c.source {
+        "brew" | "cask" => "Homebrew"
+        // npm, pnpm, uv and pipx write themselves in lowercase.
+        "bun" => "Bun"
+        "cargo" => "Cargo"
+        _ => c.source.clone()
+    }
+}
+
+/// Where it comes from, in words.
+pub fn Component.source_name(c: Component) -> str {
+    match c.source {
+        "cask" => "Homebrew cask"
+        "app" => "Application"
+        "manual" => "Watched by hand"
+        _ => c.manager()
+    }
+}
+
+/// What to know about an app bundle besides the installed version, in words.
+pub fn Component.bundle_facts(c: Component) -> Vec<(str, str)> {
+    let facts: Vec<(str, str)> = []
+    if c.attributes.lookup(INSTALLER_VERSION) is .Some(v) { facts.push(("Installer", "$v, the app has updated itself since")) }
+    if c.attributes.lookup(RECORDED_VERSION) is .Some(v) {
+        facts.push(("On record", "$v in ${c.manager()}, the app has updated itself since"))
+    }
+    if c.attributes.contains(RUNNING_VERSION) { facts.push(("Running version", "unknown, the app updates itself and may be newer")) }
+    if c.attributes.lookup(ELECTRON) is .Some(v) { facts.push(("Electron", v.clone())) }
+    facts
+}
+
+/// Whether there is a newer version of what is installed.
+pub fn Component.is_outdated(c: Component) -> bool {
+    if c.is_missing() { return false }
+    match c.latest_version {
+        .Some(latest) => latest != c.version
+        .None => false
+    }
+}
+
+@derive(Copy, Eq, Ord, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Severity {
+    Unknown
+    Low
+    Medium
+    High
+    Critical
+}
+
+/// Lenient reading of the labels used by OSV, GHSA and Homebrew.
+pub fn Severity.parse(label: str) -> Severity {
+    match std.text.ascii_lower_str(label.trim()) {
+        "critical" => .Critical
+        "high" => .High
+        "medium" | "moderate" => .Medium
+        "low" => .Low
+        _ => .Unknown
+    }
+}
+
+/// A known vulnerability reported by a deterministic provider.
+@derive(Eq, Show, std.Json)
+pub struct Vulnerability {
+    pub id: str
+    pub aliases: Vec<str> = []
+    pub severity: Severity
+    pub summary: str
+    /// Versions or commits that fix it, as reported by the provider.
+    pub fixed: Vec<str> = []
+    /// Provider that reported it: `brew-vulns` or `osv`.
+    pub provider: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InventoryItem {
+    pub key: str
+    pub component: Component
+    pub coverage: Coverage
+    pub vulnerabilities: Vec<Vulnerability>
+}
+
+/// What the user should do about a component.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Verdict {
+    /// An upgrade fixes a vulnerability that matters here.
+    UpgradeNow
+    /// Routine upgrade, nothing blocking it.
+    UpgradeOk
+    /// Known regression or breakage in the newer version: wait.
+    Hold
+    /// Real vulnerability without a released fix: keep an eye on it.
+    Watch
+    /// Nothing relevant found.
+    Clean
+    /// Not enough evidence to decide.
+    Unknown
+}
+
+/// The verdict in words.
+pub fn Verdict.title(v: Verdict) -> str {
+    match v {
+        .UpgradeNow => "Upgrade now"
+        .UpgradeOk => "Upgrade available"
+        .Hold => "Hold"
+        .Watch => "Watch"
+        .Clean => "Clean"
+        .Unknown => "Unknown"
+    }
+}
+
+/// The kind of risk an actionable verdict is about.
+pub fn Verdict.concern(v: Verdict) -> Concern { if v is .Hold { .Regressions } else { .Vulnerabilities } }
+
+/// Lower sorts first in reports.
+pub fn Verdict.rank(v: Verdict) -> u64 {
+    match v {
+        .UpgradeNow => 0
+        .Hold => 1
+        .Watch => 2
+        .Unknown => 3
+        .UpgradeOk => 4
+        .Clean => 5
+    }
+}
+
+/// Verdicts that deserve a notice.
+pub fn Verdict.is_actionable(v: Verdict) -> bool { v is .UpgradeNow | .Hold | .Watch }
+
+@derive(Copy, Eq, Ord, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Risk {
+    None
+    Low
+    Medium
+    High
+    Critical
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Applies {
+    Yes
+    No
+    Uncertain
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VulnAssessment {
+    pub id: str
+    pub applies: Applies
+    pub severity: Severity
+    pub fixed_in: Option<str>
+    pub rationale: str
+    pub sources: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Regression {
+    pub description: str
+    pub source: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpgradeAssessment {
+    pub target_version: str
+    pub security_fixes: Vec<str>
+    pub regressions: Vec<Regression>
+    pub recommendation: str
+}
+
+/// Validated result of one agent analysis of one component version.
+@derive(Eq, Show, std.Json)
+pub struct Assessment {
+    pub component: str
+    pub version: str
+    pub verdict: Verdict
+    pub risk: Risk
+    pub summary: str
+    pub vulnerabilities: Vec<VulnAssessment>
+    pub upgrade: Option<UpgradeAssessment>
+    pub checks: Vec<ConfigCheck>
+    pub sources: Vec<str>
+    pub fingerprint: str
+    @std.Json(omit_empty: true) pub provider: Option<Provider>
+    pub model: str
+    @std.Json(omit_empty: true) pub effort: Option<str>
+    @std.Json(omit_empty: true) pub usage: Option<Usage>
+    pub assessed_at: str
+}
+
+/// Kind of work the agent does for a component.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Task {
+    TriageVulns
+    AssessUpgrade
+    ResearchVulns
+    ConfigAudit
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RunTrigger {
+    Manual
+    Schedule
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RunStatus {
+    Running
+    Succeeded
+    /// Finished, but some components or sources failed.
+    Partial
+    Failed
+    /// Stopped by the user; what finished before stays.
+    Cancelled
+}
+
+/// The status in words, spelled like the rest of what vigia says.
+pub fn RunStatus.label(s: RunStatus) -> str { if s is .Cancelled { "canceled" } else { wire(s) } }
+
+@derive(Eq, Show, std.Json)
+pub struct RunSummary {
+    pub id: i64
+    pub trigger: RunTrigger
+    pub status: RunStatus
+    pub started_at: str
+    pub finished_at: Option<str>
+    pub components: u64
+    pub planned: u64
+    pub analyzed: u64
+    pub failed: u64
+    pub errors: Vec<str> = []
+    pub usage: Usage = Usage { cost_usd: .None }
+}
+
+/// The assessment's author: `opus (high effort) via Claude Code`.
+pub fn Assessment.made_with(a: Assessment) -> str {
+    let words = a.model.clone()
+    if a.effort is .Some(effort) { words.push(" ($effort effort)") }
+    if a.provider is .Some(provider) { words.push(" via ${provider.name()}") }
+    words
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NoticeItem {
+    /// `verdict`, `run` or the concern of a check.
+    pub kind: str
+    pub subject: str
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Notice {
+    pub id: i64
+    pub run_id: i64
+    pub created_at: str
+    pub items: Vec<NoticeItem>
+}

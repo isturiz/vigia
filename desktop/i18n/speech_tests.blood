@@ -1,0 +1,111 @@
+/// That everything the window says can be said in every language.
+namespace vigia.desktop
+
+fn knows(s: Speech, key: str) -> bool { s.messages.contains(key) }
+
+fn names_in(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let open = text.find_from("{", at) catch { NotFound {} => break }
+        let close = text.find_from("}", open) catch { NotFound {} => break }
+        names.push(text[open..close].clone())
+        at = close
+    }
+    names.sort()
+    names
+}
+
+test "a translation has the names of its message" {
+    let english = Speech.of("en")
+    for (key, text) in ES { assert names_in(english.t(key)) == names_in(text) }
+}
+
+/// Every message in the sources: what goes between the quotes of `s.t("…")` and its like,
+/// in the files of this package.
+test "every message of the window has a translation" {
+    let spanish = Speech.of("es")
+    let missing: Vec<str> = []
+    let found: u64 = 0
+    provide { std.sys.SystemFs } {
+        for file in [
+            "keys", "words", "state/model", "state/state", "state/replies", "state/settings", "state/menus", "views/window", "views/nav", "views/overview", "views/list", "views/detail", "views/settings", "views/layers", "views/parts"
+        ] {
+            let source = std.sys.Fs.read_text("desktop/$file.blood")?
+            for (opening, plural) in [("s.t(\"", false), ("s.f(\"", false), ("s.n(\"", true), ("title: \"", false), ("s.plain_pill(\"", false)] {
+                let at: u64 = 0
+                loop {
+                    let start = source.find_from(opening, at) catch { NotFound {} => break }
+                    let begins = start + opening.len()
+                    let ends = source.find_from("\"", begins) catch { NotFound {} => break }
+                    at = ends
+                    let key = source[begins..ends].clone()
+                    if key == "" || key.contains("$") { continue }
+                    found += 1
+                    if !knows(spanish, if plural { "$key.one" } else { key }) { missing.push(key) }
+                }
+            }
+        }
+    }
+    assert found > 300
+    assert missing.is_empty()
+}
+
+/// The texts of vigia's own checks, as they are written in the engine.
+test "every check of vigia is told in Spanish" {
+    let spanish = Speech.of("es")
+    let missing: Vec<str> = []
+    let found: u64 = 0
+    provide { std.sys.SystemFs } {
+        for line in std.sys.Fs.read_text("core/checks/builtins.blood")?.lines() {
+            let text = line.trim()
+            let rest = text.strip_prefix("\"") ?? continue
+            let ends = rest.find("\",") ?? continue
+            let key = "${rest[..ends]}"
+            // An id, not something to say.
+            if key == std.text.ascii_lower_str(key) && !key.contains(" ") { continue }
+            found += 1
+            if !knows(spanish, key) { missing.push(key) }
+        }
+    }
+    // Four texts for each of the six.
+    assert found >= 24
+    assert missing.is_empty()
+}
+
+test "messages keep names and count in plural" {
+    let en = Speech.of("en")
+    assert en.n("CVEs", 1) == "1 CVE" && en.n("CVEs", 2) == "2 CVEs" && en.n("need attention", 1) == "1 needs attention" && en.n("need attention", 7) == "7 need attention"
+    assert en.t("Fixed [view]") == "Fixed" && en.f("Upgrade {name} to {target}", [("name", "gh"), ("target", "2.0")]) == "Upgrade gh to 2.0"
+    let s = State.new("en", true)
+    assert s.in_sentence("Chat About This") == "Chat about this" && s.in_sentence("Settings…") == "Settings"
+    assert capitalize("macOS blocked reading") == "macOS blocked reading" && capitalize("not set") == "Not set" && capitalize("") == ""
+}
+
+test "what the engine wrote about this Mac is told in Spanish" {
+    let es = Speech.of("es")
+    assert es.told("Homebrew still lists vm, which is gone") == es.f("{manager} still lists {name}, which is gone", [("manager", "Homebrew"), ("name", "vm")])
+    assert es.told("14k cache writes") == "14k escritos en caché" && es.told("something else") == "something else"
+}
+
+test "the system's languages choose, unless the user did" {
+    assert negotiate(.None, ["es-ES", "en"]) == "es" && negotiate(.None, ["fr-FR", "ca", "es-419"]) == "es" && negotiate(.None, ["ja"]) == "en"
+    assert negotiate(.Some("en"), ["es-ES"]) == "en" && negotiate(.Some("xx"), ["es"]) == "es"
+}
+
+test "preferences are kept, and the ones that cannot be read are the usual ones" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("prefs")?
+        defer dir.close()?
+        let path = prefs_path(dir.path())
+        assert load_prefs(path) == Prefs {}
+        let prefs = Prefs { language: .Some("es"), appearance: .Dark, notifications: false }
+        save_prefs(path, prefs)?
+        assert load_prefs(path) == prefs
+        // Fields added later take their usual value; unknown ones are left out.
+        std.sys.Fs.write(path, std.bytes.of_str("{\"appearance\": \"light\", \"future\": 1}"))?
+        assert load_prefs(path) == Prefs { appearance: .Light }
+        std.sys.Fs.write(path, std.bytes.of_str("not json"))?
+        assert load_prefs(path) == Prefs {}
+    }
+}

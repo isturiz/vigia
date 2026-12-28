@@ -1,0 +1,136 @@
+/// OSV.dev API: `POST /v1/querybatch` for ids, then `GET /v1/vulns/{id}` for details. Only
+/// package names, ecosystems and versions leave the machine.
+namespace vigia
+
+const OSV: str = "https://api.osv.dev/v1"
+/// OSV accepts up to 1000 queries per batch.
+const OSV_BATCH: u64 = 1000
+const OSV_MILLIS: u64 = 30_000
+
+@derive(std.Json)
+struct OsvPackage {
+    name: str
+    ecosystem: str
+}
+
+@derive(std.Json)
+struct OsvQuery {
+    package: OsvPackage
+    version: str
+}
+
+@derive(std.Json)
+struct OsvBatch { queries: Vec<OsvQuery> }
+
+@derive(std.Json)
+struct OsvRef { id: str }
+
+@derive(std.Json)
+struct OsvResult { vulns: Vec<OsvRef> = [] }
+
+@derive(std.Json)
+struct OsvAnswer { results: Vec<OsvResult> = [] }
+
+@derive(std.Json)
+struct OsvRecord {
+    id: str
+    summary: Option<str> = .None
+    details: Option<str> = .None
+    aliases: Vec<str> = []
+    affected: Vec<OsvAffected> = []
+    database_specific: std.json.Value = .Null
+}
+
+@derive(std.Json)
+struct OsvAffected {
+    package: Option<OsvName> = .None
+    ranges: Vec<OsvRange> = []
+}
+
+@derive(std.Json)
+struct OsvName { name: str }
+
+@derive(std.Json)
+struct OsvRange { events: Vec<std.json.Value> = [] }
+
+/// What vigia calls itself on the web.
+pub fn user_agent() -> str { "vigia/$VERSION" }
+
+priv fn osv_request(move request: http.ClientRequest) -> http.ClientRequest {
+    let timed = request.with_timeout(http.ClientTimeout { total_ms: OSV_MILLIS })
+    try { timed.with_header("User-Agent", user_agent())? } catch { _ => http.ClientRequest.get(OSV) }
+}
+
+priv fn scan_osv(packages: [Component]) -> Scan needs { http.Client, std.Log } {
+    let ids = try { ask_osv(packages)? } catch { e => return Scan.failed("osv: $e") }
+    let unique: Set<str> = Set.new()
+    for list in ids { for id in list { let _ = unique.insert(id.clone()) } }
+    let wanted = unique.items()
+    let replies = http.Client.execute_all(wanted.map { id => osv_request(http.ClientRequest.get("$OSV/vulns/$id")) }, 8)
+    let records: Map<str, OsvRecord> = Map.new()
+    for i in 0..wanted.len() {
+        let record = try {
+            match replies[i] {
+                .Ok(response) => response.clone().filter_status_ok()?.json<OsvRecord>()?
+                .Err(e) => fail e.clone()
+            }
+        } catch {
+            e => {
+                std.Log.warn("osv detail lookup failed: $e")
+                continue
+            }
+        }
+        records.insert(wanted[i].clone(), record)
+    }
+    let scan = Scan.new()
+    for i in 0..packages.len() {
+        let c = packages[i]
+        let _ = scan.scanned.insert(c.key())
+        if ids[i].is_empty() { continue }
+        scan.add(c.key(), ids[i].map { id =>
+            if records.lookup(id) is .Some(record) { record.vulnerability(c.name) }
+            else { Vulnerability { id: id.clone(), severity: .Unknown, summary: "", provider: "osv" } }
+        })
+    }
+    scan
+}
+
+/// The ids of what OSV knows about each package, in their order.
+priv fn ask_osv(packages: [Component]) -> Vec<Vec<str>> needs { http.Client } fails { http.ClientError } {
+    let out: Vec<Vec<str>> = []
+    let from: u64 = 0
+    while from < packages.len() {
+        let to = std.num.min(from + OSV_BATCH, packages.len())
+        let queries: Vec<OsvQuery> = []
+        for c in packages[from..to] {
+            queries.push(OsvQuery { package: OsvPackage { name: c.name.clone(), ecosystem: c.ecosystem.osv_name() ?? "" }, version: c.version.clone() })
+        }
+        let request = osv_request(http.ClientRequest.post("$OSV/querybatch").with_json(OsvBatch { queries }))
+        let answer = http.Client.execute(request)?.filter_status_ok()?.json<OsvAnswer>()?
+        for i in 0..to - from {
+            out.push(if answer.results.get_view(i) is .Some(result) { result.vulns.map { v => v.id.clone() } } else { [] })
+        }
+        from = to
+    }
+    out
+}
+
+/// The record as vigia keeps it, with the fixed versions of the package `name` alone.
+priv fn OsvRecord.vulnerability(r: OsvRecord, name: str) -> Vulnerability {
+    let fixed: Vec<str> = []
+    for affected in r.affected {
+        let .Some(package) = affected.package else { continue }
+        if package.name != name { continue }
+        for range in affected.ranges {
+            for event in range.events { if json_str(event, "/fixed") is .Some(version) { fixed.push(version.clone()) } }
+        }
+    }
+    fixed.sort()
+    fixed.dedup()
+    let summary = r.summary.clone()
+    if summary.is_none() && r.details is .Some(text) { summary = text.lines().get_cloned(0) }
+    Vulnerability {
+        id: r.id.clone(), aliases: r.aliases.clone(), severity: Severity.parse(json_str(r.database_specific, "/severity") ?? ""),
+        summary: summary ?? "", fixed, provider: "osv",
+    }
+}

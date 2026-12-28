@@ -1,0 +1,197 @@
+/// The side of the app that talks to the service, on threads of its own. The window leaves
+/// [[vigia.desktop.Request]]s and gets [[vigia.desktop.Reply]]s; every reply wakes it.
+///
+/// Requests are attended at the same time, so a slow one (a fix, evaluating the checks)
+/// never holds up the others. Refreshes are coalesced and never overlap, so snapshots
+/// arrive in order. When the stream of events ends the app refreshes at once (and learns
+/// that the service is gone) and subscribes again, waiting longer each time, so it follows
+/// the service across restarts.
+namespace vigia.desktop
+
+enum Request {
+    Refresh
+    Detail(str)
+    Run(vigia.RunRequest)
+    /// The first run of all, with the analyses in this language unless another was chosen.
+    FirstRun(str)
+    Cancel(i64)
+    Accept(vigia.AcceptEntry)
+    Unaccept { component: str, finding: str }
+    Settings
+    SaveSettings(vigia.Settings)
+    Models { provider: vigia.Provider, refresh: bool }
+    /// Saves a provider's API key, or forgets it.
+    ApiKey { provider: vigia.Provider, key: Option<vigia.Secret> }
+    Fix(str)
+    RefreshChecks
+}
+
+enum Reply {
+    Snapshot { health: vigia.Health, findings: vigia.FindingsResponse, runs: Vec<vigia.RunSummary> }
+    Offline(str)
+    Detail { key: str, result: Result<vigia.ComponentDetail, str> }
+    RunStarted(Result<i64, str>)
+    Cancelled(Result<i64, str>)
+    Accepted { entry: vigia.AcceptEntry, result: Result<(), str> }
+    Unaccepted { component: str, finding: str, result: Result<(), str> }
+    Settings(Result<vigia.SettingsResponse, str>)
+    SettingsSaved(Result<vigia.SettingsResponse, str>)
+    Models { provider: vigia.Provider, result: Result<Vec<vigia.ModelInfo>, str> }
+    ApiKey(Result<vigia.ProviderStatus, str>)
+    Fixed { id: str, result: Result<vigia.FixResponse, str> }
+    ChecksRefreshed(Result<Vec<vigia.CheckResult>, str>)
+    Event(vigia.Event)
+}
+
+const SECOND: u64 = 1_000_000_000
+/// How often the app refreshes on its own, so relative times and the queue stay current
+/// even without events.
+const REFRESH_EVERY: u64 = 60 * SECOND
+/// How many past runs a snapshot carries.
+const RUNS_SHOWN: u64 = 30
+/// How many requests are attended at the same time.
+const CLERKS: u64 = 4
+
+/// Wakes the window up.
+shareable service Bell { fn ring() }
+layer Bell.Window: Bell needs { Alarm } { fn ring() { Alarm.wake() } }
+layer Bell.Quiet: Bell { fn ring() {} }
+
+fn default_socket() -> Option<str> needs { std.sys.Env } {
+    if set("VIGIA_SOCKET") is .Some(socket) { return .Some(socket.clone()) }
+    if set("VIGIA_STATE_DIR") is .Some(dir) { return .Some(std.path.join(dir, "vigia.sock")) }
+    if set("XDG_STATE_HOME") is .Some(dir) { return .Some(std.path.join(dir, "vigia/vigia.sock")) }
+    if set("HOME") is .Some(home) { .Some(std.path.join(home, ".local/state/vigia/vigia.sock")) } else { .None }
+}
+
+/// A variable of the environment that is there and says something.
+fn set(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value == "" { .None } else { .Some(value) }
+}
+
+/// Why something did not work, as the window says it.
+priv fn why(e: vigia.ClientError) -> str { if e is .Unavailable(_) { NOT_RUNNING } else { e.message() } }
+
+/// What a call gave, or why it did not.
+priv fn told_result<T>(move result: Result<T, vigia.ClientError>) -> Result<T, str> {
+    match move result {
+        .Ok(value) => .Ok(move value)
+        .Err(e) => .Err(why(e))
+    }
+}
+
+/// Takes snapshots, one at a time: what is asked while one is in flight becomes a single
+/// follow-up, so an older snapshot never lands after a newer one.
+fn refresher(client: vigia.Client, wanted: std.sync.Channel<()>, replies: std.sync.Channel<Reply>) needs { vigia.Wire, Bell } {
+    loop {
+        match wanted.recv_timeout(REFRESH_EVERY) {
+            .Err(.Closed) => return
+            _ => {}
+        }
+        let snapshot = try {
+            let health = client.health()?
+            let findings = client.findings()?
+            Reply.Snapshot { health, findings, runs: client.runs(RUNS_SHOWN)? }
+        } catch { e => Reply.Offline(why(e)) }
+        let _ = replies.send(move snapshot)
+        Bell.ring()
+    }
+}
+
+fn want_refresh(wanted: std.sync.Channel<()>) { let _ = wanted.try_send(()) }
+
+/// Attends requests until there are no more to come.
+fn clerk(client: vigia.Client, requests: std.sync.Channel<Request>, wanted: std.sync.Channel<()>, replies: std.sync.Channel<Reply>) needs { vigia.Wire, Bell } {
+    loop {
+        let request = requests.recv() catch { std.sync.ChannelClosed {} => return }
+        if request is .Refresh {
+            want_refresh(wanted)
+            continue
+        }
+        let reply = attend(client, request)
+        let _ = replies.send(move reply)
+        Bell.ring()
+    }
+}
+
+fn attend(client: vigia.Client, request: Request) -> Reply needs { vigia.Wire } {
+    match request {
+        .Refresh => .Offline("")
+        .Detail(key) => .Detail { key: key.clone(), result: told_result(try client.component(key)) }
+        .Run(run) => .RunStarted(start(client, run))
+        .FirstRun(language) => .RunStarted(match told_result(try write_in(client, language)) {
+            .Ok(_) => start(client, vigia.RunRequest {})
+            .Err(e) => .Err(e.clone())
+        })
+        .Cancel(id) => .Cancelled(told_result(try client.cancel_run(id)))
+        .Accept(entry) => .Accepted { entry: entry.clone(), result: told_result(try client.accept(entry)) }
+        .Unaccept { component, finding } => .Unaccepted { component: component.clone(), finding: finding.clone(), result: told_result(try client.unaccept(component, finding)) }
+        .Settings => .Settings(told_result(try client.settings()))
+        .SaveSettings(settings) => .SettingsSaved(told_result(try client.update_settings(settings)))
+        .Models { provider, refresh } => .Models { provider, result: told_result(try client.models(provider, refresh)) }
+        .ApiKey { provider, key } => .ApiKey(match key {
+            .Some(secret) => told_result(try client.save_api_key(provider, secret))
+            .None => told_result(try client.forget_api_key(provider))
+        })
+        .Fix(id) => .Fixed { id: id.clone(), result: told_result(try client.apply_fix(id)) }
+        .RefreshChecks => .ChecksRefreshed(told_result(try client.refresh_checks()))
+    }
+}
+
+priv fn start(client: vigia.Client, request: vigia.RunRequest) -> Result<i64, str> needs { vigia.Wire } {
+    match told_result(try client.start_run(request)) {
+        .Ok(started) => if started.run_id is .Some(id) { .Ok(id) } else { .Err("the server did not start a run") }
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// Sets the language of the analyses while it is the one vigia comes with.
+priv fn write_in(client: vigia.Client, language: str) needs { vigia.Wire } fails { vigia.ClientError } {
+    let settings = client.settings()?.settings
+    let usual = vigia.AgentConfig {}
+    if settings.agent.language != usual.language || settings.agent.language == language { return }
+    settings.agent.language = language.clone()
+    let _ = client.update_settings(settings)?
+}
+
+/// Seconds before the next attempt to subscribe: 1, doubling up to 30 while the service
+/// stays away.
+fn longer(seconds: u64) -> u64 { std.num.min<u64>(seconds * 2, 30) }
+
+/// Keeps a subscription to the events open. Every connection refreshes, and so does every
+/// disconnection or failed attempt, so the window shows the state of the service without
+/// waiting for the next tick.
+fn follower(client: vigia.Client, wanted: std.sync.Channel<()>, replies: std.sync.Channel<Reply>, closed: std.sync.WaitFlag) needs { vigia.Wire, Bell } {
+    let delay: u64 = 1
+    while !closed.is_set() {
+        let listened: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let _ = try client.follow(|event| {
+            match event {
+                .None => {
+                    listened.store(true, .Release)
+                    want_refresh(wanted)
+                }
+                .Some(e) => {
+                    let _ = replies.send(.Event(e.clone()))
+                    Bell.ring()
+                }
+            }
+            !closed.is_set()
+        })
+        if listened.load(.Acquire) { delay = 1 }
+        want_refresh(wanted)
+        if closed.wait_timeout(delay * SECOND) { return }
+        delay = longer(delay)
+    }
+}
+
+test "the wait between attempts doubles up to a limit" {
+    let delays: Vec<u64> = []
+    let delay: u64 = 1
+    for _ in 0..7 {
+        delays.push(delay)
+        delay = longer(delay)
+    }
+    assert delays == [1, 2, 4, 8, 16, 30, 30]
+}
