@@ -75,7 +75,10 @@ pub struct AgentCheck {
 pub fn parse_answer(text: str) -> AgentOutput fails { AnalyzeError } {
     let start = text.find("{") ?? fail AnalyzeError.Output("no JSON object: ${head(text)}")
     let object = "${text[start..object_end(text, start)]}"
-    try { std.json.decode<AgentOutput>(object)? } catch { e => fail AnalyzeError.Output("${json_problem(e)}: ${head(object)}") }
+    try { std.json.decode<AgentOutput>(object)? } catch {
+        // The name of an unknown field comes from the answer too.
+        e => fail AnalyzeError.Output("${clip_line(json_problem(e), MAX_TITLE)}: ${head(object)}")
+    }
 }
 
 /// Where the object that starts at `from` ends.
@@ -112,22 +115,43 @@ priv fn first_chars(text: str, max: u64) -> str {
 }
 
 /// The start of a text, for error messages.
-pub fn head(text: str) -> str { first_chars(text, 400) }
+pub fn head(text: str) -> str { first_chars(one_line(text), 400) }
 
+/// How much of an answer is kept: several times what real ones have.
 const MAX_TEXT: u64 = 2000
+const MAX_TITLE: u64 = 200
+const MAX_LABEL: u64 = 60
+const MAX_NAME: u64 = 100
 const MAX_CHECKS: u64 = 12
+const MAX_VULNERABILITIES: u64 = 200
+const MAX_POINTS: u64 = 30
+const MAX_SOURCES: u64 = 20
 
-priv fn clip(text: str) -> str { first_chars(text, MAX_TEXT) }
+/// A text of the agent as it is kept: without what does not show, and not too long.
+priv fn clip(text: str) -> str { first_chars(plain_text(text), MAX_TEXT) }
+/// One that goes in a single line. Another line would pass for something vigia says.
+priv fn clip_line(text: str, max: u64) -> str { first_chars(one_line(text), max) }
 
-priv fn is_url(text: str) -> bool {
-    (text.starts_with("https://") || text.starts_with("http://")) && text.len() < 2048 && text.split_whitespace().len() == 1
+/// An id or a version: plain ASCII, so that no letter of another alphabet passes for one of
+/// ours. `\u{421}VE-2026-1` is not a CVE, and without its first letter it does not look like one.
+priv fn ascii_name(text: str) -> str {
+    let out = ""
+    for c in one_line(text).chars() { if c < 128 { std.text.push_scalar(mut out, c) } }
+    first_chars(out, MAX_NAME)
 }
+
+/// The start of something the agent wrote, for what is told about it.
+priv fn quoted(text: str) -> str { clip_line(text, MAX_NAME) }
 
 priv fn clean_urls(urls: Vec<str>, mut warnings: Vec<str>) -> Vec<str> {
     let kept: Vec<str> = []
     for raw in urls {
-        let url = raw.trim()
-        if !is_url(url) { warnings.push("dropped non-URL source \"$url\"") } else if !kept.contains(url) { kept.push(url) }
+        if kept.len() == MAX_SOURCES { break }
+        let .Some(link) = web_link(raw.trim()) else {
+            warnings.push("dropped source \"${quoted(raw)}\": it is not the address of a public web page")
+            continue
+        }
+        if !kept.contains(link.url) { kept.push(link.url.clone()) }
     }
     kept
 }
@@ -162,21 +186,21 @@ priv fn AgentCheck.check(c: AgentCheck, component: str, mut warnings: Vec<str>) 
     if refuse_probe(probe) is .Some(why) { fail Rejected { why } }
     let expect = Expectation { matcher: c.matcher, values: c.values.clone(), pass_if_missing: c.pass_if_missing }
     if refuse_expectation(expect) is .Some(why) { fail Rejected { why } }
-    if c.title.trim().is_empty() || c.remediation.trim().is_empty() { fail Rejected { why: "title and remediation are required" } }
+    if one_line(c.title).is_empty() || one_line(c.remediation).is_empty() { fail Rejected { why: "title and remediation are required" } }
     let fix: Option<Fix> = .None
     let value = (c.fix_value ?? "").trim()
     if !value.is_empty() {
         match (try fix_for(probe, expect, value)) {
             .Ok(action) => {
-                let label = clip(c.fix_label ?? "")
+                let label = clip_line(c.fix_label ?? "", MAX_LABEL)
                 fix = .Some(Fix { label: if label.is_empty() { "Apply fix" } else { label }, action })
             }
-            .Err(e) => warnings.push("dropped fix for \"${c.title}\": ${e.why}")
+            .Err(e) => warnings.push("dropped fix for \"${quoted(c.title)}\": ${e.why}")
         }
     }
     let probes: Vec<Probe> = [probe]
     ConfigCheck {
-        id: agent_check_id(component, probes), title: clip(c.title), problem: clip(c.problem), category: c.category, severity: c.severity,
+        id: agent_check_id(component, probes), title: clip_line(c.title, MAX_TITLE), problem: clip_line(c.problem, MAX_TITLE), category: c.category, severity: c.severity,
         probes, expect, remediation: clip(c.remediation), fix, sources: clean_urls(c.sources, mut warnings), origin: .Agent(component.clone()),
     }
 }
@@ -209,13 +233,14 @@ priv fn fix_for(probe: Probe, expect: Expectation, value: str) -> FixAction fail
 /// actionable verdict rejects the whole result.
 pub fn into_assessment(output: AgentOutput, job: Job, model: str, now: str) -> (Assessment, Vec<str>) fails { Rejected } {
     let warnings: Vec<str> = []
-    if output.component != job.item.key { fail Rejected { why: "component \"${output.component}\" does not match \"${job.item.key}\"" } }
-    if output.summary.trim().is_empty() { fail Rejected { why: "empty summary" } }
+    if output.component != job.item.key { fail Rejected { why: "component \"${quoted(output.component)}\" does not match \"${job.item.key}\"" } }
+    if one_line(output.summary).is_empty() { fail Rejected { why: "empty summary" } }
 
     let evidence = false
     let vulnerabilities: Vec<VulnAssessment> = []
     for v in output.vulnerabilities {
-        let id = v.id.trim()
+        if vulnerabilities.len() == MAX_VULNERABILITIES { break }
+        let id = ascii_name(v.id)
         if id.is_empty() { continue }
         let sources = clean_urls(v.sources, mut warnings)
         let applies = v.applies
@@ -224,7 +249,8 @@ pub fn into_assessment(output: AgentOutput, job: Job, model: str, now: str) -> (
             applies = .Uncertain
         }
         if !sources.is_empty() { evidence = true }
-        let fixed_in: Option<str> = if (v.fixed_in ?? "").trim().is_empty() { .None } else { v.fixed_in.clone() }
+        let fixed: str = ascii_name(v.fixed_in ?? "")
+        let fixed_in: Option<str> = if fixed.is_empty() { .None } else { .Some(fixed) }
         vulnerabilities.push(VulnAssessment { id, applies, severity: v.severity, fixed_in, rationale: clip(v.rationale), sources })
     }
 
@@ -232,12 +258,14 @@ pub fn into_assessment(output: AgentOutput, job: Job, model: str, now: str) -> (
     if output.upgrade is .Some(u) {
         let regressions: Vec<Regression> = []
         for r in u.regressions {
-            if is_url(r.source.trim()) { regressions.push(Regression { description: clip(r.description), source: r.source.trim() }) }
-            else { warnings.push("dropped regression without a URL: ${r.description}") }
+            if regressions.len() == MAX_POINTS { break }
+            if web_link(r.source.trim()) is .Some(link) { regressions.push(Regression { description: clip_line(r.description, MAX_TEXT), source: link.url.clone() }) }
+            else { warnings.push("dropped regression without a URL: ${quoted(r.description)}") }
         }
         if !regressions.is_empty() { evidence = true }
         upgrade = .Some(UpgradeAssessment {
-            target_version: u.target_version.clone(), security_fixes: u.security_fixes.map { f => clip(f) }, regressions, recommendation: clip(u.recommendation),
+            target_version: ascii_name(u.target_version), regressions, recommendation: clip(u.recommendation),
+            security_fixes: u.security_fixes.slice(0, std.num.min(u.security_fixes.len(), MAX_POINTS)).map { f => clip_line(f, MAX_TEXT) },
         })
     }
 
@@ -249,8 +277,8 @@ pub fn into_assessment(output: AgentOutput, job: Job, model: str, now: str) -> (
     for i in 0..std.num.min(output.config_checks.len(), MAX_CHECKS) {
         let proposed = output.config_checks[i]
         match (try proposed.check(job.item.key, mut warnings)) {
-            .Ok(check) => if ids.insert(check.id.clone()) { checks.push(check.clone()) } else { warnings.push("duplicate check \"${proposed.title}\"") }
-            .Err(e) => warnings.push("dropped check \"${proposed.title}\": ${e.why}")
+            .Ok(check) => if ids.insert(check.id.clone()) { checks.push(check.clone()) } else { warnings.push("duplicate check \"${quoted(proposed.title)}\"") }
+            .Err(e) => warnings.push("dropped check \"${quoted(proposed.title)}\": ${quoted(e.why)}")
         }
     }
     let assessment = Assessment {

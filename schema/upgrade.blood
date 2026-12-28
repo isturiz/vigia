@@ -21,7 +21,8 @@ pub fn UpgradeWay.command(w: UpgradeWay) -> Option<str> { if w is .Command(line)
 /// there is nothing newer or no way is known.
 ///
 /// `target` comes from the analysis, which reads pages anyone can write, and the result is
-/// for the user to run: only something shaped like a version gets in.
+/// for the user to run: only something shaped like a version gets in, and never one older than
+/// what is installed, which could bring back a known vulnerability.
 pub fn Component.upgrade_way(c: Component, target: Option<str>) -> Option<UpgradeWay> {
     if c.is_missing() { return .None }
     if c.attributes.lookup(INSTALLED_BY) is .Some(by) {
@@ -43,7 +44,7 @@ pub fn Component.upgrade_way(c: Component, target: Option<str>) -> Option<Upgrad
 priv fn Component.managed(c: Component, by: str, name: str, target: str) -> Option<UpgradeWay> {
     if by == "macos" { return .Some(.MacOs) }
     let to = safe_version(target)?
-    if !is_name(name) { return .None }
+    if !is_name(name) || is_older(to, c.version) { return .None }
     let line = match by {
         "fnm" => "fnm install $to && fnm default $to"
         "nvm" => if safe_version(c.version) is .Some(now) {
@@ -117,6 +118,30 @@ priv fn safe_version(text: str) -> Option<str> {
     .Some(bare)
 }
 
+/// The numbers a version starts with: `24.1.0-rc.2` has 24, 1 and 0.
+priv fn leading_numbers(version: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in (if version.starts_with("v") { "${version[1..]}" } else { version.clone() }).split(".") {
+        let end: u64 = 0
+        while end < part.len() && std.text.is_ascii_digit(part.byte(end)) { end += 1 }
+        if end == 0 { break }
+        out.push(std.num.parse_u64("${part[..end]}") ?? break)
+        if end < part.len() { break }
+    }
+    out
+}
+
+/// Whether `a` is an earlier release than `b`, as far as their numbers tell.
+priv fn is_older(a: str, b: str) -> bool {
+    let (x, y) = (leading_numbers(a), leading_numbers(b))
+    if x.is_empty() || y.is_empty() { return false }
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let (one, other) = (x.get_cloned(i) ?? 0, y.get_cloned(i) ?? 0)
+        if one != other { return one < other }
+    }
+    false
+}
+
 /// Whether a shell takes `name` as one plain word that is not an option.
 priv fn is_name(name: str) -> bool {
     if name.is_empty() || !(std.text.is_ascii_alnum(name.byte(0)) || name.byte(0) == '@') { return false }
@@ -154,6 +179,16 @@ test "a version from the analysis cannot smuggle a command" {
     assert command_of(node, .Some("v24.2.0")) == "nvm install --reinstall-packages-from=24.1.0 24.2.0 && nvm alias default 24.2.0"
     for bad in ["24; rm -rf ~", "$(id)", "latest", "", "-24", "24 25"] { assert node.upgrade_way(.Some(bad.clone())) == .None }
     assert sample("brew", "--force", "1", .Some("2")).upgrade_way(.None) == .None
+}
+
+test "a version from the analysis is never an older one" {
+    let node = sample("manual", "node", "v24.10.0", .None)
+    node.attributes.insert(INSTALLED_BY.clone(), "fnm")
+    node.attributes.insert(INSTALLED_AS.clone(), "node")
+    for old in ["18.0.0", "24.9.9", "v24", "0.1", "24.9.9999-lts"] { assert node.upgrade_way(.Some(old.clone())) == .None }
+    for new in ["24.10.0", "24.10.1", "25", "24.11"] { assert command_of(node, .Some(new.clone())) == "fnm install $new && fnm default $new" }
+    // Longer than any number vigia reads: it tells nothing.
+    assert !is_older("99999999999999999999.1", "1.0") && is_older("1.2.3", "1.2.3.1")
 }
 
 test "apps say who updates them" {

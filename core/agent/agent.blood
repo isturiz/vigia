@@ -123,7 +123,8 @@ pub fn agent_input(job: Job, language: str) -> str needs { std.sys.Clock } {
         },
         coverage: job.item.coverage, tasks: job.tasks.clone(), known_vulnerabilities: job.item.vulnerabilities.clone(), previous_assessment: previous,
     }
-    "<input>\n${std.json.encode_pretty(input)}\n</input>\n"
+    // Descriptions and summaries come from others: they cannot close the element they are in.
+    "<input>\n${plain_json(std.json.encode_pretty(input)).replace("<", "\\u003c")}\n</input>\n"
 }
 
 /// Creates the empty directory a provider's program runs in.
