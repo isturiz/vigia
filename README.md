@@ -108,10 +108,16 @@ setting by itself.
 5. **Check.** Settings are read on your Mac, by vigia. The agent proposes what to look at and
    never sees the values.
 
-A fix proposed by the agent can only flip a switch: `true`, `off`, a number. It cannot touch
+A fix proposed by the agent can only give a known package manager setting its safe value, or
+flip a switch that sends less of you away or keeps something up to date. It cannot touch
 registries, certificates, proxies, credentials, git, macOS's own settings or variables such
 as `PATH`. That is checked when the analysis arrives and again before it runs, and nothing
 runs until you ask.
+
+The agent reads pages anyone can write, so vigia treats what it answers as hostile, and says
+which texts, commands and links are the AI's. [docs/threat-model.md](docs/threat-model.md)
+has what somebody could try, what stops it and what does not. To report a hole, see
+[SECURITY.md](SECURITY.md).
 
 ## AI providers
 
@@ -143,7 +149,9 @@ say what your plan may be used for.
 - **To OSV.dev:** names, ecosystems and versions of packages.
 - **To the AI provider:** public facts about a component, such as its name, version, homepage
   and known vulnerabilities, and what the agent searches for. Never where it is installed, the
-  values of your settings or the contents of a file.
+  values of your settings or the contents of a file. Claude Code tells the model the email of
+  your account by itself: vigia looks at each page and search it asks for, and refuses the ones
+  that carry it.
 - **To GitHub and the registries:** what `brew vulns`, `npm outdated`, `pnpm outdated` and
   `uv tool list --outdated` send by themselves.
 
