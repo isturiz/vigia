@@ -37,7 +37,9 @@ if [ ! -f "$ready" ]; then
     fi
     mkdir -p -m 700 "$dir"
     : >"$dir/try.log"
-    if [ -f "$state" ]; then sqlite3 "file:$state?mode=ro" ".backup '$dir/state.db'"; fi
+    # Not `mode=ro`: SQLite cannot open a database in WAL mode that way while it has no `-wal`,
+    # as when the service has just started.
+    if [ -f "$state" ]; then sqlite3 "file:$state?mode=rw" ".backup '$dir/state.db'"; fi
     if [ -f "$config" ]; then cp "$config" "$VIGIA_CONFIG"; fi
 fi
 
