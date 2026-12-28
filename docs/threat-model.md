@@ -76,6 +76,24 @@ With Anthropic's API pages are read on their side, so the last four do not apply
 | A link that opens an app or a file | The app only opens public web pages | the same |
 | Instructions for the next analysis, or in a description | They cannot get out of the input, and the prompt says they are data: `agent_input` | "what others wrote cannot leave its place in the input" |
 
+## Making it look the other way
+
+When a verdict only expires, vigia asks first whether anything happened since the analysis,
+with few searches and little effort. It is cheaper to fool than an analysis: a page only has
+to look as if nothing had happened.
+
+| What they try | What stops it | Test |
+|---|---|---|
+| Changing a verdict through the recheck | It has no way to say it. All it can do is to keep the one there was, or lead to a whole analysis: `do_job` in `core/engine/jobs.blood` | "nothing new keeps the verdict and gives it more time", "any other answer leads to a whole analysis in the same run" |
+| Keeping an old verdict for ever | After three in a row, or thirty days since the analysis, it is a whole one: `only_expired` in `core/planner.blood` | "a page that says that nothing changes is not believed for ever", "only a verdict that expired is rechecked, and not for ever" |
+| Hiding a release or a vulnerability that is known | Those come from the package managers and the scanners, not from the AI, and any change in them means a whole analysis | "only a verdict that expired is rechecked, and not for ever" |
+| A "no" out of nowhere, or about something else | It has to be about that component and cite a public web page. Anything unclear is not a "no": `News.nothing_new` in `core/agent/recheck.blood` | "any other answer leads to a whole analysis in the same run" |
+| Hiding what one recheck missed from the next one | Each one looks since the analysis, not since the last recheck: `recheck_question` | "a recheck tells what the verdict was based on and since when" |
+
+It is asked to the same provider in the same way as an analysis, so everything above applies
+to it too. The app and the terminal say when a verdict was only confirmed, by whom and where
+it looked.
+
 ## Wearing it out
 
 | What they try | What stops it | Test |
@@ -90,6 +108,11 @@ With Anthropic's API pages are read on their side, so the last four do not apply
   all is well. What the scanners report is always shown apart, whatever the AI says of it.
   A verdict that asks to act needs a source ("answers about something else or without
   evidence are rejected"), but nothing checks what the source says.
+- **A recheck can miss something, or be told that there is nothing.** Nobody checks that the
+  pages it cites say so. What only the web knows can go unnoticed for 8 days with `watch` and
+  `hold`, instead of 2, and for 28 with `upgrade_now`, `upgrade_ok` and `unknown`, instead of
+  7. `clean` lasts 30 and is never rechecked. To have it all looked at every time, turn
+  `agent.quick_recheck` off.
 - **Advice can be bad.** How to fix something by hand is free text. It is marked as the AI's
   and that is all.
 - **Email in other disguises.** The gate knows the usual ones. A model that is asked to make

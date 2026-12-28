@@ -141,6 +141,14 @@ vigia settings use claude opus --effort high
 vigia settings set agent.max_per_run 5
 ```
 
+Verdicts expire: `watch` and `hold` in 2 days, `upgrade_now`, `upgrade_ok` and `unknown`
+in 7, `clean` in 30. If nothing else changed by then, vigia first asks whether there is
+news since the analysis, with a few searches and the lowest effort of the model, and only
+repeats it whole if there may be. This quick recheck never changes a verdict. After three
+in a row, or 30 days, the analysis is whole again, so `clean` never gets one; `vigia run
+--force` does not use it either. Turn it off with `vigia settings set agent.quick_recheck
+false`, or give it a model of its own, from `vigia models`, with `agent.quick_model`.
+
 Every analysis uses your plan or your money. `vigia runs` shows the tokens of each run,
 and the cost when the provider reports it. `vigia settings set agent.enabled false` turns the
 analysis off and keeps your choice.
