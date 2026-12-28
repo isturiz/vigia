@@ -10,6 +10,8 @@ app="$apps/vigia.app"
 cd "$root"
 version="$(sed -n 's/^ *version: "\(.*\)"/\1/p' desktop/package.blood | head -1)"
 mkdir -p build "$apps"
+# The packages of package.lock, the first time.
+blood pkg fetch
 blood build vigia.desktop.main -o build/vigia-desktop
 
 stage="$(mktemp -d "$apps/.vigia.app.XXXXXX")"

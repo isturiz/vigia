@@ -18,6 +18,11 @@ cli="$root/build/vigia"
 app="$root/build/vigia-desktop"
 
 cd "$root"
+# The packages of package.lock, the first time.
+if [ ! -x "$cli" ] || [ ! -x "$app" ]; then
+    mkdir -p "$root/build"
+    blood pkg fetch
+fi
 [ -x "$cli" ] || blood build vigia.cli.main -o "$cli"
 [ -x "$app" ] || blood build vigia.desktop.main -o "$app"
 

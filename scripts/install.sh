@@ -8,6 +8,8 @@ bin="${VIGIA_BIN_DIR:-$HOME/.local/bin}"
 
 cd "$root"
 mkdir -p build "$bin"
+# The packages of package.lock, the first time.
+blood pkg fetch
 blood build vigia.cli.main -o build/vigia
 
 # In place at once: a running service keeps the file it started from.

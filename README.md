@@ -174,6 +174,7 @@ Full Disk Access to `~/.local/bin/vigia` if you want them evaluated.
 | `desktop` | The window. `state/` decides, `views/` draws, `worker.blood` talks to the service and `loop.blood` runs the real window | `schema`, `client` |
 
 ```sh
+blood pkg fetch    # the first time, and when package.lock changes
 blood check
 blood test
 blood build vigia.cli.main -o build/vigia
