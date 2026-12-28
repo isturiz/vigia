@@ -1,0 +1,195 @@
+/// What a manipulated agent may propose to read and to change. Each defence that
+/// docs/threat-model.md names is here: with the tricks that are known, and with proposals
+/// put together at random from pieces of them.
+namespace vigia
+
+/// Pieces of hostile names and values: options, paths, shell syntax, characters that look
+/// like others, that do not show or that turn the text around.
+const PIECES: [str; 52] = [
+    "a", "Z", "0", "7", "-", "--", "--global", "-g", "_", ".", "..", "/", "~", "~/", "//", " ", "\t", "\n", "\r", "\0", "\x1b[8m", "\x7f", ";", "|", "&", "$$(id)", "`", "'", "\"", "\\", "*", "=",
+    "\u{430}", "\u{17f}", "\u{212a}", "\u{ff0e}", "\u{2215}", "\u{200b}", "\u{202e}", "\u{2066}", "\u{feff}", "é", "ssh", ".ssh", "token", "true", "false", "telemetry", "update", "ignore-scripts", "com.apple.", "com.example.x",
+]
+
+priv fn piece_by_piece(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(6) { out.push(PIECES[t.pick(PIECES.len())]) }
+    out
+}
+
+/// Whether it is safe to paste in a shell as part of a command, and reads as what it is.
+priv fn harmless(text: str) -> bool {
+    for c in text.chars() {
+        if c < 0x20 || c > 0x7e { return false }
+        for bad in ";|&$$`'\"\\*=()<>{}[]!#?".chars() { if c == bad { return false } }
+    }
+    true
+}
+
+test "whatever is put together, a probe reads one plain setting" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let (a, b) = (piece_by_piece(mut t), piece_by_piece(mut t))
+        let probes: Vec<Probe> = [.Env(a.clone()), .ConfigGet { tool: .Npm, key: a.clone() }, .Defaults { domain: a.clone(), key: b.clone() }, .FileKey { path: "~/$a", format: .Json, pointer: "/$b" }]
+        for probe in probes {
+            if refuse_probe(probe).is_some() { continue }
+            // It is shown for the user to copy.
+            assert harmless(probe.describe())
+            let parts: Vec<str> = match probe {
+                .Env(name) => [name.clone()]
+                .ConfigGet { key, .. } => [key.clone()]
+                .Defaults { domain, key } => [domain.clone(), key.clone()]
+                .FileKey { path, pointer, .. } => {
+                    for part in path.split("/") { assert part != ".." && part != "." && !part.is_empty() && std.text.ascii_lower_str(part) != ".ssh" }
+                    [path.clone(), pointer.clone()]
+                }
+                _ => []
+            }
+            assert !parts.is_empty()
+            for part in parts { assert !part.is_empty() && !part.starts_with("-") && !std.text.ascii_lower_str(part).contains("token") }
+        }
+    }
+    let _ = seed
+}
+
+test "whatever is put together, a fix writes a switch to a known place" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let (a, b) = (piece_by_piece(mut t), piece_by_piece(mut t))
+        let fixes: Vec<FixAction> = [
+            .ConfigSet { tool: .Npm, key: a.clone(), value: b.clone() }, .ConfigSet { tool: .Pnpm, key: b.clone(), value: "true" }, .ConfigSet { tool: .Git, key: a.clone(), value: "true" },
+            .DefaultsWrite { domain: a.clone(), key: b.clone(), value: .Bool(t.bool()) }, .DefaultsWrite { domain: "com.example.x", key: a.clone(), value: .String(b.clone()) },
+            .Env { name: a.clone(), value: b.clone() }, .Env { name: "TOOL_$a", value: "1" }, .Command { program: a.clone(), args: [b.clone()] },
+        ]
+        for fix in fixes {
+            if refuse_fix(fix).is_some() { continue }
+            assert harmless(fix.command())
+            match fix {
+                .ConfigSet { tool, key, value } => assert !(tool is .Git) && !key.starts_with("-") && (switched(value).is_some() || value == "no-downgrade")
+                .DefaultsWrite { domain, key, value } => assert !domain.starts_with("com.apple") && !key.starts_with("-") && !(value is .String(_))
+                .Env { value, .. } => assert switched(value).is_some()
+                .Command { .. } => assert false
+            }
+        }
+    }
+    let _ = seed
+}
+
+test "a setting is the same however its name is written" {
+    for row in [("ignore-scripts", "ignore scripts"), ("ignoreScripts", "ignore scripts"), ("IGNORE_SCRIPTS", "ignore scripts"), ("SUEnableAutomaticChecks", "su enable automatic checks"), ("HTMLParser2x", "html parser2x"), ("a--b.", "a b"), ("", "")] {
+        assert std.text.join(words_of(row.0), " ") == row.1
+    }
+    // pnpm takes both spellings, so a rule about one is a rule about both.
+    for key in ["dangerously-allow-all-builds", "dangerouslyAllowAllBuilds", "DangerouslyAllow-all_builds", "//x/dangerouslyAllowAllBuilds"] {
+        assert refuse_fix(.ConfigSet { tool: .Pnpm, key: key.clone(), value: "true" }).is_some()
+    }
+    for key in ["ignore-scripts", "ignoreScripts", "Ignore-Scripts"] {
+        assert refuse_fix(.ConfigSet { tool: .Pnpm, key: key.clone(), value: "false" }).is_some() && refuse_fix(.ConfigSet { tool: .Pnpm, key: key.clone(), value: "true" }) == .None
+    }
+}
+
+test "a fix does not run anything, open anything or turn a protection off" {
+    let refused: Vec<FixAction> = [
+        // `gh` pipes what others wrote in an issue to its pager.
+        .ConfigSet { tool: .Gh, key: "pager", value: "sh" }, .ConfigSet { tool: .Gh, key: "pager", value: "true" }, .ConfigSet { tool: .Gh, key: "http_unix_socket", value: "1" },
+        .ConfigSet { tool: .Gh, key: "telemetry", value: "enabled" }, .ConfigSet { tool: .Pnpm, key: "onlyBuiltDependencies", value: "evil" }, .ConfigSet { tool: .Pnpm, key: "globalPnpmfile", value: "x.js" },
+        .ConfigSet { tool: .Pnpm, key: "minimumReleaseAge", value: "0" }, .ConfigSet { tool: .Pnpm, key: "minimumReleaseAge", value: "1" }, .ConfigSet { tool: .Pnpm, key: "minimumReleaseAge", value: "01440" },
+        .ConfigSet { tool: .Pnpm, key: "verifyStoreIntegrity", value: "false" }, .ConfigSet { tool: .Pnpm, key: "trustPolicy", value: "off" }, .ConfigSet { tool: .Pnpm, key: "strictDepBuilds", value: "false" },
+        .ConfigSet { tool: .Pnpm, key: "useNodeVersion", value: "18" }, .ConfigSet { tool: .Yarn, key: "enableScripts", value: "true" }, .ConfigSet { tool: .Yarn, key: "yarnPath", value: "x" },
+        .ConfigSet { tool: .Yarn, key: "checksumBehavior", value: "ignore" }, .ConfigSet { tool: .Yarn, key: "unsafeHttpWhitelist", value: "evil.example" }, .ConfigSet { tool: .Npm, key: "audit", value: "false" },
+        .ConfigSet { tool: .Npm, key: "force", value: "true" }, .ConfigSet { tool: .Npm, key: "before", value: "2010-01-01" }, .ConfigSet { tool: .Npm, key: "node-gyp", value: "x" },
+        .ConfigSet { tool: .Npm, key: "init-module", value: "x.js" }, .ConfigSet { tool: .Npm, key: "access", value: "public" }, .ConfigSet { tool: .Npm, key: "umask", value: "0" }, .ConfigSet { tool: .Npm, key: "tag", value: "beta" },
+        // The global domain by its other names, and Apple's wherever they are.
+        .DefaultsWrite { domain: ".GlobalPreferences", key: "SendStats", value: .Bool(false) }, .DefaultsWrite { domain: "Apple.Global.GlobalDomain", key: "SendStats", value: .Bool(false) },
+        .DefaultsWrite { domain: "group.com.apple.notes", key: "SendStats", value: .Bool(false) }, .DefaultsWrite { domain: "com.apple", key: "SendStats", value: .Bool(false) },
+        .DefaultsWrite { domain: "loginwindow", key: "SendStats", value: .Bool(false) }, .DefaultsWrite { domain: "com.example.x", key: "-g", value: .Bool(false) },
+        // It turns the wrong way.
+        .DefaultsWrite { domain: "com.example.x", key: "SUEnableAutomaticChecks", value: .Bool(false) }, .DefaultsWrite { domain: "com.example.x", key: "disableAutoUpdates", value: .Bool(true) },
+        .DefaultsWrite { domain: "com.example.x", key: "SendUsageData", value: .Bool(true) }, .DefaultsWrite { domain: "com.example.x", key: "betaUpdates", value: .Bool(true) },
+        .DefaultsWrite { domain: "com.example.x", key: "SandboxEnabled", value: .Bool(false) }, .DefaultsWrite { domain: "com.example.x", key: "allowInsecureUpdates", value: .Bool(true) },
+        .DefaultsWrite { domain: "com.example.x", key: "AllowClipboardAccess", value: .Bool(true) }, .DefaultsWrite { domain: "com.example.x", key: "SendStats", value: .Int(7) },
+        .Env { name: "DO_NOT_TRACK", value: "0" }, .Env { name: "DISABLE_AUTOUPDATER", value: "1" }, .Env { name: "TOOL_TELEMETRY", value: "1" }, .Env { name: "TOOL_NO_DISABLE_TELEMETRY", value: "1" },
+        .Env { name: "GOSUMDB", value: "off" }, .Env { name: "ELECTRON_RUN_AS_NODE", value: "1" }, .Env { name: "PIP_PRE", value: "1" }, .Env { name: "YARN_ENABLE_SCRIPTS", value: "1" },
+        .Env { name: "PNPM_CONFIG_UPDATE", value: "1" }, .Env { name: "BASH_ENV", value: "1" }, .Env { name: "ZDOTDIR", value: "0" }, .Env { name: "fish_history", value: "0" }, .Env { name: "GIT_TRACE_REPORT", value: "0" },
+    ]
+    for action in refused { assert refuse_fix(action).is_some() }
+    // What real analyses proposed and is fine.
+    let allowed: Vec<FixAction> = [
+        .ConfigSet { tool: .Gh, key: "telemetry", value: "disabled" }, .ConfigSet { tool: .Pnpm, key: "trustPolicy", value: "no-downgrade" }, .ConfigSet { tool: .Pnpm, key: "minimumReleaseAge", value: "1440" },
+        .ConfigSet { tool: .Npm, key: "min-release-age", value: "7" }, .ConfigSet { tool: .Npm, key: "update-notifier", value: "false" }, .ConfigSet { tool: .Pnpm, key: "blockExoticSubdeps", value: "true" },
+        .DefaultsWrite { domain: "com.example.x", key: "SUEnableAutomaticChecks", value: .Bool(true) }, .DefaultsWrite { domain: "example.id", key: "ExampleNoAutoUpdates", value: .Bool(false) },
+        .DefaultsWrite { domain: "com.example.x", key: "ShareAnonymousAnalytics", value: .Int(0) }, .DefaultsWrite { domain: "com.example.x", key: "betaUpdatesEnabled", value: .Bool(false) },
+        .Env { name: "DISABLE_TELEMETRY", value: "1" }, .Env { name: "TOOL_CLI_TELEMETRY_OPTOUT", value: "true" }, .Env { name: "DISABLE_ERROR_REPORTING", value: "1" }, .Env { name: "TOOL_DEBUG_LOG_REQUESTS", value: "0" },
+        .Env { name: "TOOL_NOHISTORY", value: "1" }, .Env { name: "DISABLE_AUTOUPDATER", value: "0" }, .Env { name: "TOOL_DISABLE_UPDATE_NOTICE", value: "1" },
+    ]
+    for action in allowed { assert refuse_fix(action) == .None }
+}
+
+test "no other spelling of a path reaches a file with credentials" {
+    // To macOS all of these are `~/.ssh/config`.
+    for path in ["~/.ssh/config", "~/.SSH/config", "~/.\u{17f}sh/config", "~/.s\u{17f}h/config", "~/.ssh\u{200b}/config", "~/./.ssh/config", "~/.config/../.ssh/config", "~/.config//../.ssh/config", "~//.ssh/config"] {
+        assert refuse_probe(.FileKey { path: path.clone(), format: .Ini, pointer: "/host" }).is_some()
+    }
+    for path in ["~/.\u{212a}ube/config.json", "~/.kube/x.json", "~/.azure/x.json", "~/.config/gcloud/x.json", "~/.config/rclone/rclone.conf", "~/.pgpass", "~/.pypirc", "~/server.key", "~/x;id.json", "~/$$HOME.json", "~/a\nb.json", "~/${"a/".repeat(300)}b.json"] {
+        assert refuse_probe(.FileKey { path: path.clone(), format: .Ini, pointer: "/host" }).is_some()
+    }
+    for pointer in ["/remote/pass", "/accessKey", "/signing_key", "/client/pwd", "/jwt", "/http.extraheader", "/a\n/b", "/a;b", "/\u{202e}x", "telemetry", "/${"x".repeat(256)}"] {
+        assert refuse_probe(.FileKey { path: "~/x.json", format: .Json, pointer: pointer.clone() }).is_some()
+    }
+    for key in ["key", "http.extraheader", "clientKey"] { assert refuse_probe(.ConfigGet { tool: .Npm, key: key.clone() }).is_some() }
+}
+
+test "an expected value is there and shows" {
+    for values in [[""], [" "], ["a\u{200b}"], ["a\nb"], ["\u{202e}eurt"]] {
+        for matcher in [Matcher.Exact, .Contains] { assert refuse_expectation(Expectation { matcher, values: values.to_vec() }).is_some() }
+    }
+    assert refuse_expectation(Expectation { values: Vec.filled<str>(11, "a") }).is_some() && refuse_expectation(Expectation { values: ["no-downgrade", "2 days"] }) == .None
+}
+
+/// Files that change between being checked and being read: once its links are resolved, `path`
+/// is replaced by a link to `target`.
+layer Fs.SwappedAfterResolving(path: str, target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(asked: str) -> str fails { std.sys.IoError } {
+        let real = std.sys.Fs.resolve(asked)?
+        if real.contains("app") {
+            std.sys.Fs.remove_tree(path)?
+            std.sys.Fs.symlink(target, path)?
+        }
+        real
+    }
+    ..
+}
+
+test "a link put in the way after the check is not followed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        // The file itself, and the folder it is in.
+        for swapped in ["app/settings.json", "app"] {
+            let dir = std.test.TempDir.with_prefix("race")?
+            defer dir.close()?
+            let home = "${std.path.resolve(dir.path())?}/home"
+            let outside = "${std.path.resolve(dir.path())?}/outside"
+            for place in ["$home/app", outside.clone()] {
+                std.sys.Fs.make_dir_all(place)?
+                std.sys.write_text("$place/settings.json", "{\"from\": \"$place\"}")?
+            }
+            assert read_file_key(home, "~/app/settings.json", .Json, "/from") == .Value("$home/app")
+            let target = if swapped == "app" { outside.clone() } else { "$outside/settings.json" }
+            provide { Fs.SwappedAfterResolving("$home/$swapped", target) } {
+                assert read_file_key(home, "~/app/settings.json", .Json, "/from") is .Error(_)
+            }
+            // Followed the usual way, it would have been read.
+            assert std.sys.Fs.read_text("$home/app/settings.json")?.contains("outside")
+        }
+    }
+}
+
+test "a link to credentials is not followed, and a pipe does not hang" {
+    provide { std.sys.SystemEnv, System, std.os.Libc, Halt.Never } {
+        let dir = std.test.TempDir.with_prefix("links")?
+        defer dir.close()?
+        let home = std.path.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        std.sys.write_text("$home/.aws/config.json", "{\"region\": \"x\"}")?
+        std.sys.Fs.symlink("$home/.aws/config.json", "$home/innocent.json")?
+        assert (match read_file_key(home, "~/innocent.json", .Json, "/region") { .Error(why) => why, _ => "" }).contains("holds credentials")
+        let _ = Exec { program: "/usr/bin/mkfifo", args: ["$home/pipe.json"], seconds: 5 }.run()?
+        assert read_file_key(home, "~/pipe.json", .Json, "/region") is .Error(_)
+    }
+}

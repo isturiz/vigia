@@ -214,7 +214,7 @@ priv fn heed(rest: str, waiting: Option<std.tasks.CancelToken>) needs { std.sys.
 }
 
 /// Takes one order, does it and answers what the process ends with.
-pub fn work_apart(paths: Paths, tooling: Tooling, program: str) -> u8 needs { System, Network, std.sys.Stdio, std.Log } {
+pub fn work_apart(paths: Paths, tooling: Tooling, program: str) -> u8 needs { System, Network, std.sys.Stdio, std.Log, std.os.Libc } {
     let input = std.bytes.Bytes.new()
     let line: Option<str> = .None
     while line.is_none() {
@@ -249,7 +249,7 @@ pub fn work_apart(paths: Paths, tooling: Tooling, program: str) -> u8 needs { Sy
     0
 }
 
-priv fn obey(order: Order, paths: Paths, tooling: Tooling, program: str) needs { System, std.sys.Stdio, std.Log, Events, Runs, Halt, Cleanup, http.Client, Analyst } {
+priv fn obey(order: Order, paths: Paths, tooling: Tooling, program: str) needs { System, std.sys.Stdio, std.Log, Events, Runs, Halt, Cleanup, http.Client, Analyst, std.os.Libc } {
     match order {
         .Analyze { job, config } => tell(match (try Analyst.analyze(job, config)) {
             .Ok(analysis) => .Analyzed { analysis: analysis.clone() }

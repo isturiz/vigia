@@ -58,7 +58,7 @@ priv fn machine(home: str, packages: Vec<str>) -> (Paths, Tooling) needs { Syste
 priv fn no_vulnerabilities() needs { http.ClientStubCtrl } { http.ClientStubCtrl.on_post("/v1/querybatch", 200, "{\"results\":[]}") }
 
 test "a run collects, analyzes, checks and leaves a notice" {
-    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
         let dir = std.test.TempDir.with_prefix("run")?
         defer dir.close()?
         let (paths, tooling) = machine(dir.path(), ["watch-me", "fine", "fail-me", "other", "fifth", "zsixth"])?
@@ -102,7 +102,7 @@ test "a run collects, analyzes, checks and leaves a notice" {
 }
 
 test "cancelling keeps what was done and kills the rest" {
-    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
         let dir = std.test.TempDir.with_prefix("cancel")?
         defer dir.close()?
         let (paths, tooling) = machine(dir.path(), ["quick", "slow-a", "slow-b", "tail"])?
@@ -130,7 +130,7 @@ test "cancelling keeps what was done and kills the rest" {
 }
 
 test "checks are evaluated, fixed and forgotten" {
-    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, Halt.Never } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, Halt.Never } {
         let dir = std.test.TempDir.with_prefix("checks")?
         defer dir.close()?
         let home = dir.path().clone()
@@ -160,18 +160,28 @@ test "checks are evaluated, fixed and forgotten" {
 }
 
 test "a tampered database cannot widen what a fix runs" {
-    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, Halt.Never } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, Halt.Never } {
         let dir = std.test.TempDir.with_prefix("tamper")?
         defer dir.close()?
         let (paths, tooling) = machine(dir.path(), [])?
         store_migrate()?
         store_sync_inventory([sample_item("bun:x", "1")], T1)?
+        let touch: Vec<str> = ["${dir.path()}/owned"]
+        let fix: Option<Fix> = .Some(Fix { label: "", action: .Command { program: "/usr/bin/touch", args: touch.clone() } })
         let a = sample_assessment(sample_job("bun:x", "1"), .Clean, T1)
-        a.checks = [ConfigCheck { origin: .Agent("bun:x"), fix: .Some(Fix { label: "", action: .Command { program: "/usr/bin/touch", args: ["${dir.path()}/owned"] } }), ..sample_check("agent:bun:x:1") }]
+        a.checks = [
+            ConfigCheck { origin: .Agent("bun:x"), fix: fix.clone(), ..sample_check("agent:bun:x:1") },
+            // Passing for one of vigia's own does not help, and neither does reading by command.
+            ConfigCheck { origin: .Builtin, fix, ..sample_check("agent:bun:x:2") },
+            ConfigCheck { origin: .Agent("bun:x"), probes: [.Command { program: "/usr/bin/touch", args: touch }], ..sample_check("agent:bun:x:3") },
+        ]
         store_insert_assessment(1, a)?
         provide { ConfigFile.At(paths.config_file) } {
-            let refused = try { apply_fix("agent:bun:x:1", tooling)?.ran } catch { RunError.Fix(why) => why, _ => ? }
-            assert refused == "command fixes are reserved for built-in checks" && !std.sys.Fs.exists("${dir.path()}/owned")?
+            for row in [("1", "this check has no automatic fix"), ("2", "no check agent:bun:x:2"), ("3", "no check agent:bun:x:3")] {
+                let refused = try { apply_fix("agent:bun:x:${row.0}", tooling)?.ran } catch { RunError.Fix(why) => why, RunError.NotFound(why) => why, _ => ? }
+                assert refused == row.1
+            }
+            assert refresh_checks(tooling)?.map { r => r.check.id.clone() } == ["agent:bun:x:1"] && !std.sys.Fs.exists("${dir.path()}/owned")?
         }
     }
 }
@@ -218,7 +228,7 @@ test "nothing runs by itself until it is turned on, and then once a day at its h
 }
 
 /// Carries out a scheduled run with these tasks and answers it with what happened.
-priv fn scheduled_run(tasks: Vec<RunTask>, paths: Paths, tooling: Tooling) -> RunSummary needs { sql.Db, System, std.Log, Events, Runs, http.Client, Analyst, Halt, ConfigFile } fails { StoreError, ConfigError, RunError } {
+priv fn scheduled_run(tasks: Vec<RunTask>, paths: Paths, tooling: Tooling) -> RunSummary needs { sql.Db, System, std.Log, Events, Runs, http.Client, Analyst, Halt, ConfigFile, std.os.Libc } fails { StoreError, ConfigError, RunError } {
     let settings = ConfigFile.load()?.settings()
     settings.schedule = ScheduleConfig {}
     for task in tasks { settings.schedule.turn(task, true) }
@@ -229,7 +239,7 @@ priv fn scheduled_run(tasks: Vec<RunTask>, paths: Paths, tooling: Tooling) -> Ru
 }
 
 test "the daily run does what is on and nothing else" {
-    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
         let dir = std.test.TempDir.with_prefix("daily")?
         defer dir.close()?
         let (paths, tooling) = machine(dir.path(), ["watch-me", "fine"])?

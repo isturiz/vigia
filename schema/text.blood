@@ -1,0 +1,145 @@
+/// Text and links that somebody else wrote: the AI, a package, a vulnerability database. What
+/// is shown has to be what is there, so what cannot be seen goes away, and a link says where
+/// it really leads.
+namespace vigia
+
+/// Whether a character shows nothing, or changes how the ones around it are shown: controls
+/// (escape sequences start with one), zero-width characters, the marks that turn the
+/// direction of the text around, variation selectors and tags. A line feed and a tab are
+/// text.
+pub fn is_hidden(c: u32) -> bool {
+    if c < 0x20 { return c != 0x0A && c != 0x09 }
+    if c < 0x7F { return false }
+    if c < 0xA0 || c == 0xAD { return true }
+    if c < 0x34F { return false }
+    for range in HIDDEN { if c >= range.0 && c <= range.1 { return true } }
+    false
+}
+
+const HIDDEN: [(u32, u32); 18] = [
+    (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x2028, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164),
+    (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFB), (0x13430, 0x1345F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF), (0xFFFFE, 0xFFFFF),
+]
+
+/// The text without what does not show. Its lines stay.
+pub fn plain_text(text: str) -> str {
+    let hidden = false
+    for c in text.chars() { if is_hidden(c) { hidden = true } }
+    if !hidden { return text.clone() }
+    let out = ""
+    for c in text.chars() { if !is_hidden(c) { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+/// The same in a single line, for places where another one would pass for something else.
+pub fn one_line(text: str) -> str { std.text.join(plain_text(text).split_whitespace(), " ") }
+
+/// A document with every text in it as [[vigia.plain_text]] leaves it. What was stored before
+/// vigia cleaned it goes through here too.
+pub fn plain_json(document: str) -> str {
+    let suspicious = document.contains("\\u") || document.contains("\\r") || document.contains("\\b") || document.contains("\\f")
+    if !suspicious { for c in document.chars() { if is_hidden(c) { suspicious = true } } }
+    if !suspicious { return document.clone() }
+    let value = std.json.Value.parse(document) ?? return document.clone()
+    plain_value(value).encode()
+}
+
+priv fn plain_value(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Str(text) => .Str(plain_text(text))
+        .List(items) => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { std.buf.push(mut out, plain_value(items[i])) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(plain_text(keys[i]), plain_value(values[i])) }
+            out.finish()
+        }
+        _ => value.clone()
+    }
+}
+
+/// The address of a public web page.
+@derive(Eq, Show)
+pub struct WebLink {
+    /// As a browser reads it: plain ASCII, with everything else escaped.
+    pub url: str
+    /// Where it really leads, in the letters the network uses: a name in another alphabet
+    /// reads `xn--…`.
+    pub host: str
+    /// Whether anyone on the way can read and change the page.
+    pub open: bool
+}
+
+/// The part that comes before the host, and the one that comes after.
+pub fn WebLink.around_host(l: WebLink) -> (str, str) {
+    let scheme = if l.open { "http://" } else { "https://" }
+    (scheme.clone(), "${l.url[scheme.len() + l.host.len()..]}")
+}
+
+const MAX_URL: u64 = 2048
+/// Last parts of names that only mean something inside a network.
+const LOCAL_NAMES: [str; 10] = ["localhost", "local", "internal", "intranet", "lan", "home", "corp", "private", "arpa", "localdomain"]
+
+/// The link `text` is, or `None` when it does not lead to a public web page: another scheme,
+/// a user name before the host (`https://good.example@evil.example`), an address in numbers
+/// or something of the local network.
+pub fn web_link(text: str) -> Option<WebLink> {
+    if text.len() > MAX_URL { return .None }
+    let url = std.url.parse(text) ?? return .None
+    if (url.scheme != "https" && url.scheme != "http") || !url.userinfo.is_empty() || !is_public_host(url.host) || url.text.len() > MAX_URL { return .None }
+    .Some(WebLink { url: url.text.clone(), host: url.host.clone(), open: url.scheme == "http" })
+}
+
+/// Whether it is a full name that public DNS could answer, in lowercase.
+priv fn is_public_host(host: str) -> bool {
+    if host.len() > 253 { return false }
+    let labels = host.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() { if !(std.text.is_ascii_alnum(label.byte(i)) || label.byte(i) == '-') { return false } }
+    }
+    let last = labels[labels.len() - 1]
+    // An address in numbers, in whatever base, ends in one.
+    if std.text.is_ascii_digit(last.byte(0)) { return false }
+    for name in LOCAL_NAMES { if last == name { return false } }
+    true
+}
+
+test "what does not show goes away and the rest stays" {
+    for pair in [
+        ("red\x1b[31m\u{9b}2J", "red[31m2J"), ("\u{202e}gnp.exe\u{202c}", "gnp.exe"), ("a\u{200b}b\u{200d}c\u{feff}", "abc"), ("line\r\nnext\ttab", "line\nnext\ttab"),
+        ("tag\u{e0041}\u{e007f}", "tag"), ("soft\u{ad}hyphen\u{61c}", "softhyphen"), ("ñandú «sí» → 日本", "ñandú «sí» → 日本"), ("bell\x07\x00\x7f", "bell"), ("", ""),
+    ] { assert plain_text(pair.0) == pair.1 }
+    assert one_line(" two\n\n  lines \u{2028}here ") == "two lines here"
+}
+
+test "a document is cleaned inside its texts and nowhere else" {
+    let raw = "{\"a\\u001b\":[\"\\u202ex\",1,null,{\"b\":\"ok\\nok\"}],\"c\":\"\u{200b}d\"}"
+    assert plain_json(raw) == "{\"a\":[\"x\",1,null,{\"b\":\"ok\\nok\"}],\"c\":\"d\"}"
+    for same in ["{\"a\": \"ñ\"}", "[1, 2]", "not json \\u001b"] { assert plain_json(same) == same }
+}
+
+test "a link leads where it says" {
+    for row in [
+        ("https://nvd.nist.gov/vuln/detail/CVE-2026-1", "nvd.nist.gov", "/vuln/detail/CVE-2026-1"), ("HTTPS://NVD.nist.gov", "nvd.nist.gov", "/"), ("http://example.com:8080/a?b=c#d", "example.com", ":8080/a?b=c#d"),
+        ("https://medium.com/@someone/post", "medium.com", "/@someone/post"), ("https://nist.gov.evil.example/x", "nist.gov.evil.example", "/x"), ("https://es.wikipedia.org/wiki/Año", "es.wikipedia.org", "/wiki/A%C3%B1o"),
+        // The second letter is Cyrillic, and it shows.
+        ("https://p\u{430}ypal.com/", "xn--pypal-4ve.com", "/"), ("https://example.com/\u{202e}cod.exe", "example.com", "/%E2%80%AEcod.exe"), ("https://example.com/\x1b]8;;x", "example.com", "/%1B]8;;x"),
+        // What a browser does with it, which is not what it looks like.
+        ("https://nvd.nist.gov\\@evil.example/", "nvd.nist.gov", "/@evil.example/"), ("https://exam\nple.com/<b>", "example.com", "/%3Cb%3E"),
+    ] {
+        let l = web_link(row.0) ?? WebLink { url: "", host: "", open: false }
+        assert l.host == row.1
+        assert l.around_host().1 == row.2
+        assert web_link(l.url) == .Some(l.clone()) && plain_text(l.url) == l.url && l.open == row.0.starts_with("http:")
+    }
+    for bad in [
+        "", "https://", "https:///x", "nvd.nist.gov", "javascript:alert(1)", "file:///etc/passwd", "ftp://example.com/", "x-apple.systempreferences:", "https://nvd.nist.gov@evil.example/",
+        "https://user:pass@evil.example/", "https://localhost/", "https://localhost:3000/", "https://x.localhost/", "https://nas.local/", "https://router.lan/", "https://127.0.0.1/", "https://2130706433/",
+        "https://0x7f.1/", "https://[::1]/", "https://intranet/", "https://a..com/", "https://example.com./", "https://example.com:99999/", "https://exa mple.com/", "https://example.com/${"x".repeat(2048)}",
+    ] { assert web_link(bad) == .None }
+}

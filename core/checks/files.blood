@@ -12,17 +12,32 @@ fn unreadable(path: str, kind: std.sys.IoKind) -> str {
     }
 }
 
-priv fn read_file_key(home: str, path: str, format: FileFormat, pointer: str) -> Observation needs { std.sys.Fs } {
+/// `O_NOFOLLOW_ANY` of macOS: opening fails when there is a symbolic link anywhere in the path.
+const NO_LINKS: i32 = 0x2000_0000
+
+/// Reads a file whose links were resolved already. A link put there since then is refused by
+/// the kernel as it opens the file, so what is read is what was checked.
+priv fn read_unlinked(real: str) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    // Without blocking: a pipe with nobody at the other end would wait forever.
+    let raw = try { std.os.Libc.open(real, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | NO_LINKS, 0)? } catch { e => fail std.sys.io_of(e.code, real) }
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move fd)
+    std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_fd(fd, MAX_CONFIG_BYTES)?)
+}
+
+/// `refuse_probe` has a say before this, and again here on where the links lead.
+priv fn read_file_key(home: str, path: str, format: FileFormat, pointer: str) -> Observation needs { std.sys.Fs, std.os.Libc } {
     if refuse_file(path, pointer) is .Some(why) { return .Error(why) }
     let file = expand_home(path, home)
     if !on_disk(file) { return .Missing }
     // Symlinks may point anywhere (dotfiles); only the final target must stay home.
     let real = std.path.resolve(file) ?? return .Error("cannot resolve $path")
     let real_home = std.path.resolve(home) ?? return .Error("cannot resolve $path")
-    if !real.starts_with("$real_home/") { return .Error("$path resolves outside the home directory") }
+    let inside = real.strip_prefix("$real_home/") ?? return .Error("$path resolves outside the home directory")
+    if credential_store(inside) { return .Error("$path leads to a file that holds credentials; vigia does not read it") }
     let bytes = try {
         if std.sys.Fs.stat(real)?.len > MAX_CONFIG_BYTES { return .Error("$path is larger than 1 MiB") }
-        std.sys.Fs.read(real)?
+        read_unlinked(real)?
     } catch {
         std.sys.IoError { kind, .. } => return .Error(unreadable(path, kind))
     }

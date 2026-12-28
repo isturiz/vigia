@@ -145,13 +145,13 @@ priv fn runner(m: Machine) needs { System, std.Log, Events, Runs, Cleanup } {
 const SLOW_WORKERS: u64 = 4
 
 /// Answers the slow requests until the pool closes.
-priv fn slow_workers(pool: http.WorkerPool, m: Machine) needs { System, std.Log, Runs, http.Client, http.SseHub, Cleanup, LocalHttp, ConfigFile } {
-    provide { Halt.WithServer, Keychain.Login, Analyst.Live(m.tooling, m.work_dir, m.paths.opencode_config_dir()), SlowApi(m) } { pool.run() }
+priv fn slow_workers(pool: http.WorkerPool, m: Machine) needs { System, std.Log, Runs, http.Client, http.SseHub, Cleanup, LocalHttp, ConfigFile, std.os.Libc } {
+    provide { Halt.WithServer, Keychain.Login, Analyst.Live(m.tooling, m.work_dir, m.paths.opencode_config_dir(), m.program), SlowApi(m) } { pool.run() }
 }
 
 /// Serves until a signal arrives. `program` is this one: see [[vigia.APART]].
 pub fn serve(paths: Paths, tooling: Tooling, program: str, options: ServerOptions, signals: std.sys.SignalWatcher)
-    needs { System, Network, std.sys.Unix, std.sys.Signals, std.Log, Zone } fails { ServeError } {
+    needs { System, Network, std.sys.Unix, std.sys.Signals, std.Log, Zone, std.os.Libc } fails { ServeError } {
     try { paths.ensure()? } catch { std.sys.IoError { path, kind } => fail cannot("cannot create $path: ${describe(kind)}") }
     claim_socket(paths.socket)?
     let m = Machine { paths: paths.clone(), tooling: tooling.clone(), work_dir: tooling.work_dir(), program: program.clone() }
@@ -174,7 +174,7 @@ pub fn serve(paths: Paths, tooling: Tooling, program: str, options: ServerOption
 
 /// Everything the service does at the same time, until a signal ends it.
 priv fn attend(m: Machine, options: ServerOptions, signals: std.sys.SignalWatcher)
-    needs { System, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.Log, Zone, ConfigFile, sql.Db, http.SseHub, http.Client, LocalHttp, Runs, Cleanup, Chores }
+    needs { System, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.Log, Zone, ConfigFile, sql.Db, http.SseHub, http.Client, LocalHttp, Runs, Cleanup, Chores, std.os.Libc }
     fails { ServeError } {
     let pool = http.WorkerPool.new(http.WorkerConfig { workers: SLOW_WORKERS }) ?? fail cannot("not enough threads")
     defer pool.release()

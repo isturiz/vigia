@@ -10,7 +10,7 @@ pub fn explained(e: vigia.ClientError) -> Failed {
     if e is .Unavailable(_) { failed("${e.message()}\nStart it with `vigia service install` (background service) or `vigia serve` (foreground).") } else { failed(e.message()) }
 }
 
-pub fn dispatch(command: Command) needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+pub fn dispatch(command: Command) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Failed, std.sys.IoError } {
     let .Some(paths) = vigia.Paths.from_env() else { fail failed("HOME is not set") }
     let client = vigia.Client { socket: paths.socket.clone() }
     let s = Style.detect()
@@ -92,7 +92,7 @@ priv fn self_program() -> str needs { std.sys.Host } fails { std.sys.IoError } {
 }
 
 /// Does what the service asked this process for: see [[vigia.APART]].
-pub fn apart() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+pub fn apart() -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Failed, std.sys.IoError } {
     let .Some(paths) = vigia.Paths.from_env() else { fail failed("HOME is not set") }
     let tooling = vigia.Tooling.detect(paths.home)
     let program = self_program()?
@@ -100,7 +100,7 @@ pub fn apart() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std
 }
 
 /// Runs the service in the foreground.
-priv fn serve(paths: vigia.Paths, scheduler: bool) needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+priv fn serve(paths: vigia.Paths, scheduler: bool) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Failed, std.sys.IoError } {
     let level = log_level()
     let program = self_program()?
     let tooling = vigia.Tooling.detect(paths.home)

@@ -86,7 +86,7 @@ test "ini files with sections named like keys" {
 }
 
 test "keys are read from every format and never outside the home directory" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("files")?
         defer dir.close()?
         let home = "${dir.path()}/home"
@@ -114,7 +114,7 @@ priv fn in_home(home: str) -> Evaluator needs { std.sys.Fs } {
 }
 
 test "checks run commands in the login environment and fixes change what they read" {
-    provide { std.sys.SystemEnv, System, Halt.Never } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, Halt.Never } {
         let dir = std.test.TempDir.with_prefix("eval")?
         defer dir.close()?
         let home = dir.path().clone()
@@ -139,7 +139,7 @@ test "checks run commands in the login environment and fixes change what they re
 }
 
 test "a record of what is gone fails until the manager forgets it" {
-    provide { std.sys.SystemEnv, System, Halt.Never } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, Halt.Never } {
         let dir = std.test.TempDir.with_prefix("record")?
         defer dir.close()?
         let home = dir.path().clone()

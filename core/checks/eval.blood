@@ -52,18 +52,18 @@ priv fn Evaluator.exec(e: Evaluator, program: str, args: Vec<str>, seconds: u64)
 
 pub fn Evaluator.has_tool(e: Evaluator, program: str) -> bool needs { std.sys.Fs } { e.tooling.resolve(program).is_some() }
 
-pub fn Evaluator.evaluate(e: Evaluator, check: ConfigCheck, now: str) -> CheckResult needs { System, Halt } {
+pub fn Evaluator.evaluate(e: Evaluator, check: ConfigCheck, now: str) -> CheckResult needs { System, Halt, std.os.Libc } {
     let seen = check.probes.map { p => e.observe(p) }
     let (status, observed) = judge(check.expect, seen)
     CheckResult { check: check.clone(), status, observed, evaluated_at: now.clone(), failing_since: .None, resolved: .None }
 }
 
 /// Evaluates every check, several at a time.
-pub fn Evaluator.evaluate_all(e: Evaluator, checks: Vec<ConfigCheck>, now: str) -> Vec<CheckResult> needs { System, Halt } {
+pub fn Evaluator.evaluate_all(e: Evaluator, checks: Vec<ConfigCheck>, now: str) -> Vec<CheckResult> needs { System, Halt, std.os.Libc } {
     std.tasks.par_map_dynamic<ConfigCheck, CheckResult>(checks, 1, { c => e.evaluate(c, now) })
 }
 
-priv fn Evaluator.observe(e: Evaluator, probe: Probe) -> Observation needs { System, Halt } {
+priv fn Evaluator.observe(e: Evaluator, probe: Probe) -> Observation needs { System, Halt, std.os.Libc } {
     match probe {
         .Env(name) => {
             for pair in e.env { if pair.0 == name { return .Value(pair.1.clone()) } }

@@ -6,8 +6,8 @@ pub fn sample_output(key: str, verdict: Verdict) -> AgentOutput {
 
 priv fn proposed(probe: ProbeKind) -> AgentCheck {
     AgentCheck {
-        title: "Telemetry off", problem: "Telemetry is on", category: .Telemetry, severity: .Low, probe, env_name: .Some("TOOL_TELEMETRY"), tool: .None, key: .None,
-        domain: .None, path: .None, format: .None, pointer: .None, matcher: .Exact, values: ["1"], pass_if_missing: false, remediation: "set -Ux TOOL_TELEMETRY 1",
+        title: "Telemetry off", problem: "Telemetry is on", category: .Telemetry, severity: .Low, probe, env_name: .Some("TOOL_NO_TELEMETRY"), tool: .None, key: .None,
+        domain: .None, path: .None, format: .None, pointer: .None, matcher: .Exact, values: ["1"], pass_if_missing: false, remediation: "set -Ux TOOL_NO_TELEMETRY 1",
         fix_value: .Some("1"), fix_label: .Some("Turn off telemetry"), sources: ["https://docs.example.com/telemetry"],
     }
 }
@@ -59,7 +59,7 @@ test "bad and repeated checks are dropped, claims without sources lose weight" {
     out.vulnerabilities = [AgentVuln { id: "CVE-2026-1", applies: .Yes, severity: .High, fixed_in: .Some(" "), rationale: "trust me", sources: [] }]
     let (a, warnings) = into_assessment(out, sample_job("brew:ffmpeg", "9.1"), "opus", NOW)?
     assert a.checks.len() == 1 && a.checks[0].id.starts_with("agent:brew:ffmpeg:") && a.checks[0].problem == "Telemetry is on"
-    assert a.checks[0].fix == .Some(Fix { label: "Turn off telemetry", action: .Env { name: "TOOL_TELEMETRY", value: "1" } })
+    assert a.checks[0].fix == .Some(Fix { label: "Turn off telemetry", action: .Env { name: "TOOL_NO_TELEMETRY", value: "1" } })
     assert a.vulnerabilities[0].applies is .Uncertain && a.vulnerabilities[0].fixed_in == .None && warnings.len() == 4
 }
 

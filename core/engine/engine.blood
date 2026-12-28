@@ -131,7 +131,7 @@ pub fn accept_risk(entry: AcceptEntry) needs { sql.Db, std.sys.Clock, ConfigFile
 
 /// Takes an accepted risk back. A check is evaluated at once, so it shows up with its
 /// current state instead of waiting for the next run.
-pub fn unaccept_risk(component: str, finding: str, tooling: Tooling) needs { sql.Db, System, Halt, ConfigFile } fails { StoreError, ConfigError, RunError } {
+pub fn unaccept_risk(component: str, finding: str, tooling: Tooling) needs { sql.Db, System, Halt, ConfigFile, std.os.Libc } fails { StoreError, ConfigError, RunError } {
     if !ConfigFile.apply(.RemoveAccept { component: component.clone(), finding: finding.clone() })? { fail RunError.NotFound("$component $finding is not accepted") }
     evaluate_one(finding, tooling)?
 }

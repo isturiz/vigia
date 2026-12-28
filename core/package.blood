@@ -12,4 +12,5 @@ Package {
         Dep { name: "regex", source: .Blood }
         Dep { name: "xml", source: .Blood }
     ]
+    ffi: Ffi {}
 }

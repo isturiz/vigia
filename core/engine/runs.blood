@@ -103,7 +103,7 @@ priv fn collect_items(config: Config, tooling: Tooling, run_id: Option<i64>) -> 
 }
 
 /// Carries out one run and stores how it ended.
-pub fn execute(order: RunOrder, paths: Paths, tooling: Tooling) needs { sql.Db, System, std.Log, Events, Runs, http.Client, Analyst, Halt } {
+pub fn execute(order: RunOrder, paths: Paths, tooling: Tooling) needs { sql.Db, System, std.Log, Events, Runs, http.Client, Analyst, Halt, std.os.Libc } {
     let summary = order.summary.clone()
     let outcome = try carry_out(mut summary, order, paths, tooling)
     close_run(summary, outcome, paths)
@@ -150,7 +150,7 @@ struct Tally {
     failures: Vec<str> = []
 }
 
-priv fn carry_out(mut summary: RunSummary, order: RunOrder, paths: Paths, tooling: Tooling) needs { sql.Db, System, std.Log, Events, http.Client, Analyst, Halt } fails { Broken } {
+priv fn carry_out(mut summary: RunSummary, order: RunOrder, paths: Paths, tooling: Tooling) needs { sql.Db, System, std.Log, Events, http.Client, Analyst, Halt, std.os.Libc } fails { Broken } {
     let config = order.config
     let run_id = summary.id
     let tasks = summary.tasks.clone()

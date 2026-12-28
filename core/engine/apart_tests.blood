@@ -7,7 +7,7 @@ const TAKE: str = "read -r order"
 priv fn told_line(told: Told) -> str { std.json.encode(told) }
 
 test "an analysis that traps fails alone" {
-    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept, Cleanup.Never } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept, Cleanup.Never } {
         let dir = std.test.TempDir.with_prefix("apart")?
         defer dir.close()?
         let home = dir.path().clone()
@@ -31,7 +31,7 @@ test "an analysis that traps fails alone" {
 }
 
 test "a run that traps is closed and the next one starts" {
-    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, Runs.Live, Events.Kept, Cleanup.Never } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, Runs.Live, Events.Kept, Cleanup.Never } {
         let dir = std.test.TempDir.with_prefix("apart")?
         defer dir.close()?
         let home = dir.path().clone()
@@ -56,7 +56,7 @@ test "a run that traps is closed and the next one starts" {
 }
 
 test "who is asked to stop has a moment to say how it ended" {
-    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, Runs.Live, Events.Kept, Cleanup.Never } {
+    provide { std.sys.SystemEnv, System, std.os.Libc, std.Log.Null, sql.sqlite.Memory, Runs.Live, Events.Kept, Cleanup.Never } {
         let dir = std.test.TempDir.with_prefix("apart")?
         defer dir.close()?
         let home = dir.path().clone()

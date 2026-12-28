@@ -174,7 +174,7 @@ priv fn answer_quick(route: Route, req: http.Request, m: Machine) -> http.Respon
 
 /// Answers what may take a while.
 priv fn answer_slow(route: Route, req: http.Request, m: Machine) -> http.Response
-    needs { sql.Db, System, Halt, std.Log, http.Client, ConfigFile, Runs, Analyst } fails { ApiError, StoreError, ConfigError, RunError } {
+    needs { sql.Db, System, Halt, std.Log, http.Client, ConfigFile, Runs, Analyst, std.os.Libc } fails { ApiError, StoreError, ConfigError, RunError } {
     match route {
         .StartRun => {
             let asked = body_of<RunRequest>(req)?
@@ -261,7 +261,7 @@ pub layer Api(m: Machine): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.
 }
 
 /// The part of the API that is answered by the workers.
-pub layer SlowApi(m: Machine): http.WorkerHandler needs { System, Halt, std.Log, http.Client, ConfigFile, Runs, Analyst } {
+pub layer SlowApi(m: Machine): http.WorkerHandler needs { System, Halt, std.Log, http.Client, ConfigFile, Runs, Analyst, std.os.Libc } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let route = routes()[req.route_id().to_u64()].2.clone()
         .Reply(try {

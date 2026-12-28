@@ -18,29 +18,45 @@ priv fn check_list(config: Config, evaluator: Evaluator, items: Vec<InventoryIte
     let latest = store_latest_assessments()?
     for item in items {
         if item.component.is_missing() { continue }
-        if latest.lookup(item.key) is .Some(a) { for c in a.checks { if seen.insert(c.id.clone()) { list.push(c.clone()) } } }
+        if latest.lookup(item.key) is .Some(a) {
+            for c in a.checks { if still_accepted(c) is .Some(check) { if seen.insert(check.id.clone()) { list.push(check.clone()) } } }
+        }
     }
     list.retain { c => config.accept.find_index({ a => a.finding == c.id }).is_none() }
     list
 }
 
+/// An agent's check as today's rules leave it: they may be stricter than the ones it was
+/// stored with, and a tampered database cannot widen what is read or run.
+priv fn still_accepted(c: ConfigCheck) -> Option<ConfigCheck> {
+    for probe in c.probes { if refuse_probe(probe).is_some() { return .None } }
+    if refuse_expectation(c.expect).is_some() { return .None }
+    let check = c.clone()
+    check.origin = .Agent(match c.origin {
+        .Agent(component) => component.clone()
+        .Builtin => return .None
+    })
+    if c.fix is .Some(fix) { if refuse_fix(fix.action).is_some() { check.fix = .None } }
+    .Some(check)
+}
+
 /// Evaluates every check. The second value tells why the login shell could not be asked for
 /// its environment, if it could not.
-pub fn evaluate_checks(config: Config, items: Vec<InventoryItem>, tooling: Tooling) -> (Vec<CheckResult>, Option<str>) needs { sql.Db, System, Halt } fails { StoreError } {
+pub fn evaluate_checks(config: Config, items: Vec<InventoryItem>, tooling: Tooling) -> (Vec<CheckResult>, Option<str>) needs { sql.Db, System, Halt, std.os.Libc } fails { StoreError } {
     let (evaluator, problem) = Evaluator.open(config.checks.shell, tooling)
     let list = check_list(config, evaluator, items)?
     (evaluator.evaluate_all(list, now_text()), problem)
 }
 
 /// Evaluates every check again, without the agent.
-pub fn refresh_checks(tooling: Tooling) -> Vec<CheckResult> needs { sql.Db, System, Halt, ConfigFile } fails { StoreError, ConfigError } {
+pub fn refresh_checks(tooling: Tooling) -> Vec<CheckResult> needs { sql.Db, System, Halt, ConfigFile, std.os.Libc } fails { StoreError, ConfigError } {
     let (results, _) = evaluate_checks(ConfigFile.load()?, store_inventory()?, tooling)?
     let _ = store_save_check_results(results)?
     store_check_results()?
 }
 
 /// Evaluates one check, when there is one with that id, and stores its result.
-priv fn evaluate_one(id: str, tooling: Tooling) needs { sql.Db, System, Halt, ConfigFile } fails { StoreError, ConfigError } {
+priv fn evaluate_one(id: str, tooling: Tooling) needs { sql.Db, System, Halt, ConfigFile, std.os.Libc } fails { StoreError, ConfigError } {
     let config = ConfigFile.load()?
     let (evaluator, _) = Evaluator.open(config.checks.shell, tooling)
     for check in check_list(config, evaluator, store_inventory()?)? {
@@ -49,15 +65,14 @@ priv fn evaluate_one(id: str, tooling: Tooling) needs { sql.Db, System, Halt, Co
 }
 
 /// Applies a check's fix and evaluates the check again.
-pub fn apply_fix(id: str, tooling: Tooling) -> FixResponse needs { sql.Db, System, Halt, std.Log, ConfigFile } fails { StoreError, ConfigError, RunError } {
+pub fn apply_fix(id: str, tooling: Tooling) -> FixResponse needs { sql.Db, System, Halt, std.Log, ConfigFile, std.os.Libc } fails { StoreError, ConfigError, RunError } {
     let config = ConfigFile.load()?
     let (evaluator, _) = Evaluator.open(config.checks.shell, tooling)
     let list = check_list(config, evaluator, store_inventory()?)?
     let at = list.find_index({ c => c.id == id }) ?? fail RunError.NotFound("no check $id")
     let check = list[at].clone()
     let .Some(fix) = check.fix else { fail RunError.Fix("this check has no automatic fix") }
-    // Stored agent checks were validated when they arrived; validate again so a tampered
-    // database cannot widen what runs.
+    // The list only has what the rules accept. This is the last look before it runs.
     if check.origin is .Agent(_) { if refuse_fix(fix.action) is .Some(why) { fail RunError.Fix(why) } }
     let ran = try { evaluator.apply(fix.action)? } catch { FixError { message } => fail RunError.Fix(message) }
     std.Log.info("fix applied: $id: $ran")
