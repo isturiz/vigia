@@ -187,6 +187,7 @@ priv fn answer_slow(route: Route, req: http.Request, m: Machine) -> http.Respons
         .Settings => json(settings_response(m)?)
         .UpdateSettings => {
             let _ = ConfigFile.apply(.Settings(body_of<Settings>(req)?))?
+            note_schedule()?
             std.Log.info("settings updated")
             json(settings_response(m)?)
         }

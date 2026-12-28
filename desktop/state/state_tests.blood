@@ -322,12 +322,12 @@ test "unsaved changes are marked and survive leaving" {
     let s = made("settings")
     s.edit(.Npm)
     s.time_edit = "07:00"
-    assert s.section_edited(.Runs) && s.section_edited(.Sources) && !s.section_edited(.Analysis)
+    assert s.section_edited(.Automatic) && s.section_edited(.Sources) && !s.section_edited(.Runs)
     s.menu = .Some(.Scheme)
     s.close_settings()
     assert s.menu.is_none()
     s.open_settings()
-    assert s.section_edited(.Runs) && s.section_edited(.Sources)
+    assert s.section_edited(.Automatic) && s.section_edited(.Sources)
 }
 
 test "a notification names the first thing and counts the rest" {
@@ -337,8 +337,14 @@ test "a notification names the first thing and counts the rest" {
     for subject in ["ffmpeg 8.0", "gh telemetry", "pnpm"] { items.push(vigia.NoticeItem { kind: "verdict", subject: subject.clone(), message: "" }) }
     let notice = vigia.Notice { id: 4, run_id: 1, created_at: SCENE_NOW, items }
     assert s.notice_body(notice) == .Some("ffmpeg 8.0 and 2 more")
-    // Only while the app is in the background, and never from a scene.
+    // Only when asked for, while the app is in the background, and never from a scene.
     s.fixture = false
+    s.focused = false
+    s.deeds = []
+    s.apply(.Event(.NoticeCreated { notice: notice.clone() }))
+    for deed in s.deeds { assert !(deed is .Notify { .. }) }
+    s.prefs.notifications = true
+    s.focused = true
     s.deeds = []
     s.apply(.Event(.NoticeCreated { notice: notice.clone() }))
     s.focused = false

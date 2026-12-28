@@ -47,6 +47,7 @@ priv fn settings_panel(s: State, mut v: ui.View<Msg>, searching: bool) {
             let icon = match section {
                 .Preferences => "slider.horizontal.3"
                 .Shortcuts => "keyboard"
+                .Automatic => "calendar"
                 .Analysis => "brain"
                 .Runs => "clock.arrow.circlepath"
                 .Sources => "shippingbox"
@@ -308,6 +309,7 @@ fn State.settings_of(s: State, section: Section) -> Option<Vec<Setting>> {
         _ => {
             let .Some(d) = s.draft else { return .None }
             .Some(match section {
+                .Automatic => s.automatic_settings(d)
                 .Analysis => s.analysis_settings(d)
                 .Runs => s.run_settings(d)
                 _ => s.source_settings(d)
@@ -323,10 +325,6 @@ priv fn State.preference_settings(s: State) -> Vec<Setting> {
             words: s.t("translation interface language"), control: .Menu(.Interface)
         }
         Setting { key: "appearance", title: s.t("Color scheme"), about: s.t("Whether vigia follows the system, or is always light or dark."), words: s.t("appearance theme mode"), control: .Menu(.Scheme) }
-        Setting {
-            key: "notifications", title: s.t("Notifications"), about: s.t("A macOS notification when a run finds something new while vigia is in the background.")
-            control: .Switch { on: s.prefs.notifications, does: .Notifications }
-        }
         Setting { key: "confirm-fixes", title: s.t("Ask before applying fixes"), about: s.t("Show the exact command and wait for confirmation."), control: .Switch { on: s.prefs.confirm_fixes, does: .ConfirmFixes } }
     ]
 }
@@ -390,16 +388,49 @@ priv fn State.model_words(s: State, d: vigia.Settings) -> str {
     }
 }
 
-priv fn State.run_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
+/// What vigia does without being asked, each with its switch, and when it does it next.
+priv fn State.automatic_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
+    let ai = if d.agent.enabled {
+        s.f("Up to {count} components with {name}, on your plan or your money. It looks for vulnerabilities first.", [("count", "${d.agent.max_per_run}"), ("name", d.agent.provider.name())])
+    } else { s.t("Turned off under AI analysis, so it does nothing here.") }
     [
+        Setting { key: "next-automatic", title: s.t("Next automatic run"), about: s.last_automatic(), words: s.t("schedule [search]"), control: .Words(s.next_automatic()) }
         Setting {
-            key: "schedule-enabled", title: s.t("Daily run"), about: s.t("A run missed while the Mac slept catches up when it wakes."), words: s.t("schedule [search]")
-            control: .Switch { on: d.schedule.enabled, does: .Edit(.ScheduleEnabled) }
+            key: "daily-vulnerabilities", title: s.t("Look for vulnerabilities"), about: s.t("What is installed, its updates and its known vulnerabilities. Asks the package managers, Homebrew and OSV.dev, without AI.")
+            words: s.t("daily run schedule"), control: .Switch { on: d.schedule.has(.Vulnerabilities), does: .Edit(.Daily(.Vulnerabilities)) }
         }
         Setting {
-            key: "schedule", title: s.t("Time"), about: s.t("When it starts, as HH:MM local time."), words: s.t("schedule hour daily")
+            key: "daily-checks", title: s.t("Check settings"), about: s.t("Telemetry, install scripts and updates, as your tools have them set. Only reads, without AI.")
+            words: s.t("daily run schedule"), control: .Switch { on: d.schedule.has(.Checks), does: .Edit(.Daily(.Checks)) }
+        }
+        Setting {
+            key: "daily-analysis", title: s.t("Analyze with AI"), about: ai, words: s.t("daily run schedule")
+            control: .Switch { on: d.schedule.has(.Analysis), does: .Edit(.Daily(.Analysis)) }
+        }
+        Setting {
+            key: "schedule", title: s.t("Time"), about: s.t("When it starts, as HH:MM local time. If the Mac was asleep, it starts when it wakes."), words: s.t("schedule hour daily")
             control: .Field { which: .Time, placeholder: "09:30", value: s.time_edit.clone(), w: 72.0 }
         }
+        Setting {
+            key: "notifications", title: s.t("Notifications"), about: s.t("A macOS notification when a run finds something new while vigia is in the background.")
+            control: .Switch { on: s.prefs.notifications, does: .Notifications }
+        }
+    ]
+}
+
+/// When the service does something by itself next, with the settings it has now.
+priv fn State.next_automatic(s: State) -> str {
+    let .Some(h) = s.health else { return s.t("None [run]") }
+    if h.next_scheduled is .Some(next) { s.local(next) } else { s.t("None [run]") }
+}
+
+priv fn State.last_automatic(s: State) -> str {
+    for r in s.runs { if r.trigger is .Schedule { return s.f("The last one was {when} · {status}", [("when", s.ago(r.started_at)), ("status", s.t(r.status.label()))]) } }
+    s.t("vigia only works when you ask it to.")
+}
+
+priv fn State.run_settings(s: State, d: vigia.Settings) -> Vec<Setting> {
+    [
         Setting {
             key: "max-per-run", title: s.t("Components per run"), about: s.t("The most urgent go first; the rest wait for the next run."), words: s.t("limit maximum cost")
             control: .Stepper { value: "${d.agent.max_per_run}", down: .Edit(.MaxPerRun(false)), up: .Edit(.MaxPerRun(true)) }

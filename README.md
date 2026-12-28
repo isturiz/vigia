@@ -37,8 +37,8 @@ scripts/install.sh            # ~/.local/bin/vigia
 scripts/install-desktop.sh    # ~/Applications/vigia.app
 
 vigia doctor                  # what it found: AI providers, package managers, service
-vigia service install         # runs in the background, with launchd
-vigia run                     # the first run; after that, one a day
+vigia service install         # answers in the background, with launchd
+vigia run                     # the first run
 ```
 
 `workspace.blood` pins the version of Blood, which offers to download it if you have another.
@@ -59,7 +59,7 @@ vigia fix builtin:gh-telemetry    # shows the command, asks, applies it, checks 
 vigia accept add brew:ffmpeg verdict --reason "only local media"
 vigia watch add neovim --regex 'NVIM v(\S+)' -- nvim --version
 vigia brief brew:ffmpeg | pbcopy  # the same as text, to ask any AI chat about it
-vigia settings                    # provider, model, language, schedule
+vigia settings                    # provider, model, language, what is automatic
 vigia --help                      # the rest
 ```
 
@@ -70,19 +70,27 @@ component.
 
 ## What it does by itself
 
-Nothing until you run `vigia service install`. From then on, a background service:
+Nothing, until you turn it on. The background service answers the command line and the app,
+and the app has a page, *Settings → Automatic*, with everything vigia can do without being
+asked, whether it is on, and when it does it next:
 
-- Does a run once a day, at 09:30, and when the Mac wakes if it was asleep then. If that time
-  has already passed when you install it, the first run starts within a minute. Each run uses
-  your AI provider.
-- Answers the command line and the app. Neither starts a run unless you ask.
+![The Automatic page, with made-up data](docs/automatic.png)
 
-It never hooks into your shell, upgrades anything or changes a setting. To have runs only
-when you ask for them:
+| Once a day | Setting | What it uses |
+|---|---|---|
+| Look for vulnerabilities | `schedule.vulnerabilities` | The package managers, Homebrew and OSV.dev |
+| Check settings | `schedule.checks` | Nothing but your Mac |
+| Analyze with AI | `schedule.analysis` | Your AI provider. It looks for vulnerabilities first |
 
 ```sh
-vigia settings set schedule.enabled false
+vigia settings                                # what is on
+vigia settings set schedule.vulnerabilities true
+vigia settings set schedule.time 08:00        # 09:30 by default
 ```
+
+What you turn on waits for its hour: it never starts at once. If the Mac was asleep, it
+starts when it wakes. vigia never hooks into your shell, upgrades anything or changes a
+setting by itself.
 
 ## How a run works
 

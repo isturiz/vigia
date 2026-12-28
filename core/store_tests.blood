@@ -98,14 +98,14 @@ test "the migration finds checks fixed before it" {
         assert fixed == ["by-problem $T1 true", "by-title $T1 true"]
         // It is on record the way the Rust version writes it, and not done again.
         store_migrate()?
-        assert sql.scalar<str>("SELECT group_concat(version || ' ' || description || ' ' || length(checksum)) FROM _sqlx_migrations WHERE success", [])? == "1 init 48,2 resolutions 48"
+        assert sql.scalar<str>("SELECT group_concat(version || ' ' || description || ' ' || length(checksum)) FROM _sqlx_migrations WHERE success", [])? == "1 init 48,2 resolutions 48,3 schedule 48"
     }
 }
 
 test "a database from another version is left alone" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         store_migrate()?
-        let _ = sql.exec("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (3, 'later', TRUE, x'00', 0)", [])?
+        let _ = sql.exec("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (4, 'later', TRUE, x'00', 0)", [])?
         let refusal = if (try store_migrate()) is .Err(StoreError { message }) { message.clone() } else { "" }
         assert refusal == "the database is from another version of vigia"
     }

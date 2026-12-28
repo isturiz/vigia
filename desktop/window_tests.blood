@@ -229,6 +229,25 @@ test "commands are not taken from what is being typed" {
     assert x.s.selected == before
 }
 
+/// What the draft has the daily run do.
+fn daily(s: State) -> Vec<vigia.RunTask> { (s.edited_settings() ?? vigia.Settings {}).daily_tasks() }
+
+test "what vigia does by itself is seen and changed in one place" {
+    let s = made("settings")
+    s.section = .Automatic
+    s.health = .Some(vigia.Health { version: "", pid: 1, active_run: .None, last_run: .None, next_scheduled: .None, pending_notice: false })
+    s.runs = []
+    let x = staged(move s)
+    assert x.texts().contains("None") && x.texts().contains("vigia only works when you ask it to.")
+    assert daily(x.s).is_empty() && !x.s.prefs.notifications
+    x.s.edit(.Daily(.Analysis))
+    assert daily(x.s) == [.Vulnerabilities, .Analysis] && x.s.section_edited(.Automatic) && !x.s.section_edited(.Runs)
+    x.s.edit(.Daily(.Vulnerabilities))
+    assert daily(x.s).is_empty() && !x.s.settings_dirty()
+    x.draw()
+    assert x.scene.rect_of(x.s.id_of(.Time)).is_some()
+}
+
 test "settings change where they are" {
     let x = stage("settings-runs")
     let was = if x.s.draft is .Some(d) { d.agent.max_per_run } else { 0 }
@@ -380,7 +399,7 @@ test "the app's preferences work without the service" {
     assert s.settings_error == .Some(NOT_RUNNING) && s.banner.is_none()
     let x = staged(move s)
     assert !x.has("settings-error")
-    let needing: [Section; 3] = [.Analysis, .Runs, .Sources]
+    let needing: [Section; 4] = [.Automatic, .Analysis, .Runs, .Sources]
     for section in needing { assert x.press("section:${section.title()}") && x.has("settings-error") }
     assert x.press("section:About") && !x.has("settings-error") && !x.has("save-settings")
 }
@@ -392,7 +411,7 @@ test "searching finds settings in every section" {
     assert x.has("model-setting") && !x.has("appearance")
     x.s.settings_search = "run"
     x.draw()
-    for key in ["schedule-enabled", "max-per-run", "notifications"] { assert x.has(key) }
+    for key in ["next-automatic", "daily-checks", "max-per-run", "notifications"] { assert x.has(key) }
     x.s.settings_search = "nothing like this"
     x.draw()
     assert x.texts().contains("No setting matches “nothing like this”.")

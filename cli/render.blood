@@ -98,12 +98,19 @@ priv fn check_line(c: vigia.CheckResult, s: Style) -> str {
     "  $marker ${c.check.headline(c.status)}  ${s.dim("(${c.observed})")}\n          ${s.dim("fix:")} $how"
 }
 
+/// What a run was for, when it was not to analyze. Older runs do not say, and all of them
+/// analyzed.
+priv fn partial(run: vigia.RunSummary) -> Option<str> {
+    if run.tasks.is_empty() || run.tasks.contains(.Analysis) { return .None }
+    .Some("only ${std.text.join(run.tasks.map { t => vigia.wire(t) }, " and ")}")
+}
+
 pub fn status(health: vigia.Health, r: vigia.FindingsResponse, all: bool, s: Style) -> str needs { std.sys.Clock } {
     let out = Out {}
     let assessed = r.findings.filter { f => f.assessment.is_some() }
     let header: Vec<str> = ["${r.findings.len()} components (${assessed.len()} assessed)"]
     if health.last_run is .Some(run) {
-        header.push("last run #${run.id} ${run.status.label()} ${ago(run.started_at)} (${run.analyzed} analyzed${when(run.failed > 0, ", ${run.failed} failed")})")
+        header.push("last run #${run.id} ${run.status.label()} ${ago(run.started_at)} (${partial(run) ?? "${run.analyzed} analyzed"}${when(run.failed > 0, ", ${run.failed} failed")})")
     }
     if health.active_run is .Some(id) { header.push("run #$id in progress") }
     else if health.next_scheduled is .Some(next) { header.push(if age(next) >= 0 { "scheduled run due now" } else { "next run ${local(next)}" }) }
@@ -293,8 +300,12 @@ pub fn settings(r: vigia.SettingsResponse, s: Style) -> str {
     out.line("  model        ${agent.model}, ${if agent.effort is .Some(effort) { "$effort effort" } else { "its default effort" }}")
     out.line("  language     ${vigia.language_native(agent.language)}")
     out.line("  per run      ${agent.max_per_run} components, ${agent.concurrency} at a time, ${agent.timeout_minutes} min timeout${when(!agent.enabled, " (agent disabled)")}")
-    out.line("  schedule     ${if r.settings.schedule.enabled { "daily at ${r.settings.schedule.time}" } else { "off" }}")
-    out.line("  ${s.dim("change the provider with `vigia settings use`, anything else with `vigia settings set <key> <value>` (`vigia settings keys` lists them), the desktop app or ${r.config_file}")}")
+    let daily = r.settings.daily_tasks()
+    out.line("\n${s.bold("Automatic")}")
+    out.line("  every day    ${if daily.is_empty() { "nothing: vigia only works when you ask it to" } else { "at ${r.settings.schedule.time}" }}")
+    for task in vigia.RUN_TASKS { out.line("  ${pad("schedule.${vigia.wire(task)}", 24)} ${if daily.contains(task) { s.green("on") } else { s.dim("off") }}") }
+    out.line("  ${s.dim("turn one on with `vigia settings set schedule.checks true`")}")
+    out.line("\n  ${s.dim("change the provider with `vigia settings use`, anything else with `vigia settings set <key> <value>` (`vigia settings keys` lists them), the desktop app or ${r.config_file}")}")
     out.text.clone()
 }
 
@@ -315,7 +326,8 @@ pub fn runs(all: Vec<vigia.RunSummary>, s: Style) -> str needs { std.sys.Clock }
             _ => s.yellow(padded)
         }
         let took = if run.finished_at is .Some(end) { "in ${duration((vigia.instant(end).ns - vigia.instant(run.started_at).ns) / 1_000_000_000)}" } else { "" }
-        out.line("#${pad("${run.id}", 5)} $state${pad(vigia.wire(run.trigger), 9)} ${local(run.started_at)}${s.dim(" ${pad(took, 10)}")} ${s.dim("${run.components} components · ${run.analyzed}/${run.planned} analyzed${when(run.failed > 0, " · ${run.failed} failed")}${used(run.usage)}")}")
+        let did = partial(run) ?? "${run.analyzed}/${run.planned} analyzed"
+        out.line("#${pad("${run.id}", 5)} $state${pad(vigia.wire(run.trigger), 9)} ${local(run.started_at)}${s.dim(" ${pad(took, 10)}")} ${s.dim("${run.components} components · $did${when(run.failed > 0, " · ${run.failed} failed")}${used(run.usage)}")}")
         for i in 0..std.num.min(run.errors.len(), 3) { out.line("       ${s.dim(run.errors[i])}") }
     }
     out.text.clone()

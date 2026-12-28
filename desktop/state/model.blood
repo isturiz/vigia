@@ -139,18 +139,19 @@ struct Accepting {
 
 /// A part of the settings, with a page of its own.
 @derive(Copy, Eq, Show)
-enum Section { Preferences, Shortcuts, Analysis, Runs, Sources, About }
+enum Section { Preferences, Shortcuts, Automatic, Analysis, Runs, Sources, About }
 
-/// As the side panel lists them: this app, the analysis, vigia itself.
-const SECTIONS: [Section; 6] = [.Preferences, .Shortcuts, .Analysis, .Runs, .Sources, .About]
+/// As the side panel lists them: this app, what the service does, vigia itself.
+const SECTIONS: [Section; 7] = [.Preferences, .Shortcuts, .Automatic, .Analysis, .Runs, .Sources, .About]
 
 /// Whether it starts a group in the side panel.
-fn Section.opens_group(s: Section) -> bool { s is .Analysis | .About }
+fn Section.opens_group(s: Section) -> bool { s is .Automatic | .About }
 
 fn Section.title(s: Section) -> str {
     match s {
         .Preferences => "Preferences"
         .Shortcuts => "Shortcuts"
+        .Automatic => "Automatic"
         .Analysis => "AI analysis"
         .Runs => "Runs"
         .Sources => "Sources"
@@ -162,8 +163,9 @@ fn Section.about(s: Section) -> str {
     match s {
         .Preferences => "How this app looks and behaves"
         .Shortcuts => "Everything the keyboard can do"
+        .Automatic => "What vigia does by itself, once a day. The service in the background does nothing else."
         .Analysis => "Who analyzes your software, and how"
-        .Runs => "When vigia analyzes, and how much at a time"
+        .Runs => "How much a run analyzes, and how fast"
         .Sources => "What vigia looks at on this Mac"
         .About => "This version and where it keeps things"
     }

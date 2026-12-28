@@ -61,10 +61,10 @@ priv fn typed(key: str, now: std.json.Value, text: str) -> std.json.Value fails 
 test "values take the type of what they replace" {
     let base = vigia.Settings {}
     assert set(base, "agent.language", "Brazilian Portuguese")?.agent.language == "Brazilian Portuguese" && set(base, "agent.max_per_run", "5")?.agent.max_per_run == 5
-    assert !set(base, "schedule.enabled", "off")?.schedule.enabled && set(base, "sources.app_dirs", "/A, ~/B,")?.sources.app_dirs == ["/A", "~/B"]
+    assert set(base, "schedule.checks", "on")?.schedule.checks && set(base, "sources.app_dirs", "/A, ~/B,")?.sources.app_dirs == ["/A", "~/B"]
     let high = set(base, "agent.effort", "high")?
     assert high.agent.effort == .Some("high") && set(high, "agent.effort", "")? == base && set(base, "checks.shell", "/bin/zsh")?.checks.shell == .Some("/bin/zsh")
-    for bad in [("agent", "x"), ("agent.colour", "x"), ("agent.language.code", "x"), ("agent.max_per_run", "many"), ("schedule.enabled", "maybe"), ("agent.provider", "nobody")] {
+    for bad in [("agent", "x"), ("agent.colour", "x"), ("agent.language.code", "x"), ("agent.max_per_run", "many"), ("schedule.checks", "maybe"), ("agent.provider", "nobody")] {
         assert (try set(base, bad.0, bad.1)).is_err()
     }
     let keys = flatten(base).map { p => p.0.clone() }

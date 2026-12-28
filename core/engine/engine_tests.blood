@@ -176,17 +176,79 @@ test "a tampered database cannot widen what a fix runs" {
     }
 }
 
-test "the scheduled run starts once a day" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, Runs.Live, ConfigFile.At("/c/config.toml"), Madrid } {
+/// Goes to a moment.
+priv fn at_time(text: str) needs { std.sim.ClockCtrl } { std.sim.ClockCtrl.set_wall_base(instant(text).ns - std.sim.ClockCtrl.peek_ns().to_i64()) }
+
+priv fn every_day(time: str, tasks: Vec<RunTask>) needs { ConfigFile } fails { ConfigError } {
+    let settings = Settings { schedule: ScheduleConfig { time: time.clone() } }
+    for task in tasks { settings.schedule.turn(task, true) }
+    let _ = ConfigFile.apply(.Settings(settings))?
+}
+
+test "nothing runs by itself until it is turned on, and then once a day at its hour" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, sql.sqlite.Memory, Runs.Live, ConfigFile.At("/c/config.toml"), Madrid } {
         store_migrate()?
-        assert next_scheduled().is_some()
-        let first = schedule_tick()?
-        if first is .Some(id) {
-            assert Runs.active() == .Some(id) && schedule_tick()? == .None
-            Runs.assign(.None)
-            assert schedule_tick()? == .None
+        at_time("2026-01-10T15:00:00Z")
+        assert next_scheduled() == .None && schedule_tick()? == .None && store_schedule()? == .None
+
+        // The hour of today is gone: it waits for tomorrow's instead of starting at once.
+        every_day("09:30", [.Checks])?
+        assert (next_scheduled() ?? "").starts_with("2026-01-11T08:30:00")
+        assert schedule_tick()? == .None && store_schedule()?.is_some()
+        at_time("2026-01-11T08:29:00Z")
+        assert schedule_tick()? == .None
+        // The Mac slept through it.
+        at_time("2026-01-11T12:00:00Z")
+        let id = schedule_tick()? ?? 0
+        assert id > 0 && Runs.active() == .Some(id) && schedule_tick()? == .None
+        let order = Runs.next(0) ?? RunOrder { summary: store_create_run(.Manual, "")?, config: Config {}, options: RunOptions {} }
+        assert order.summary.id == id && order.summary.trigger is .Schedule && order.summary.tasks == [.Checks]
+        Runs.assign(.None)
+        assert schedule_tick()? == .None && (next_scheduled() ?? "").starts_with("2026-01-12T08:30:00")
+
+        // Another hour, also gone today, and off and on again.
+        every_day("11:00", [.Checks])?
+        assert schedule_tick()? == .None && (next_scheduled() ?? "").starts_with("2026-01-12T10:00:00")
+        every_day("11:00", [])?
+        assert schedule_tick()? == .None && next_scheduled() == .None && store_schedule()? == .None
+        at_time("2026-01-13T12:00:00Z")
+        every_day("11:00", [.Vulnerabilities])?
+        assert schedule_tick()? == .None && (next_scheduled() ?? "").starts_with("2026-01-14T10:00:00")
+    }
+}
+
+/// Carries out a scheduled run with these tasks and answers it with what happened.
+priv fn scheduled_run(tasks: Vec<RunTask>, paths: Paths, tooling: Tooling) -> RunSummary needs { sql.Db, System, std.Log, Events, Runs, http.Client, Analyst, Halt, ConfigFile } fails { StoreError, ConfigError, RunError } {
+    let settings = ConfigFile.load()?.settings()
+    settings.schedule = ScheduleConfig {}
+    for task in tasks { settings.schedule.turn(task, true) }
+    let _ = ConfigFile.apply(.Settings(settings))?
+    let id = start_run(.Schedule, RunOptions {})?
+    if Runs.next(SECOND) is .Some(order) { execute(order, paths, tooling) }
+    store_run(id)? ?? store_create_run(.Manual, "")?
+}
+
+test "the daily run does what is on and nothing else" {
+    provide { std.sys.SystemEnv, System, std.Log.Null, sql.sqlite.Memory, http.Client.Stub(.empty()), Runs.Live, Events.Kept } {
+        let dir = std.test.TempDir.with_prefix("daily")?
+        defer dir.close()?
+        let (paths, tooling) = machine(dir.path(), ["watch-me", "fine"])?
+        no_vulnerabilities()
+        store_migrate()?
+        provide { ConfigFile.At(paths.config_file), Halt.WithRun, Analyst.Scripted } {
+            let checks = scheduled_run([.Checks], paths, tooling)?
+            assert checks.status is .Succeeded && checks.components == 0 && EventLog.seen() == ["started 0+0", "evaluating configuration checks", "finished succeeded"]
+
+            let looked = scheduled_run([.Vulnerabilities], paths, tooling)?
+            assert looked.tasks == [.Vulnerabilities] && looked.components == 2 && looked.planned == 0 && store_inventory()?.len() == 2
+            let events = EventLog.seen()
+            assert events.contains("started 0+2") && !events.contains("analyzing bun:fine") && events.filter { e => e.starts_with("evaluating") }.len() == 1
+
+            // Checks alone go by what was there the last time.
+            assert scheduled_run([.Checks], paths, tooling)?.components == 2
+
+            let analyzed = scheduled_run([.Analysis], paths, tooling)?
+            assert analyzed.tasks == [.Vulnerabilities, .Analysis] && analyzed.analyzed == 2
         }
-        let off = Settings { schedule: ScheduleConfig { enabled: false } }
-        assert ConfigFile.apply(.Settings(off))? && next_scheduled() == .None && schedule_tick()? == .None
     }
 }

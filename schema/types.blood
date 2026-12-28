@@ -364,6 +364,8 @@ pub struct RunSummary {
     pub failed: u64
     pub errors: Vec<str> = []
     pub usage: Usage = Usage { cost_usd: .None }
+    /// What it was for. Older runs do not say.
+    @std.Json(omit_empty: true) pub tasks: Vec<RunTask> = []
 }
 
 /// The assessment's author: `opus (high effort) via Claude Code`.

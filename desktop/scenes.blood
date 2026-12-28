@@ -2,11 +2,11 @@
 /// (`vigia-desktop --scene overview --out overview.png`).
 namespace vigia.desktop
 
-const SCENES: [str; 44] = [
+const SCENES: [str; 45] = [
     "overview", "overview-clear", "welcome", "attention", "watch", "components", "configuration", "watched", "accepting", "running", "resumed", "fix", "confirm-fix"
     "not-on-disk", "leftover-record", "runs", "ignore-check", "ignore-verdict", "ai-check", "static-only", "fixed", "fixed-component", "ignored", "ignored-verdict"
     "copied", "chat", "all-clear", "filtered", "context-menu", "shortcuts", "offline"
-    "settings", "settings-analysis", "settings-custom", "settings-anthropic", "settings-opencode", "settings-models", "settings-effort", "settings-runs", "settings-sources", "settings-shortcuts", "settings-about"
+    "settings", "settings-analysis", "settings-custom", "settings-anthropic", "settings-opencode", "settings-models", "settings-effort", "settings-automatic", "settings-runs", "settings-sources", "settings-shortcuts", "settings-about"
     "settings-search", "settings-offline"
 ]
 
@@ -196,6 +196,14 @@ priv fn State.arrange(mut s: State, name: str) {
         "settings-runs" => {
             s.section = .Runs
             for _ in 0..8 { s.edit(.MaxPerRun(true)) }
+        }
+        "settings-automatic" => {
+            s.section = .Automatic
+            if s.settings.clone() is .Some(saved) {
+                let settings = saved.settings.clone()
+                settings.schedule = vigia.ScheduleConfig { time: "08:00", vulnerabilities: true, checks: true }
+                s.load_settings(vigia.SettingsResponse { settings, ..saved })
+            }
         }
         "settings-sources" => s.section = .Sources
         "settings-shortcuts" => s.section = .Shortcuts

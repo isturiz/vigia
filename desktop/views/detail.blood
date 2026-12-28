@@ -498,6 +498,14 @@ priv fn live_part(s: State, mut v: ui.View<Msg>, run: RunView, w: f32) {
     }
 }
 
+priv fn State.task_name(s: State, task: vigia.RunTask) -> str {
+    match task {
+        .Vulnerabilities => s.t("Look for vulnerabilities")
+        .Checks => s.t("Check settings")
+        .Analysis => s.t("Analyze with AI")
+    }
+}
+
 priv fn run_page(s: State, mut v: ui.View<Msg>, r: vigia.RunSummary, w: f32) {
     let live: Option<RunView> = if s.run is .Some(run) { if run.id == r.id && run.planned > 0 { .Some(run.clone()) } else { .None } } else { .None }
     header(s, mut v, s.run_title(r.id), [s.run_pill(r.status)], "", w)
@@ -506,6 +514,8 @@ priv fn run_page(s: State, mut v: ui.View<Msg>, r: vigia.RunSummary, w: f32) {
         (s.t("Started"), "${s.local(r.started_at)}, ${s.ago(r.started_at)}")
         (s.t("Started by"), s.t(if r.trigger is .Manual { "You" } else { "The daily schedule" }))
     ]
+    // Older runs do not say.
+    if !r.tasks.is_empty() { facts.push((s.t("What it did"), std.text.join(r.tasks.map { task => s.task_name(task) }, ", "))) }
     if r.finished_at is .Some(end) { facts.push((s.t("Took"), s.took(r.started_at, end))) }
     // The history learns the figures of a run when it ends.
     if live.is_none() {

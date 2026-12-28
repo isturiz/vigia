@@ -9,8 +9,9 @@ pub struct ServerOptions {
     /// How long to wait before the first look at the schedule: the machine needs a moment
     /// after login or wake.
     pub first_tick: u64 = 30_000_000_000
-    /// How often the scheduler checks whether a run is due.
-    pub tick: u64 = 600_000_000_000
+    /// How often the scheduler checks whether a run is due: it starts at the minute the user
+    /// was told, more or less.
+    pub tick: u64 = 60_000_000_000
 }
 
 /// Why the server does not start, ready to show.

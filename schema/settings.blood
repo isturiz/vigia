@@ -55,12 +55,43 @@ pub fn AgentConfig.use_provider(mut c: AgentConfig, provider: Provider, model: O
     c.effort = .None
 }
 
+/// What vigia does by itself, once a day. Nothing, until the user turns something on.
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields: true)
 pub struct ScheduleConfig {
-    pub enabled: bool = true
     /// Local time of the daily run, `HH:MM`.
     pub time: str = "09:30"
+    /// Look for vulnerabilities and updates of what is installed.
+    pub vulnerabilities: bool = false
+    /// Read the settings of the installed tools again.
+    pub checks: bool = false
+    /// Analyze with the AI what is due.
+    pub analysis: bool = false
+}
+
+/// Whether a task is on. An analysis needs to know what is installed and what is known
+/// against it, so looking for that comes with it.
+pub fn ScheduleConfig.has(s: ScheduleConfig, task: RunTask) -> bool {
+    match task {
+        .Vulnerabilities => s.vulnerabilities || s.analysis
+        .Checks => s.checks
+        .Analysis => s.analysis
+    }
+}
+
+/// Turns a task on, with what it needs, or off, with what needs it.
+pub fn ScheduleConfig.turn(mut s: ScheduleConfig, task: RunTask, on: bool) {
+    match task {
+        .Vulnerabilities => {
+            s.vulnerabilities = on
+            if !on { s.analysis = false }
+        }
+        .Checks => s.checks = on
+        .Analysis => {
+            s.analysis = on
+            if on { s.vulnerabilities = true }
+        }
+    }
 }
 
 /// The hour and the minute of the daily run, or `None` when `time` is not `HH:MM`.
@@ -106,6 +137,24 @@ pub struct Settings {
     pub sources: SourcesConfig = SourcesConfig {}
     pub checks: ChecksConfig = ChecksConfig {}
 }
+
+/// One of the things a run does.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RunTask { Vulnerabilities, Checks, Analysis }
+
+/// All of them, in the order they are done and told.
+pub const RUN_TASKS: [RunTask; 3] = [.Vulnerabilities, .Checks, .Analysis]
+
+/// What the daily run does with these settings; when it is nothing, there is none.
+pub fn Settings.daily_tasks(s: Settings) -> Vec<RunTask> {
+    let tasks: Vec<RunTask> = []
+    for task in RUN_TASKS { if s.schedule.has(task) && (s.agent.enabled || !(task is .Analysis)) { tasks.push(task) } }
+    tasks
+}
+
+/// What a run does when the user asks for it.
+pub fn Settings.run_tasks(s: Settings) -> Vec<RunTask> { if s.agent.enabled { [.Vulnerabilities, .Checks, .Analysis] } else { [.Vulnerabilities, .Checks] } }
 
 /// Component the user asked vigia to track by hand.
 @derive(Eq, Show, std.Json)

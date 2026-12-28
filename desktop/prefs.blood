@@ -26,7 +26,7 @@ struct Prefs {
     @std.Json(omit_empty: true) language: Option<str> = .None
     /// Post a macOS notification when a run finds something new while the app is in the
     /// background.
-    notifications: bool = true
+    notifications: bool = false
     /// Ask before running a fix.
     confirm_fixes: bool = true
 }

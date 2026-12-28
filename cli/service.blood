@@ -47,7 +47,7 @@ priv fn launch_agent(paths: vigia.Paths, program: str, variables: Vec<(str, str)
 
 priv fn service_install(paths: vigia.Paths, client: vigia.Client) needs { std.sys.Host, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
     prepare(paths)?
-    let _ = try { read_config(paths)? } catch { Failed { why } => fail failed("fix the configuration before installing the service: $why") }
+    let config = try { read_config(paths)? } catch { Failed { why } => fail failed("fix the configuration before installing the service: $why") }
     // Another vigia would use the same socket and database: both at once would fight for them.
     if (try client.health()) is .Ok(health) {
         let ours = launchctl(["print", "${domain()?}/$LABEL"])?
@@ -88,6 +88,7 @@ priv fn service_install(paths: vigia.Paths, client: vigia.Client) needs { std.sy
     for _ in 0..40 {
         if (try client.health()) is .Ok(health) {
             say_line("vigia ${health.version} running (pid ${health.pid}) as $LABEL.\nPlist: $file\nLogs:  ${paths.server_log()}")?
+            if config.settings().daily_tasks().is_empty() { say_line("It does nothing by itself. To have something done every day, see `vigia settings` or Automatic, in the settings of the app.")? }
             return
         }
         wait(250)

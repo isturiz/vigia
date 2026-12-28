@@ -23,7 +23,7 @@ struct Migration {
     up: str
 }
 
-const MIGRATIONS: [Migration; 2] = [
+const MIGRATIONS: [Migration; 3] = [
     Migration {
         version: 1, name: "init",
         checksum: "ee13f1c9613beb24f86f8a76b43f8bf9e802cf5894bc23ef65a869a0a4311a021b225437ba48b3810b3e40eb082f43fc",
@@ -79,6 +79,13 @@ const MIGRATIONS: [Migration; 2] = [
         ALTER TABLE check_results ADD COLUMN resolved_at TEXT;
         ALTER TABLE check_results ADD COLUMN resolved_by TEXT;
         """,
+    },
+    // The hour of the daily run and since when it has it: one row, or none while it is off.
+    // The Rust version stops here. Its checksums are of its files; this one, of the statement.
+    Migration {
+        version: 3, name: "schedule",
+        checksum: "c5325617e35ea3b865fd5e62ce1d03713eff13441c54529237fb186ba685c2e65c0ae0952b048705d225d609f094ed21",
+        up: "CREATE TABLE schedule (time TEXT NOT NULL, since TEXT NOT NULL)",
     },
 ]
 
@@ -263,6 +270,28 @@ pub fn store_last_run(trigger: Option<RunTrigger>) -> Option<RunSummary> needs {
         payloads<RunSummary>("SELECT data FROM runs WHERE trigger = ?1 ORDER BY id DESC LIMIT 1", [sql.text(wire(t))])?
     } else { store_runs(1)? }
     runs.get_cloned(0)
+}
+
+/// The hour of the daily run and since when it has it.
+@derive(Eq, Show, sql.Row)
+pub struct Scheduled {
+    pub time: str
+    pub since: str
+}
+
+/// What was last kept with [[vigia.store_set_schedule]].
+pub fn store_schedule() -> Option<Scheduled> needs { sql.Db } fails { StoreError } {
+    let rows = try { sql.query_as<Scheduled>("SELECT time, since FROM schedule", [])? } catch { e => fail db_error(e) }
+    rows.get_cloned(0)
+}
+
+pub fn store_set_schedule(scheduled: Option<Scheduled>) needs { sql.Db } fails { StoreError } {
+    try {
+        sql.tx_write({ mut tx =>
+            let _ = tx.exec(sql"DELETE FROM schedule")?
+            if scheduled is .Some(s) { let _ = tx.exec(sql"INSERT INTO schedule (time, since) VALUES (${s.time}, ${s.since})")? }
+        })?
+    } catch { e => fail db_error(e) }
 }
 
 /// Replaces the current inventory: present items are upserted, missing ones are marked

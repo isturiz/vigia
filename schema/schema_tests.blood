@@ -165,3 +165,18 @@ test "an ignored verdict comes back when something changes" {
     a.version = "9.2"
     assert !entry.covers(a, open)
 }
+
+test "nothing is daily until it is turned on" {
+    let s = Settings {}
+    assert s.daily_tasks().is_empty() && s.run_tasks() == [.Vulnerabilities, .Checks, .Analysis]
+    // An analysis brings what it needs, and goes away with it.
+    s.schedule.turn(.Analysis, true)
+    assert s.daily_tasks() == [.Vulnerabilities, .Analysis]
+    s.schedule.turn(.Vulnerabilities, false)
+    assert s.daily_tasks().is_empty()
+    // Written by hand.
+    s.schedule = ScheduleConfig { analysis: true }
+    assert s.schedule.has(.Vulnerabilities) && s.daily_tasks() == [.Vulnerabilities, .Analysis]
+    s.agent.enabled = false
+    assert s.run_tasks() == [.Vulnerabilities, .Checks]
+}

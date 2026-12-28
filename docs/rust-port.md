@@ -32,9 +32,13 @@ A program broken on purpose showed what a trap costs: one in an analysis fails t
 component, one in a run fails that run, and the service goes on. Killing the service leaves
 nothing working behind it.
 
-On five invented machines both servers agree byte for byte, but for that wording. The
-database is the same file for both: each one opens what the other left, and brings an older
+On five invented machines both servers agreed byte for byte, but for that wording. The
+database was the same file for both: each one opened what the other left, and brought an older
 one up to date.
+
+That was before the daily run became three tasks, all of them off until they are turned on.
+Since then this version keeps one more table and other keys under `[schedule]`, and the Rust
+one does not open its database.
 
 Real analyses were done with Claude Code, Anthropic's API and OpenCode, and one with OpenCode was
 canceled as its process started: it left nothing running.
