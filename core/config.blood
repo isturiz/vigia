@@ -72,8 +72,10 @@ pub fn validate_settings(settings: Settings) fails { ConfigError } {
     if agent.max_per_run > 200 { fail invalid("agent.max_per_run must be at most 200") }
     if agent.timeout_minutes == 0 || agent.timeout_minutes > 120 { fail invalid("agent.timeout_minutes must be between 1 and 120") }
     if !is_token(agent.model) || has_space(agent.model) { fail invalid("agent.model must be a model alias or ID without spaces") }
+    if agent.quick_model is .Some(model) { if !is_token(model) || has_space(model) { fail invalid("agent.quick_model must be a model alias or ID without spaces") } }
     if agent.provider is .Some(provider) {
         if provider.expected_model(agent.model) is .Some(expected) { fail invalid("agent.model \"${agent.model}\" must be $expected") }
+        if agent.quick_model is .Some(model) { if provider.expected_model(model) is .Some(expected) { fail invalid("agent.quick_model \"$model\" must be $expected") } }
     }
     if agent.effort is .Some(effort) {
         if !is_token(effort) || has_space(effort) { fail invalid("agent.effort must be one of the model's effort levels, e.g. high") }

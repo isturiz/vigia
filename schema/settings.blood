@@ -39,6 +39,11 @@ pub struct AgentConfig {
     pub model: str = "opus"
     /// One of the levels the model accepts, or the model's own default.
     pub effort: Option<str> = .None
+    /// When a verdict only expired, ask first whether there is news instead of analyzing all
+    /// over again.
+    pub quick_recheck: bool = true
+    /// Model for that, as `model`. The same one unless the user chooses another.
+    pub quick_model: Option<str> = .None
     /// Language of the analysis text: a code from `LANGUAGES` or a language name.
     pub language: str = "en"
     /// Components analyzed per run; the rest wait for later runs.
@@ -52,11 +57,12 @@ pub struct AgentConfig {
 pub fn AgentConfig.analyzes(c: AgentConfig) -> bool { c.enabled && c.provider.is_some() }
 
 /// Switches to `provider` with `model`, or its default one. The effort belongs to the
-/// model, so it goes back to the model's default.
+/// model, so it goes back to the model's default, and the model of the rechecks to none.
 pub fn AgentConfig.use_provider(mut c: AgentConfig, provider: Provider, model: Option<str>) {
     c.provider = .Some(provider)
     c.model = model.clone() ?? provider.default_model() ?? ""
     c.effort = .None
+    c.quick_model = .None
 }
 
 /// What vigia does by itself, once a day. Nothing, until the user turns something on.

@@ -133,3 +133,39 @@ test "each component gets the work it needs" {
     outdated.vulnerabilities = [sample_vuln("CVE-1", .High)]
     assert tasks_for(outdated) == [Task.TriageVulns, .AssessUpgrade, .ConfigAudit]
 }
+
+/// Whether an item with this last verdict is due (nothing when it is not) and may be rechecked.
+priv fn quick(item: InventoryItem, last: Assessment, options: PlanOptions) -> str {
+    let latest: Map<str, Assessment> = Map.new()
+    latest.insert(item.key.clone(), last.clone())
+    std.text.join(plan([item.clone()], latest, [], options, instant(NOW)).jobs.map { j => "${j.quick}" }, " ")
+}
+
+test "only a verdict that expired is rechecked, and not for ever" {
+    let item = sample_item("brew:zstd", "1.6.0")
+    let job = sample_job("brew:zstd", "1.6.0")
+    let options = PlanOptions { max: 9, quick: true }
+    let last = sample_assessment(job, .Watch, "2026-12-20T10:00:00Z")
+    assert quick(item, last, options) == "true"
+    // It is not due yet, or the user does not want it, or asks for all of it.
+    assert quick(item, sample_assessment(job, .Watch, "2026-12-22T10:00:00Z"), options) == ""
+    assert quick(item, last, PlanOptions { max: 9 }) == "false" && quick(item, last, PlanOptions { max: 9, quick: true, force: true }) == "false"
+    // Something else changed too.
+    let upgraded = sample_item("brew:zstd", "1.6.1")
+    let newer = item.clone()
+    newer.component.latest_version = .Some("1.7.0")
+    let vulnerable = item.clone()
+    vulnerable.vulnerabilities = [sample_vuln("CVE-1", .Low)]
+    for changed in [upgraded, newer, vulnerable] { assert quick(changed, last, options) == "false" }
+    assert quick(item, last, PlanOptions { max: 9, quick: true, language: "es" }) == "false"
+    let older_prompt = last.clone()
+    older_prompt.fingerprint = "another"
+    assert quick(item, older_prompt, options) == "false"
+    assert !plan([item.clone()], Map.new(), [], options, instant(NOW)).jobs[0].quick
+    // Three in a row, or thirty days since the analysis itself.
+    for row in [(1u64, "2026-12-18T10:00:00Z", "true"), (2, "2026-11-23T10:00:01Z", "true"), (3, "2026-12-18T10:00:00Z", "false"), (1, "2026-11-23T10:00:00Z", "false"), (1, "what?", "false")] {
+        let confirmed = last.clone()
+        confirmed.recheck = .Some(Recheck { analyzed_at: row.1.clone(), times: row.0, provider: .None, model: "m", effort: .None, usage: .None, sources: [] })
+        assert quick(item, confirmed, options) == row.2
+    }
+}

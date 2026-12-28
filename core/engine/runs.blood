@@ -10,7 +10,7 @@ enum Broken {
 }
 
 priv fn plan_options(config: Config, options: RunOptions) -> PlanOptions {
-    PlanOptions { only: options.only.clone(), force: options.force, max: options.max ?? config.agent.max_per_run, language: config.agent.language.clone() }
+    PlanOptions { only: options.only.clone(), force: options.force, max: options.max ?? config.agent.max_per_run, language: config.agent.language.clone(), quick: config.agent.quick_recheck }
 }
 
 /// What a run would analyze, without analyzing or storing anything.
@@ -19,7 +19,7 @@ pub fn dry_run(options: RunOptions, tooling: Tooling) -> RunResponse needs { sql
     let known = store_inventory()?
     let (items, _) = provide { Events.Nobody } { try { collect_items(config, tooling, known, .None)? } catch { _ => fail RunError.Provider("cancelled") } }
     let p = plan(items, store_latest_assessments()?, config.accept, plan_options(config, options), std.sys.Clock.wall())
-    let jobs = p.jobs.map { j => PlannedJob { key: j.item.key.clone(), version: j.item.component.version.clone(), tasks: j.tasks.clone(), reason: j.reason.clone() } }
+    let jobs = p.jobs.map { j => PlannedJob { key: j.item.key.clone(), version: j.item.component.version.clone(), tasks: j.tasks.clone(), reason: j.reason.clone(), quick: j.quick } }
     RunResponse { run_id: .None, plan: jobs, deferred: p.deferred }
 }
 
@@ -246,7 +246,7 @@ priv fn carry_out(mut summary: RunSummary, order: RunOrder, paths: Paths, toolin
 /// An analysis that ended, one way or the other.
 struct Done {
     job: Job
-    result: Result<Analysis, Failure>
+    result: Result<Outcome, Failure>
 }
 
 /// Analyzes the jobs, at most `concurrency` at a time and started in priority order, and
@@ -261,6 +261,7 @@ priv fn analyze_all(jobs: Vec<Job>, config: Config, mut summary: RunSummary, mut
     if jobs.is_empty() { return }
     let run_id = summary.id
     let workers = std.num.min(std.num.max(config.agent.concurrency, 1), jobs.len())
+    let quick = recheck_config(jobs, config.agent)
     let results: std.sync.Channel<Done> = std.sync.Channel.new<Done>(0)
     defer std.sync.Channel.release<Done>(move results)
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
@@ -270,7 +271,7 @@ priv fn analyze_all(jobs: Vec<Job>, config: Config, mut summary: RunSummary, mut
     scope {
         let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..workers {
-            let task: std.tasks.Task<(), std.tasks.NoError> = fork { analysis_worker(jobs, next, results, config.agent, run_id, stop) }
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { analysis_worker(jobs, next, results, config.agent, quick, run_id, stop) }
             running.push_linear(move task)
         }
         let left = jobs.len()
@@ -324,13 +325,13 @@ priv fn settle(done: Done, config: Config, mut doubts: Vec<Done>, mut summary: R
 }
 
 /// Takes jobs in order until there are none left.
-priv fn analysis_worker(jobs: Vec<Job>, next: std.sync.Atomic<u64>, results: std.sync.Channel<Done>, config: AgentConfig, run_id: i64, stop: std.sync.Atomic<bool>) needs { std.tasks.Tasks, Events, Analyst, Halt } {
+priv fn analysis_worker(jobs: Vec<Job>, next: std.sync.Atomic<u64>, results: std.sync.Channel<Done>, config: AgentConfig, quick: AgentConfig, run_id: i64, stop: std.sync.Atomic<bool>) needs { std.tasks.Tasks, Events, Analyst, Halt, std.Log } {
     loop {
         let at = next.fetch_add(1, .AcqRel)
         if at >= jobs.len() || Halt.requested() || stop.load(.Acquire) { return }
         let job = jobs[at]
         Events.emit(.ComponentStarted { run_id, key: job.item.key.clone(), version: job.item.component.version.clone() })
-        let result = try Analyst.analyze(job, config)
+        let result = try do_job(job, config, quick)
         let _ = results.send(Done { job: job.clone(), result })
     }
 }
@@ -342,7 +343,13 @@ priv fn record(done: Done, config: Config, mut summary: RunSummary, mut tally: T
     let settings = config.agent
     let usage: Option<Usage> = .None
     let outcome: Result<Assessment, AnalyzeError> = match done.result {
-        .Ok(analysis) => {
+        // The same analysis, good for a while longer.
+        .Ok(.Confirmed(recheck)) => {
+            usage = recheck.usage.clone()
+            let last = done.job.previous ?? fail StoreError { message: "$key was confirmed without a verdict" }
+            .Ok(Assessment { assessed_at: now_text(), recheck: .Some(recheck.clone()), ..last.clone() })
+        }
+        .Ok(.Analyzed(analysis)) => {
             usage = analysis.usage.clone()
             match (try into_assessment(analysis.output, done.job, quoted(analysis.model ?? settings.model), now_text())) {
                 .Ok(pair) => {
@@ -363,8 +370,9 @@ priv fn record(done: Done, config: Config, mut summary: RunSummary, mut tally: T
         .Ok(a) => {
             store_insert_assessment(run_id, a)?
             summary.analyzed += 1
+            if a.recheck.is_some() { summary.confirmed += 1 }
             if verdict_notice(done.job, a, config.accept) is .Some(item) { tally.notice.push(item.clone()) }
-            Events.emit(.ComponentAnalyzed { run_id, key, verdict: a.verdict, summary: a.summary.clone(), usage })
+            Events.emit(.ComponentAnalyzed { run_id, key, verdict: a.verdict, summary: a.summary.clone(), usage, confirmed: a.recheck.is_some() })
         }
         .Err(error) => {
             let problem = Problem { subject: key.clone(), kind: error.kind, provider: settings.provider, detail: clip_line(error.detail, MAX_TEXT) }

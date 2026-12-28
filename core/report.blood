@@ -78,9 +78,10 @@ priv fn Page.attention(mut p: Page, findings: Vec<Finding>) {
             for fix in u.security_fixes { p.line("  - security: ${inline(fix)}") }
             for r in u.regressions { p.line("  - regression: ${inline(r.description)} ${links([r.source.clone()])}") }
         }
-        if !a.sources.is_empty() { p.line("- Sources: ${links(a.sources)}") }
+        if !a.all_sources().is_empty() { p.line("- Sources: ${links(a.all_sources())}") }
         let used = if a.usage is .Some(u) { ", ${u.brief()}" } else { "" }
-        p.line("- Assessed ${moment(a.assessed_at)} with ${a.made_with()}$used${if f.stale { " (due again)" } else { "" }}\n")
+        let confirmed = if a.recheck is .Some(r) { "; confirmed unchanged ${moment(a.assessed_at)} with ${r.made_with()}" } else { "" }
+        p.line("- Assessed ${moment(a.analyzed_at())} with ${a.made_with()}$used$confirmed${if f.stale { " (due again)" } else { "" }}\n")
     }
 }
 

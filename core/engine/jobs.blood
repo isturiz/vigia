@@ -1,0 +1,61 @@
+/// What a job that is due gets: an analysis, or a quick recheck when its verdict only expired.
+namespace vigia
+
+/// What came out of a job.
+enum Outcome {
+    Analyzed(Analysis)
+    /// There is nothing new, so what was known stands.
+    Confirmed(Recheck)
+}
+
+/// The settings of the rechecks of a run. What models there are is asked once, and only when
+/// there is something to recheck.
+priv fn recheck_config(jobs: Vec<Job>, config: AgentConfig) -> AgentConfig needs { Analyst, std.Log } {
+    let .Some(provider) = config.provider else { return config.clone() }
+    if jobs.find_index({ j => j.quick }).is_none() { return config.clone() }
+    let models: Vec<ModelInfo> = match (try Analyst.models(provider, config, false)) {
+        .Ok(listed) => listed.clone()
+        .Err(e) => {
+            std.Log.info("rechecks use the effort of the model: ${e.message()}")
+            []
+        }
+    }
+    config_for_rechecks(config, models)
+}
+
+/// Does a job. `quick` has the settings of the rechecks.
+fn do_job(job: Job, config: AgentConfig, quick: AgentConfig) -> Outcome needs { Analyst, Halt, std.Log } fails { Failure } {
+    let spent = Usage {}
+    if job.quick && job.previous is .Some(last) {
+        match (try Analyst.recheck(job, quick)) {
+            .Ok(checkup) => match (try checkup.news.nothing_new(job.item.key)) {
+                .Ok(sources) => return .Confirmed(Recheck {
+                    analyzed_at: last.analyzed_at(), times: if last.recheck is .Some(before) { before.times + 1 } else { 1 }, provider: quick.provider,
+                    model: quoted(checkup.model ?? quick.model), effort: quick.effort.clone(), usage: checkup.usage.clone(), sources: sources.clone(),
+                })
+                .Err(why) => {
+                    std.Log.info("${job.item.key}: analyzing it all: ${why.why}")
+                    if checkup.usage is .Some(used) { spent.add(used) }
+                }
+            }
+            .Err(failure) => {
+                // The analysis would find the same, unless it goes to another model.
+                if Halt.requested() || failure.error.kind.is_shared() && quick.model == config.model { fail failure.clone() }
+                std.Log.info("${job.item.key}: analyzing it all: the recheck failed: ${quoted(failure.error.message())}")
+                if failure.usage is .Some(used) { spent.add(used) }
+            }
+        }
+    }
+    match (try Analyst.analyze(job, config)) {
+        .Ok(analysis) => .Analyzed(Analysis { usage: with_spent(analysis.usage, spent), ..analysis.clone() })
+        .Err(failure) => fail Failure { error: failure.error.clone(), usage: with_spent(failure.usage, spent) }
+    }
+}
+
+/// What something used, with what led to it.
+priv fn with_spent(usage: Option<Usage>, spent: Usage) -> Option<Usage> {
+    if spent.is_empty() { return usage.clone() }
+    let all = spent.clone()
+    if usage is .Some(used) { all.add(used) }
+    .Some(all)
+}

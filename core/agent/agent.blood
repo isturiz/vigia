@@ -67,6 +67,9 @@ pub struct Failure {
 /// every call so config edits apply without a restart.
 pub shareable service Analyst {
     fn analyze(job: Job, config: AgentConfig) -> Analysis fails { Failure }
+    /// Asks whether something happened since the last verdict of the job, with the settings
+    /// of [[vigia.config_for_rechecks]].
+    fn recheck(job: Job, config: AgentConfig) -> Checkup fails { Failure }
     /// Whether each provider can run analyses here.
     fn providers(config: AgentConfig) -> Vec<ProviderStatus>
     /// The models a provider offers right now. `refresh` asks it again instead of answering
@@ -122,28 +125,37 @@ struct AgentInput {
     previous_assessment: Option<PreviousAssessment>
 }
 
-/// The part of the prompt that changes with the job; `language` is a code or a name.
-pub fn agent_input(job: Job, language: str) -> str needs { std.sys.Clock } {
-    let c = job.item.component
+/// The component as the agent sees it.
+fn agent_component(c: Component) -> AgentComponent {
     let shared: Map<str, str> = Map.new()
     c.attributes.for_each { name, value => for known in SHARED_ATTRIBUTES { if name == known { shared.insert(name.clone(), value.clone()) } } }
-    let now = std.sys.Clock.wall()
+    AgentComponent {
+        source: c.source.clone(), name: c.name.clone(), ecosystem: c.ecosystem, version: c.version.clone(), latest_version: c.latest_version.clone(),
+        description: c.description.clone(), homepage: c.homepage.clone(), repository: c.repository.clone(), requested: c.requested, attributes: shared,
+    }
+}
+
+/// The date of a moment here.
+priv fn local_date(at: std.time.Timestamp) -> str needs { std.sys.Clock } { std.time.format_date((std.time.local(at) ?? std.time.utc(at)).date) }
+fn today() -> str needs { std.sys.Clock } { local_date(std.sys.Clock.wall()) }
+/// The date of a stored timestamp.
+fn date_of(at: str) -> str needs { std.sys.Clock } { local_date(instant(at)) }
+
+/// A document as the prompts announce it. Descriptions and summaries come from others: they
+/// cannot close the element they are in.
+fn as_input(document: str) -> str { "<input>\n${plain_json(document).replace("<", "\\u003c")}\n</input>\n" }
+
+/// The part of the prompt that changes with the job; `language` is a code or a name.
+pub fn agent_input(job: Job, language: str) -> str needs { std.sys.Clock } {
     let previous: Option<PreviousAssessment> = .None
     if job.previous is .Some(a) {
         previous = .Some(PreviousAssessment { version: a.version.clone(), verdict: a.verdict, summary: a.summary.clone(), assessed_at: a.assessed_at.clone() })
     }
     let input = AgentInput {
-        today: std.time.format_date((std.time.local(now) ?? std.time.utc(now)).date),
-        language: language_name(language),
-        component_key: job.item.key.clone(),
-        component: AgentComponent {
-            source: c.source.clone(), name: c.name.clone(), ecosystem: c.ecosystem, version: c.version.clone(), latest_version: c.latest_version.clone(),
-            description: c.description.clone(), homepage: c.homepage.clone(), repository: c.repository.clone(), requested: c.requested, attributes: shared,
-        },
+        today: today(), language: language_name(language), component_key: job.item.key.clone(), component: agent_component(job.item.component),
         coverage: job.item.coverage, tasks: job.tasks.clone(), known_vulnerabilities: job.item.vulnerabilities.clone(), previous_assessment: previous,
     }
-    // Descriptions and summaries come from others: they cannot close the element they are in.
-    "<input>\n${plain_json(std.json.encode_pretty(input)).replace("<", "\\u003c")}\n</input>\n"
+    as_input(std.json.encode_pretty(input))
 }
 
 /// Leaves ready the directory a provider's program runs in: ours, closed to everybody else and

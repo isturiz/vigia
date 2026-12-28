@@ -42,5 +42,5 @@ pub fn analysis_question(job: Job, language: str) -> Question needs { std.sys.Cl
     Question { subject: job.item.key.clone(), name: "assessment", instructions: PROMPT.clone(), input: agent_input(job, language), schema: OUTPUT_SCHEMA.clone() }
 }
 
-/// What the providers have in common with [[vigia.Reply]] and crosses between processes.
 pub fn Reply.analysis(move r: Reply<AgentOutput>) -> Analysis { Analysis { output: r.answer.clone(), model: r.model.clone(), usage: r.usage.clone() } }
+pub fn Reply.checkup(move r: Reply<News>) -> Checkup { Checkup { news: r.answer.clone(), model: r.model.clone(), usage: r.usage.clone() } }

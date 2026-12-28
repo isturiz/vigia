@@ -27,6 +27,7 @@ const GRACE_SECONDS: u64 = 60
 enum Order {
     Run { order: RunOrder }
     Analyze { job: Job, config: AgentConfig }
+    Recheck { job: Job, config: AgentConfig }
 }
 
 /// What it tells.
@@ -37,6 +38,7 @@ enum Told {
     /// Something to clean up once it is gone.
     Later { command: Exec, seconds: u64 }
     Analyzed { analysis: Analysis }
+    Rechecked { checkup: Checkup }
     Failed { failure: Failure }
     /// There is nothing more to do. It ends once its input closes.
     Done
@@ -108,24 +110,38 @@ priv fn cut_short(e: Ended) -> str {
     "internal error: it stopped halfway ($how); the log of the service says where"
 }
 
+const OTHER_ANSWER: str = "internal error: another process answered something else"
+
+/// Has something asked to the AI by a process of its own, and answers what it told at the end.
+priv fn asked_apart(program: str, order: Order, minutes: u64) -> Told needs { System, Halt, std.Log, Cleanup, Runs } fails { Failure } {
+    let answer: Option<Told> = .None
+    let ended = try set_apart(program, order, minutes * 60 + GRACE_SECONDS, { told =>
+        match told {
+            .Analyzed(_) | .Rechecked(_) | .Failed(_) => answer = .Some(told.clone())
+            .Later { command, seconds } => Cleanup.later(command, seconds)
+            .Happened(_) | .Done => {}
+        }
+    })
+    if answer is .Some(told) {
+        if told is .Failed { failure } { fail failure.clone() }
+        return told.clone()
+    }
+    fail Failure { error: match ended {
+        .Ok(e) => AnalyzeError.of(.Other, cut_short(e))
+        .Err(e) => AnalyzeError.of_exec(e)
+    } }
+}
+
 /// Has each analysis done by a process of its own. Everything else is up to the analyst
 /// around it.
 pub layer Analyst.Apart(program: str): Analyst needs { Analyst, System, Halt, std.Log, Cleanup, Runs } {
     fn analyze(job: Job, config: AgentConfig) -> Analysis fails { Failure } {
-        let answer: Option<Result<Analysis, Failure>> = .None
-        let ended = try set_apart(program, .Analyze { job: job.clone(), config: config.clone() }, config.timeout_minutes * 60 + GRACE_SECONDS, { told =>
-            match told {
-                .Analyzed(analysis) => answer = .Some(.Ok(analysis.clone()))
-                .Failed(failure) => answer = .Some(.Err(failure.clone()))
-                .Later { command, seconds } => Cleanup.later(command, seconds)
-                .Happened(_) | .Done => {}
-            }
-        })
-        if answer is .Some(result) { return result.clone()? }
-        fail Failure { error: match ended {
-            .Ok(e) => AnalyzeError.of(.Other, cut_short(e))
-            .Err(e) => AnalyzeError.of_exec(e)
-        } }
+        if asked_apart(program, .Analyze { job: job.clone(), config: config.clone() }, config.timeout_minutes)? is .Analyzed { analysis } { return analysis.clone() }
+        fail Failure { error: AnalyzeError.of(.Other, OTHER_ANSWER) }
+    }
+    fn recheck(job: Job, config: AgentConfig) -> Checkup fails { Failure } {
+        if asked_apart(program, .Recheck { job: job.clone(), config: config.clone() }, config.timeout_minutes)? is .Rechecked { checkup } { return checkup.clone() }
+        fail Failure { error: AnalyzeError.of(.Other, OTHER_ANSWER) }
     }
     fn providers(config: AgentConfig) -> Vec<ProviderStatus> { Analyst.providers(config) }
     fn models(provider: Provider, config: AgentConfig, refresh: bool) -> Vec<ModelInfo> fails { AnalyzeError } { Analyst.models(provider, config, refresh)? }
@@ -236,7 +252,7 @@ pub fn work_apart(paths: Paths, tooling: Tooling, program: str) -> u8 needs { Sy
             provide { Analyst.Live(tooling, tooling.work_dir(), paths.opencode_config_dir(), program) } {
                 scope {
                     let token = std.tasks.scope_token()
-                    let waiting: Option<std.tasks.CancelToken> = if order is .Analyze { .. } { .Some(token) } else { .None }
+                    let waiting: Option<std.tasks.CancelToken> = if order is .Run { .. } { .None } else { .Some(token) }
                     let listening = fork { heed(rest, waiting) }
                     let working = fork { obey(order, paths, tooling, program) }
                     std.tasks.Task.join_ok<()>(move working)
@@ -253,6 +269,10 @@ priv fn obey(order: Order, paths: Paths, tooling: Tooling, program: str) needs {
     match order {
         .Analyze { job, config } => tell(match (try Analyst.analyze(job, config)) {
             .Ok(analysis) => .Analyzed { analysis: analysis.clone() }
+            .Err(failure) => .Failed { failure: failure.clone() }
+        })
+        .Recheck { job, config } => tell(match (try Analyst.recheck(job, config)) {
+            .Ok(checkup) => .Rechecked { checkup: checkup.clone() }
             .Err(failure) => .Failed { failure: failure.clone() }
         })
         .Run { order: run } => {

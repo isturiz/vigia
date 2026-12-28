@@ -299,6 +299,22 @@ pub struct UpgradeAssessment {
     pub recommendation: str
 }
 
+/// That nothing happened since an analysis that could change its verdict, as the AI found
+/// when the verdict expired. Who looked, and with what: the assessment says it of the analysis.
+@derive(Eq, Show, std.Json)
+pub struct Recheck {
+    /// When the analysis was made. From then on `assessed_at` is when it was confirmed.
+    pub analyzed_at: str
+    /// How many in a row since the analysis.
+    pub times: u64
+    @std.Json(omit_empty: true) pub provider: Option<Provider>
+    pub model: str
+    @std.Json(omit_empty: true) pub effort: Option<str>
+    @std.Json(omit_empty: true) pub usage: Option<Usage>
+    /// Where it looked.
+    pub sources: Vec<str>
+}
+
 /// Validated result of one agent analysis of one component version.
 @derive(Eq, Show, std.Json)
 pub struct Assessment {
@@ -317,7 +333,19 @@ pub struct Assessment {
     @std.Json(omit_empty: true) pub effort: Option<str>
     @std.Json(omit_empty: true) pub usage: Option<Usage>
     pub assessed_at: str
+    /// Set when the last thing was not an analysis but the confirmation of one.
+    @std.Json(omit_empty: true) pub recheck: Option<Recheck> = .None
 }
+
+/// The pages behind it: the ones of the analysis and the ones that confirmed it.
+pub fn Assessment.all_sources(a: Assessment) -> Vec<str> {
+    let all = a.sources.clone()
+    if a.recheck is .Some(r) { for url in r.sources { if !all.contains(url) { all.push(url.clone()) } } }
+    all
+}
+
+/// When the analysis itself was made.
+pub fn Assessment.analyzed_at(a: Assessment) -> str { if a.recheck is .Some(r) { r.analyzed_at.clone() } else { a.assessed_at.clone() } }
 
 /// Kind of work the agent does for a component.
 @derive(Copy, Eq, Show, std.Json)
@@ -361,6 +389,8 @@ pub struct RunSummary {
     pub components: u64
     pub planned: u64
     pub analyzed: u64
+    /// The ones among them whose last verdict was confirmed without a new analysis.
+    pub confirmed: u64 = 0
     pub failed: u64
     /// Left for the next run, because what stopped this one would have stopped them all.
     pub postponed: u64 = 0
@@ -373,10 +403,14 @@ pub struct RunSummary {
 }
 
 /// The assessment's author: `opus (high effort) via Claude Code`.
-pub fn Assessment.made_with(a: Assessment) -> str {
-    let words = a.model.clone()
-    if a.effort is .Some(effort) { words.push(" ($effort effort)") }
-    if a.provider is .Some(provider) { words.push(" via ${provider.name()}") }
+pub fn Assessment.made_with(a: Assessment) -> str { author(a.model, a.effort, a.provider) }
+/// Who confirmed it, with what it used.
+pub fn Recheck.made_with(r: Recheck) -> str { "${author(r.model, r.effort, r.provider)}${if r.usage is .Some(u) { ", ${u.brief()}" } else { "" }}" }
+
+priv fn author(model: str, effort: Option<str>, provider: Option<Provider>) -> str {
+    let words = model.clone()
+    if effort is .Some(level) { words.push(" ($level effort)") }
+    if provider is .Some(p) { words.push(" via ${p.name()}") }
     words
 }
 

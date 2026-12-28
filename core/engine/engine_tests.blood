@@ -41,6 +41,7 @@ layer Analyst.Scripted: Analyst needs { System, Halt } {
         let verdict: Verdict = if name.starts_with("watch") { .Watch } else { .Clean }
         Analysis { output: sample_output(job.item.key, verdict), model: .Some("test-model"), usage: .Some(Usage { input: 100, output: 10 }) }
     }
+    fn recheck(_job: Job, _config: AgentConfig) -> Checkup fails { Failure } { fail Failure { error: AnalyzeError.of(.Other, "not scripted") } }
     fn providers(_config: AgentConfig) -> Vec<ProviderStatus> { [ProviderStatus.new(.Claude)] }
     fn models(_provider: Provider, _config: AgentConfig, _refresh: bool) -> Vec<ModelInfo> { [] }
     fn set_api_key(_provider: Provider, _key: Option<Secret>) {}

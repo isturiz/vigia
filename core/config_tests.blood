@@ -38,12 +38,20 @@ test "changing settings keeps comments and leaves defaults out" {
         let config = ConfigFile.load()?
         assert config.settings() == settings && config.watch.len() == 1
 
-        // The effort belongs to the model, so it goes away with the provider.
+        // The effort belongs to the model, and the model of the rechecks to the provider: they
+        // go away with it.
+        settings.agent.quick_model = .Some("haiku")
+        assert ConfigFile.apply(.Settings(settings.clone()))? && text_now().contains("quick_model = \"haiku\"")
+        settings.agent.quick_model = .Some("two words")
+        assert refused(.Settings(settings.clone())).contains("agent.quick_model must be")
+        settings.agent.quick_model = .Some("haiku")
         settings.agent.provider = .Some(.Opencode)
         assert refused(.Settings(settings.clone())).contains("provider/model")
         settings.agent.use_provider(.Opencode, .Some("openai/gpt-6.2-sol"))
         assert ConfigFile.apply(.Settings(settings.clone()))?
-        assert !text_now().contains("effort") && ConfigFile.load()?.agent == settings.agent
+        assert !text_now().contains("effort") && !text_now().contains("quick_model") && ConfigFile.load()?.agent == settings.agent
+        settings.agent.quick_model = .Some("haiku")
+        assert refused(.Settings(settings.clone())).contains("agent.quick_model \"haiku\" must be")
         // Going back to a default writes it, because the file has the key.
         settings.agent.use_provider(.Claude, .None)
         assert ConfigFile.apply(.Settings(settings.clone()))?

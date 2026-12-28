@@ -118,6 +118,8 @@ pub struct PlannedJob {
     pub version: str
     pub tasks: Vec<Task>
     pub reason: str
+    /// Whether a recheck may be enough.
+    pub quick: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -188,6 +190,8 @@ pub enum Event {
         verdict: Verdict
         summary: str
         @std.Json(omit_empty: true) usage: Option<Usage>
+        /// Nothing new since the last one, which stands.
+        confirmed: bool = false
     }
     ComponentFailed {
         run_id: i64

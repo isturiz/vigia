@@ -2,7 +2,7 @@
 ///
 /// A component is due when it was never assessed, when its input changed (version,
 /// installer, available upgrade, open vulnerabilities, coverage or prompt version: the
-/// fingerprint), or when its last verdict expired. Due components are ordered by urgency and
+/// fingerprint), or when its last verdict expired. In that case a quick recheck may do. Due components are ordered by urgency and
 /// capped per run; the rest wait for later runs.
 namespace vigia
 
@@ -114,6 +114,19 @@ pub fn due_reason(
     .None
 }
 
+/// Rechecks in a row, and days since the whole analysis, after which nobody's word that
+/// nothing changed is enough: a page can lie, and what one search misses adds up.
+const MAX_RECHECKS: u64 = 3
+const MAX_RECHECK_DAYS: i64 = 30
+
+/// Whether all that happened to a component that is due is that its verdict expired, and
+/// asking if there is news is enough this time.
+priv fn only_expired(previous: Option<Assessment>, fingerprint: str, now: std.time.Timestamp) -> bool {
+    let .Some(last) = previous else { return false }
+    let times = if last.recheck is .Some(r) { r.times } else { 0 }
+    last.fingerprint == fingerprint && times < MAX_RECHECKS && now.ns - instant(last.analyzed_at()).ns < MAX_RECHECK_DAYS * DAY_NS
+}
+
 /// One analysis to do.
 @derive(Eq, Show, std.Json)
 pub struct Job {
@@ -123,6 +136,8 @@ pub struct Job {
     pub fingerprint: str
     pub reason: str
     pub previous: Option<Assessment>
+    /// Ask first whether there is news since the previous one.
+    pub quick: bool = false
 }
 
 @derive(Eq, Show)
@@ -133,6 +148,8 @@ pub struct PlanOptions {
     pub language: str = "en"
     /// Ignore cached assessments.
     pub force: bool = false
+    /// Whether a verdict that only expired may be rechecked instead of analyzed again.
+    pub quick: bool = false
     pub max: u64
 }
 
@@ -202,7 +219,10 @@ pub fn plan(
         let fingerprint = fingerprint_of(item, tasks, options.language)
         let previous = latest.lookup(item.key)
         let due: Option<str> = if options.force { .Some("forced") } else { due_reason(item, previous, fingerprint, now) }
-        if due is .Some(reason) { jobs.push(Job { item, tasks, fingerprint, reason: reason.clone(), previous }) }
+        if due is .Some(reason) {
+            let quick = options.quick && !options.force && only_expired(previous, fingerprint, now)
+            jobs.push(Job { item, tasks, fingerprint, reason: reason.clone(), previous, quick })
+        }
     }
     jobs.sort_by_key { j => j.urgency() }
     let cap = if options.only.is_empty() { options.max } else { jobs.len() }

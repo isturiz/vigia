@@ -30,6 +30,11 @@ pub layer Analyst.Live(tooling: Tooling, work_dir: str, opencode_dir: str, progr
         ask_model<AgentOutput>(analysis_question(job, config.language), config, tooling, work_dir, opencode_dir, program)?.analysis()
     }
 
+    fn recheck(job: Job, config: AgentConfig) -> Checkup fails { Failure } {
+        let .Some(last) = job.previous else { fail Failure { error: AnalyzeError.of(.Other, "there is no verdict to check") } }
+        ask_model<News>(recheck_question(job, last), config, tooling, work_dir, opencode_dir, program)?.checkup()
+    }
+
     fn providers(config: AgentConfig) -> Vec<ProviderStatus> {
         let (claude, anthropic, opencode) = all { claude_status(config, tooling), anthropic_status(), opencode_status(config, tooling) }
         [claude, anthropic, opencode]
