@@ -125,6 +125,28 @@ priv fn check_line(c: vigia.CheckResult, s: Style) -> str {
     "  $marker ${vigia.one_line(c.check.headline(c.status))}  ${s.dim("(${vigia.one_line(c.observed)})${when(by_ai, " · $BY_AI")}")}\n          ${s.dim(if by_ai { "the AI suggests:" } else { "fix:" })} $how"
 }
 
+/// What went wrong in a run, by kind: to what it happened, what to do and, dimmed, the
+/// error as it came.
+fn problems(run: vigia.RunSummary, s: Style, indent: str) -> str {
+    let out = Out {}
+    for g in run.problem_groups() {
+        let to = std.text.join(g.subjects(), ", ")
+        let left = run.postponed > 0 && g.stopped_all()
+        if g.kind is .Other && to.is_empty() && !left {
+            for p in g.problems { out.line("$indent${s.yellow("!")} ${wrap(p.detail, 100, "$indent  ")}") }
+            continue
+        }
+        out.line("$indent${s.yellow("!")} ${s.bold(g.kind.title())}${when(!to.is_empty(), ": ${wrap(to, 100, "$indent  ")}")}")
+        if left { out.line("$indent  ${vigia.counted(run.postponed, "component")} left for the next run") }
+        if g.advice is .Some(words) { out.line("$indent  $words") }
+        let told: Vec<str> = []
+        for p in g.problems { if !p.detail.is_empty() && !told.contains(p.detail) { told.push(p.detail.clone()) } }
+        for i in 0..std.num.min(told.len(), 3) { out.line("$indent  ${s.dim(wrap(told[i], 100, "$indent  "))}") }
+        if told.len() > 3 { out.line("$indent  ${s.dim("… and ${told.len() - 3} more, in the app or `vigia service logs`")}") }
+    }
+    out.text.clone()
+}
+
 /// What a run was for, when it was not to analyze. Older runs do not say, and all of them
 /// analyzed.
 priv fn partial(run: vigia.RunSummary) -> Option<str> {
@@ -137,7 +159,7 @@ pub fn status(health: vigia.Health, r: vigia.FindingsResponse, all: bool, s: Sty
     let assessed = r.findings.filter { f => f.assessment.is_some() }
     let header: Vec<str> = ["${r.findings.len()} components (${assessed.len()} assessed)"]
     if health.last_run is .Some(run) {
-        header.push("last run #${run.id} ${run.status.label()} ${ago(run.started_at)} (${partial(run) ?? "${run.analyzed} analyzed"}${when(run.failed > 0, ", ${run.failed} failed")})")
+        header.push("last run #${run.id} ${run.status.label()} ${ago(run.started_at)} (${partial(run) ?? "${run.analyzed} analyzed"}${when(run.failed > 0, ", ${run.failed} failed")}${when(run.postponed > 0, ", ${run.postponed} left for the next one")})")
     }
     if health.active_run is .Some(id) { header.push("run #$id in progress") }
     else if health.next_scheduled is .Some(next) { header.push(if age(next) >= 0 { "scheduled run due now" } else { "next run ${local(next)}" }) }
@@ -287,10 +309,13 @@ pub fn event(e: vigia.Event, s: Style) -> Option<str> {
             let cost = if usage is .Some(u) { "\n               ${u.brief()}" } else { "" }
             .Some("  ${verdict(v, s)} ${s.bold(key)}  ${s.dim("AI: ${wrap(summary, 90, "               ")}$cost")}")
         }
-        .ComponentFailed { key, error, .. } => .Some("  ${s.red("failed     ")} $key: ${vigia.one_line(error)}")
+        .ComponentFailed { key, error, problem, .. } => {
+            let what = if problem is .Some(p) { if p.kind is .Other { "" } else { "${p.kind.title()}. " } } else { "" }
+            .Some("  ${s.red("failed     ")} ${s.bold(key)}  $what${s.dim(wrap(error, 90, "               "))}")
+        }
         .RunFinished { summary: r, .. } => {
-            let errors = if r.errors.is_empty() { "" } else { "\n${s.dim(std.text.join(r.errors.map { e => "  ! ${vigia.one_line(e)}" }, "\n"))}" }
-            .Some("${s.bold("Run #${r.id}")} ${r.status.label()} · ${r.analyzed} analyzed, ${r.failed} failed${used(r.usage)}$errors")
+            let errors = problems(r, s, "  ")
+            .Some("${s.bold("Run #${r.id}")} ${r.status.label()} · ${r.analyzed} analyzed, ${r.failed} failed${when(r.postponed > 0, ", ${r.postponed} left for the next run")}${used(r.usage)}${when(!errors.is_empty(), "\n${errors.trim_end()}")}")
         }
         .NoticeCreated(_) => .None
     }
@@ -356,8 +381,8 @@ pub fn runs(all: Vec<vigia.RunSummary>, s: Style) -> str needs { std.sys.Clock }
         }
         let took = if run.finished_at is .Some(end) { "in ${duration((vigia.instant(end).ns - vigia.instant(run.started_at).ns) / 1_000_000_000)}" } else { "" }
         let did = partial(run) ?? "${run.analyzed}/${run.planned} analyzed"
-        out.line("#${pad("${run.id}", 5)} $state${pad(vigia.wire(run.trigger), 9)} ${local(run.started_at)}${s.dim(" ${pad(took, 10)}")} ${s.dim("${run.components} components · $did${when(run.failed > 0, " · ${run.failed} failed")}${used(run.usage)}")}")
-        for i in 0..std.num.min(run.errors.len(), 3) { out.line("       ${s.dim(vigia.one_line(run.errors[i]))}") }
+        out.line("#${pad("${run.id}", 5)} $state${pad(vigia.wire(run.trigger), 9)} ${local(run.started_at)}${s.dim(" ${pad(took, 10)}")} ${s.dim("${run.components} components · $did${when(run.failed > 0, " · ${run.failed} failed")}${when(run.postponed > 0, " · ${run.postponed} left for the next one")}${used(run.usage)}")}")
+        out.text.push(problems(run, s, "       "))
     }
     out.text.clone()
 }

@@ -2,9 +2,9 @@
 /// (`vigia-desktop --scene overview --out overview.png`).
 namespace vigia.desktop
 
-const SCENES: [str; 48] = [
+const SCENES: [str; 49] = [
     "overview", "overview-clear", "welcome", "attention", "watch", "components", "configuration", "watched", "accepting", "running", "resumed", "fix", "confirm-fix"
-    "not-on-disk", "leftover-record", "runs", "ignore-check", "ignore-verdict", "ai-check", "ai-fix", "manipulated", "static-only", "fixed", "fixed-component", "ignored", "ignored-verdict"
+    "not-on-disk", "leftover-record", "runs", "run-no-network", "ignore-check", "ignore-verdict", "ai-check", "ai-fix", "manipulated", "static-only", "fixed", "fixed-component", "ignored", "ignored-verdict"
     "copied", "chat", "all-clear", "filtered", "context-menu", "shortcuts", "offline"
     "settings", "settings-no-provider", "settings-analysis", "settings-custom", "settings-anthropic", "settings-opencode", "settings-models", "settings-effort", "settings-automatic", "settings-runs", "settings-sources", "settings-shortcuts", "settings-about"
     "settings-search", "settings-offline"
@@ -118,6 +118,17 @@ priv fn State.arrange(mut s: State, name: str) {
             s.look_at(.Attention, .Check("record:cask:vm"))
         }
         "runs" => s.look_at(.Runs, .Run(5))
+        "run-no-network" => {
+            let offline = a_run(6, .Schedule, .Partial, 2, 41, [], 12, 0, vigia.Usage {})
+            offline.failed = 0
+            offline.postponed = 12
+            offline.add_problem(vigia.Problem { subject: "npm outdated", kind: .NoNetwork, detail: "request to https://registry.npmjs.org/npm failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org" })
+            offline.add_problem(vigia.Problem { subject: "osv", kind: .NoNetwork, detail: "POST https://api.osv.dev/v1/querybatch: dns" })
+            offline.add_problem(vigia.Problem { subject: "pipx", kind: .BrokenPackages, detail: "`pipx list` says that some of its environments have problems" })
+            offline.add_problem(vigia.Problem { kind: .NoNetwork, provider: .Some(.Claude), detail: "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)" })
+            s.runs[0] = move offline
+            s.look_at(.Runs, .Run(6))
+        }
         "ignore-check" => {
             s.look_at(.Configuration, .Check("builtin:homebrew-analytics"))
             s.begin_ignore("builtin:homebrew-analytics")
@@ -345,9 +356,11 @@ priv fn State.fill(mut s: State) {
             .InstallScripts, .Pass, .ConfigGet { tool: .Npm, key: "ignore-scripts" }, .None)
     ]
     s.data = .Some(vigia.FindingsResponse { findings: move findings, checks: move checks, last_run: .Some(run.clone()) })
+    let some_failed = a_run(5, .Manual, .Partial, 26, 431, [], 3, 2, used())
+    some_failed.add_problem(vigia.Problem { subject: "manual:neovim", kind: .TimedOut, provider: .Some(.Claude), detail: "claude timed out after 900s" })
     s.runs = [
         run
-        a_run(5, .Manual, .Partial, 26, 431, ["manual:neovim: claude timed out after 900s", "sources: bun: No package.json was found"], 3, 2, used())
+        some_failed
         a_run(4, .Manual, .Cancelled, 50, 95, ["cancelled"], 12, 4, vigia.Usage {})
     ]
 }

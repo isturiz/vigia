@@ -73,6 +73,18 @@ test "every check of vigia is told in Spanish" {
     assert missing.is_empty()
 }
 
+/// What went wrong and what to do about it are written in `schema/problem.blood`.
+test "every kind of problem is told in Spanish" {
+    let spanish = Speech.of("es")
+    let providers: Vec<Option<vigia.Provider>> = [.None]
+    for p in vigia.PROVIDERS { providers.push(.Some(p)) }
+    for kind in [vigia.ProblemKind.NoNetwork, .NoAccess, .LimitReached, .NotInstalled, .Unavailable, .TimedOut, .BadAnswer, .BrokenPackages, .Interrupted, .Other] {
+        assert knows(spanish, kind.title())
+        for provider in providers { if (vigia.Problem { kind, provider }).advice() is .Some(words) { assert knows(spanish, words) } }
+    }
+    assert spanish.told("No network: 4 components left for the next run") == "Sin red: 4 componentes quedan para la próxima ejecución"
+}
+
 test "messages keep names and count in plural" {
     let en = Speech.of("en")
     assert en.n("CVEs", 1) == "1 CVE" && en.n("CVEs", 2) == "2 CVEs" && en.n("need attention", 1) == "1 needs attention" && en.n("need attention", 7) == "7 need attention"

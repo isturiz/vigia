@@ -55,6 +55,14 @@ test "events drive the run in progress" {
     assert s.run.is_none() && said(s) == "Run #9 partial: 1 analyzed, 1 failed."
 }
 
+test "a run that stopped says why first" {
+    let s = made("attention")
+    let summary = vigia.RunSummary { id: 9, trigger: .Manual, status: .Partial, started_at: SCENE_NOW, finished_at: .None, components: 6, planned: 5, analyzed: 1, failed: 0, postponed: 4 }
+    summary.add_problem(vigia.Problem { kind: .NoAccess, provider: .Some(.Claude), detail: "Claude Code is not signed in" })
+    s.apply(.Event(.RunFinished { run_id: 9, status: .Partial, summary }))
+    assert said(s) == "No session or key that works: 4 components left for the next run. Run #9 partial: 1 analyzed." && (if s.banner is .Some(b) { b.tone is .Error } else { false })
+}
+
 test "upgraded components leave attention until they are checked again" {
     let s = made("attention")
     assert attends(s, "cask:electron")

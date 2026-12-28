@@ -2,7 +2,7 @@
 /// A note in brackets tells apart two messages that English writes with the same words.
 namespace vigia.desktop
 
-const ES: [(str, str); 616] = [
+const ES: [(str, str); 646] = [
     (" or ", " o ")
     (" · {count} could not be read", " · {count} no se han podido leer")
     (" · {count} failed", " · {count} con error")
@@ -619,4 +619,34 @@ const ES: [(str, str); 616] = [
     ("The AI says: {what}", "Según la IA: {what}")
     ("The AI wrote this after reading pages anyone can write. vigia did not check it.", "La IA lo ha escrito tras leer páginas que cualquiera puede escribir. vigia no lo ha comprobado.")
     ("Written by the AI", "Escrito por la IA")
+    ("Analyze it again. If it happens again, choose another model.", "Vuelve a analizarlo. Si se repite, elige otro modelo.")
+    ("Connect the account of the model with `opencode auth login`.", "Conecta la cuenta del modelo con `opencode auth login`.")
+    ("Install Claude Code, or choose another provider.", "Instala Claude Code o elige otro proveedor.")
+    ("Install OpenCode, or choose another provider.", "Instala OpenCode o elige otro proveedor.")
+    ("Interrupted", "Interrumpida")
+    ("It failed", "Ha fallado")
+    ("It is down or busy", "No responde o está saturado")
+    ("It took too long", "Ha tardado demasiado")
+    ("Left for later", "Para la próxima")
+    ("Limit reached", "Límite agotado")
+    ("Look at the connection and start another run.", "Revisa la conexión e inicia otra ejecución.")
+    ("Look at the limits and the credit of your account in the Claude Console, or choose another model.", "Revisa los límites y el saldo de tu cuenta en la Claude Console, o elige otro modelo.")
+    ("Look at the limits of the account the model uses, or choose another model.", "Revisa los límites de la cuenta que usa el modelo, o elige otro modelo.")
+    ("No network", "Sin red")
+    ("No session or key that works", "Sin sesión o clave que funcione")
+    ("Not installed", "No está instalado")
+    ("Raise the time limit in Settings, or lower the effort.", "Sube el tiempo límite en Ajustes o baja el esfuerzo.")
+    ("Run `claude` and log in. If you already are, look at whether your plan is active.", "Ejecuta `claude` e inicia sesión. Si ya la tienes, comprueba que tu plan está activo.")
+    ("Save a key that works in Settings, or with `vigia api-key set`.", "Guarda en Ajustes una clave que funcione, o con `vigia api-key set`.")
+    ("Some environments are broken", "Hay entornos rotos")
+    ("Start another run later.", "Inicia otra ejecución más tarde.")
+    ("Start another run. If it happens again, run it by hand to see why.", "Inicia otra ejecución. Si se repite, ejecútalo a mano para ver por qué.")
+    ("Start another run: what was analyzed stays.", "Inicia otra ejecución: lo ya analizado se conserva.")
+    ("The answer was of no use", "La respuesta no sirve")
+    ("Wait until your plan's limit resets, or choose another model or provider.", "Espera a que se renueve el límite de tu plan, o elige otro modelo o proveedor.")
+    ("components left.one", "{count} componente queda para la próxima ejecución")
+    ("components left.other", "{count} componentes quedan para la próxima ejecución")
+    ("vigia cannot see what is in them. `pipx list` says which ones, and `pipx reinstall-all` repairs them.", "vigia no puede ver qué hay dentro. `pipx list` dice cuáles son y `pipx reinstall-all` los repara.")
+    ("{kind}: {count} component left for the next run", "{kind}: {count} componente queda para la próxima ejecución")
+    ("{kind}: {count} components left for the next run", "{kind}: {count} componentes quedan para la próxima ejecución")
 ]

@@ -31,7 +31,7 @@ fn passage(s: State, mut v: ui.View<Msg>, key: str, t: Type, words: str, w: f32)
 /// Running text; what is between backticks is set as code.
 fn prose(s: State, mut v: ui.View<Msg>, key: str, words: str, w: f32) { flowed(s, mut v, key, .Ui, words, s.theme.text, w, 0, true, true) }
 
-priv fn flowed(s: State, mut v: ui.View<Msg>, key: str, t: Type, words: str, color: u32, w: f32, most: u16, code: bool, marks: bool) {
+fn flowed(s: State, mut v: ui.View<Msg>, key: str, t: Type, words: str, color: u32, w: f32, most: u16, code: bool, marks: bool) {
     let lines = s.metrics.lines(t, words, w, most, code)
     let plain = ink(mut v, t, color)
     let mono = ink(mut v, .Mono, color)

@@ -523,20 +523,41 @@ priv fn run_page(s: State, mut v: ui.View<Msg>, r: vigia.RunSummary, w: f32) {
         facts.push((s.t("Due"), "${r.planned}"))
         facts.push((s.t("Analyzed"), "${r.analyzed}"))
         facts.push((s.t("Failed"), "${r.failed}"))
+        if r.postponed > 0 { facts.push((s.t("Left for later"), "${r.postponed}")) }
     }
     card(s, mut v, "facts") { mut v =>
         for i in 0..facts.len() { fact(s, mut v, i, facts[i].0, facts[i].1, w) }
         if !r.usage.is_empty() { used_fact(s, mut v, facts.len(), r.usage, w) }
     }
-    if r.errors.is_empty() { return }
+    let groups = r.problem_groups()
+    if groups.is_empty() { return }
     part(s, mut v, "problems", s.t("Problems"), .None) { mut v =>
         card(s, mut v, "card") { mut v =>
-            for i in 0..r.errors.len() {
+            for i in 0..groups.len() {
                 if i > 0 { rule(s, mut v, "rule$i") }
-                v.row_at("problem", i, ui.Box { pad: ui.Insets.xy(12.0, 8.0) }) { mut v => passage(s, mut v, "words", .Mono, r.errors[i], w - 24.0) }
+                v.col_at("problem", i, ui.Box { gap: 4.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v => problem_group(s, mut v, groups[i], r.postponed, w - 24.0) }
             }
         }
     }
+}
+
+/// What it happened to, by the names the user knows.
+fn State.problem_names(s: State, g: vigia.ProblemGroup) -> str { std.text.join(g.subjects().map { subject => s.name_of(subject) }, ", ") }
+
+/// A kind of problem: what happened and to what, what to do and the errors as they came.
+priv fn problem_group(s: State, mut v: ui.View<Msg>, g: vigia.ProblemGroup, postponed: u64, w: f32) {
+    let names = s.problem_names(g)
+    let left = postponed > 0 && g.stopped_all()
+    // Without a kind there is nothing to say that the error does not say.
+    if !(g.kind is .Other) || names != "" || left {
+        paragraph(s, mut v, "what", .UiStrong, s.t(g.kind.title()), s.theme.text, w)
+        if names != "" { passage(s, mut v, "names", .Ui, names, w) }
+        if left { passage(s, mut v, "left", .Ui, s.n("components left", postponed), w) }
+    }
+    if g.advice is .Some(words) { prose(s, mut v, "advice", s.t(words), w) }
+    let told: Vec<str> = []
+    for p in g.problems { if p.detail != "" && !told.contains(p.detail) { told.push(p.detail.clone()) } }
+    for i in 0..told.len() { v.col_ix(i, ui.Box {}) { mut v => flowed(s, mut v, "detail", .Mono, told[i], s.theme.muted, w, 0, false, true) } }
 }
 
 // --- Checks ----------------------------------------------------------------------------------

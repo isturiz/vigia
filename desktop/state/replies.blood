@@ -212,7 +212,7 @@ priv fn State.event(mut s: State, event: vigia.Event) {
             s.run = .None
             s.cancelling = false
             let said = s.finished(summary)
-            s.notify(said, if summary.status is .Failed || summary.failed > 0 { .Error } else { .Info })
+            s.notify(said, if summary.status is .Failed || summary.failed > 0 || summary.postponed > 0 { .Error } else { .Info })
             s.refresh()
         }
         .NoticeCreated { notice } => {
@@ -241,9 +241,14 @@ priv fn State.finished(s: State, r: vigia.RunSummary) -> str {
     match r.status {
         .Cancelled => s.f("Run #{id} stopped: {count} analyzed before it was canceled{failed}.", [("id", "${r.id}"), ("count", "${r.analyzed}"), ("failed", failed)])
         .Failed => s.f("Run #{id} failed: {why}", [("id", "${r.id}"), ("why", if r.errors.is_empty() { s.t("see Runs") } else { r.errors[r.errors.len() - 1].clone() })])
-        _ => s.f("Run #{id} {status}: {count} analyzed{failed}{used}.", [
-            ("id", "${r.id}"), ("status", s.t(r.status.label())), ("count", "${r.analyzed}"), ("failed", failed)
-            ("used", if r.usage.is_empty() { "" } else { ", ${r.usage.brief()}" })
-        ])
+        _ => {
+            let words = s.f("Run #{id} {status}: {count} analyzed{failed}{used}.", [
+                ("id", "${r.id}"), ("status", s.t(r.status.label())), ("count", "${r.analyzed}"), ("failed", failed)
+                ("used", if r.usage.is_empty() { "" } else { ", ${r.usage.brief()}" })
+            ])
+            // What stopped it matters more than what it did.
+            for g in r.problem_groups() { if r.postponed > 0 && g.stopped_all() { return "${s.t(g.kind.title())}: ${s.n("components left", r.postponed)}. $words" } }
+            words
+        }
     }
 }

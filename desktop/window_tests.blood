@@ -536,6 +536,11 @@ test "a command of the AI is told apart, whatever it calls it" {
     assert s.notice_body(vigia.Notice { id: 1, run_id: 1, created_at: SCENE_NOW, items: [item] }) == .Some("The AI says: Everything is fine")
 }
 
+test "a run says what went wrong, to what and what to do" {
+    let texts = stage("run-no-network").texts()
+    for words in ["No network", "npm outdated, osv", "12 components left", "Look at the connection", "ENOTFOUND", "reinstall-all", "Left for later"] { assert texts.find_index({ t => t.contains(words) }).is_some() }
+}
+
 test "the actions of a row do what they say" {
     let x = stage("context-menu")
     // The first that can be taken, with the keyboard.

@@ -108,6 +108,11 @@ setting by itself.
 5. **Check.** Settings are read on your Mac, by vigia. The agent proposes what to look at and
    never sees the values.
 
+When something fails, the run says what it was, to what it happened and what to do, with the
+error as it came underneath. If it would happen to every component (no network, no session or
+key, no plan or credit left), the run confirms it with a second one, stops asking and leaves
+the rest for the next run. What a source cannot say this time stays as it was the last time.
+
 A fix proposed by the agent can only give a known package manager setting its safe value, or
 flip a switch that sends less of you away or keeps something up to date. It cannot touch
 registries, certificates, proxies, credentials, git, macOS's own settings or variables such

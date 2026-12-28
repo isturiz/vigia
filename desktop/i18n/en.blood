@@ -1,10 +1,12 @@
 /// What English cannot take from the key of a message: plurals.
 namespace vigia.desktop
 
-const EN: [(str, str); 19] = [
+const EN: [(str, str); 21] = [
     ("CVEs.one", "{count} CVE")
     ("CVEs.other", "{count} CVEs")
     ("components analyzed.one", "{count} component analyzed.")
+    ("components left.one", "{count} component left for the next run")
+    ("components left.other", "{count} components left for the next run")
     ("components analyzed.other", "{count} components analyzed.")
     ("components.one", "{count} component")
     ("components.other", "{count} components")
