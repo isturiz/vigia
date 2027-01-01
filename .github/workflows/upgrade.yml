@@ -1,0 +1,198 @@
+# Looks for a new version of Blood every day and opens a pull request that moves the code to it. It's
+# merged when the tests pass and there's nothing to review: only the version changes.
+# To skip a version, close its pull request.
+name: upgrade
+on:
+  schedule:
+    - cron: "52 7 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: upgrade
+
+jobs:
+  look:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.look.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for a new version
+        id: look
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          old=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
+          # What `blood update` reads.
+          new=$(curl -fsSL https://anoma.ly/release/blood/cli/stable.json | jq -er .release.version)
+          [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $new"; exit 1; }
+          if [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$old" ]; then
+              echo "::notice::Blood $old is the latest"
+              exit
+          fi
+          # Only the workflow's own, as anyone may name a branch like that in a fork.
+          pr=$(gh pr list --state all --author app/github-actions --head "blood-$new" --json url --jq '.[].url')
+          if [ -n "$pr" ]; then
+              echo "::notice::Blood $new already has a pull request: $pr"
+              exit
+          fi
+          echo "version=$new" >> "$GITHUB_OUTPUT"
+
+  # Runs a compiler that nobody has looked at yet, so it may only read. On macOS, as the app is only for it.
+  migrate:
+    needs: look
+    if: needs.look.outputs.version
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        with:
+          version: ${{ needs.look.outputs.version }}
+          cache: false
+      - name: Migrate the code
+        shell: bash
+        env:
+          VERSION: ${{ needs.look.outputs.version }}
+        run: |
+          out="$RUNNER_TEMP/upgrade"
+          mkdir "$out"
+          # Blood's own packages are locked to its version, and `blood rewrite` refuses a lock of another one.
+          blood pkg update 2>&1 | tee "$out/report" || echo "::warning::blood pkg update failed"
+          # What it can't migrate is left to whoever reviews the pull request.
+          blood rewrite --to "$VERSION" --json > "$out/plan.json" || true
+          blood rewrite --to "$VERSION" --apply --allow-dirty 2>&1 | tee -a "$out/report" || echo "::warning::blood rewrite failed"
+          # It leaves the version as it was when it can't finish, and `blood toolchain use` needs a manifest
+          # that the new version understands.
+          perl -pi -e 's/(toolchain: )".*"/$1"$ENV{VERSION}"/' workspace.blood
+          git add --all
+          git diff --cached --binary > "$out/patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upgrade
+          path: ${{ runner.temp }}/upgrade
+          if-no-files-found: error
+
+  propose:
+    needs: [look, migrate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    outputs:
+      commit: ${{ steps.open.outputs.commit }}
+      pr: ${{ steps.open.outputs.pr }}
+      review: ${{ steps.open.outputs.review }}
+      tests: ${{ steps.open.outputs.tests }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.look.outputs.version }}
+      BRANCH: blood-${{ needs.look.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: upgrade
+          path: ${{ runner.temp }}/upgrade
+      - name: Open the pull request
+        id: open
+        shell: bash
+        run: |
+          title="build: upgrade Blood to $VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --create "$BRANCH"
+          git apply --index "$RUNNER_TEMP/upgrade/patch"
+          git commit --message "$title"
+          # A branch without a pull request is what an earlier run left when it failed.
+          git push --force origin "$BRANCH"
+
+          # The tests of a pull request that a workflow opens wait for someone to approve them. These
+          # don't, but the pull request doesn't show them.
+          tests=$(gh workflow run ci.yml --ref "$BRANCH")
+
+          # The plan is the word of a compiler that nobody has looked at, so the change is looked at too.
+          # Every package of the lock is Blood's own, and has to name the commit that GitHub has for the
+          # release. Their hashes are left out: the tests check them when they fetch the packages. Another
+          # package, or something else that one is allowed to do, is more than the version.
+          review=
+          release=$(gh api "repos/anomalyco/blood/commits/v$VERSION" --jq .sha)
+          {
+              git show HEAD^:workspace.blood | sed "s/toolchain: \".*\"/toolchain: \"$VERSION\"/"
+              git show HEAD^:package.lock | sed "s|ref: \".*\"|ref: \"refs/tags/v$VERSION\"|; s/commit: \".*\"/commit: \"$release\"/; /hash: /d"
+          } > "$RUNNER_TEMP/expected"
+          if ! jq -e '.ok and .to == env.VERSION and (.notes + .blocked | length) == 0' "$RUNNER_TEMP/upgrade/plan.json" > /dev/null; then
+              review="\`blood rewrite\` left something to do by hand."
+          elif [ "$(git diff --name-only HEAD^ | xargs)" != "package.lock workspace.blood" ] ||
+              ! { cat workspace.blood; sed "/hash: /d" package.lock; } | cmp -s "$RUNNER_TEMP/expected" -; then
+              review="It changes more than the version."
+          fi
+
+          releases=https://github.com/anomalyco/blood/releases
+          {
+              echo "${review:-It will be merged if [the tests]($tests) pass.}"
+              echo
+              echo "[Tests]($tests), [what's new]($releases/tag/v$VERSION) and [how to upgrade]($releases/download/v$VERSION/UPGRADE.md)."
+              echo
+              echo "What \`blood pkg update\` and \`blood rewrite\` said:"
+              echo
+              # Indented, so that nothing in it is markup. A description has a limit of 65,536 characters.
+              head -c 50000 "$RUNNER_TEMP/upgrade/report" | sed 's/^/    /'
+          } > "$RUNNER_TEMP/body.md"
+          url=$(gh pr create --base "$GITHUB_REF_NAME" --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md")
+          echo "::notice::$url"
+          {
+              echo "commit=$(git rev-parse HEAD)"
+              echo "pr=$url"
+              echo "review=$review"
+              echo "tests=${tests##*/}"
+          } >> "$GITHUB_OUTPUT"
+
+          gh pr list --author app/github-actions --json number,headRefName \
+              --jq '.[] | select((.headRefName | startswith("blood-")) and .headRefName != env.BRANCH) | .number' |
+              while read -r pr; do gh pr close "$pr" --comment "Superseded by $url"; done
+
+  # What a workflow merges doesn't start the tests of the branch, so it has to be exactly what they tested.
+  merge:
+    needs: propose
+    if: "!needs.propose.outputs.review"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      COMMIT: ${{ needs.propose.outputs.commit }}
+      PR: ${{ needs.propose.outputs.pr }}
+      TESTS: ${{ needs.propose.outputs.tests }}
+    steps:
+      - name: Merge the pull request if the tests pass
+        shell: bash
+        run: |
+          leave() {
+              gh pr comment "$PR" --body "Not merged: $1"
+              echo "::error::Not merged: $1"
+              exit 1
+          }
+          until [ "$(gh run view "$TESTS" --json status --jq .status)" = completed ]; do sleep 30; done
+          [ "$(gh run view "$TESTS" --json conclusion --jq .conclusion)" = success ] || leave "the tests didn't pass."
+          [ "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA" ] ||
+              leave "\`$GITHUB_REF_NAME\` has changed since the tests started."
+          gh pr merge "$PR" --repo "$GH_REPO" --rebase --match-head-commit "$COMMIT" --delete-branch
