@@ -15,7 +15,7 @@ pub fn sample_result(id: str, status: CheckStatus, at: str) -> CheckResult {
 }
 
 test "the inventory is replaced and history stays" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         store_migrate()?
         store_migrate()?
         store_sync_inventory([sample_item("brew:a", "1"), sample_item("brew:b", "1")], T1)?
@@ -31,7 +31,7 @@ test "the inventory is replaced and history stays" {
 }
 
 test "checks remember since when they fail and who fixed them" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         store_migrate()?
         assert store_save_check_results([sample_result("x", .Fail, T1), sample_result("y", .Pass, T1)])?.len() == 1
         // Still failing: not news.
@@ -46,7 +46,7 @@ test "checks remember since when they fail and who fixed them" {
 }
 
 test "runs, their bounds and the ones that were cut short" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         store_migrate()?
         let first = store_create_run(.Schedule, T1)?
         let second = store_create_run(.Manual, T2)?
@@ -62,7 +62,7 @@ test "runs, their bounds and the ones that were cut short" {
 }
 
 test "a notice is claimed once" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         store_migrate()?
         let item = NoticeItem { kind: "verdict", subject: "brew:a 1", message: "watch: it" }
         let _ = store_create_notice(1, [item.clone()], T1)?
@@ -82,7 +82,7 @@ priv fn old_check(id: str, title: str, problem: str) needs { sql.Db } fails { sq
 }
 
 test "the migration finds checks fixed before it" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         migrate_with([MIGRATIONS[0].clone()])?
         old_check("by-title", "A is off", "A is on")?
         old_check("by-problem", "B is off", "B is on")?
@@ -103,7 +103,7 @@ test "the migration finds checks fixed before it" {
 }
 
 test "a database from another version is left alone" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         store_migrate()?
         let _ = sql.exec("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (4, 'later', TRUE, x'00', 0)", [])?
         let refusal = if (try store_migrate()) is .Err(StoreError { message }) { message.clone() } else { "" }

@@ -36,7 +36,7 @@ pub fn dispatch(command: Command) needs { std.sys.Host, std.tasks.Tasks, std.os.
 }
 
 /// The commands that only talk to the server.
-priv fn ask(command: Command, client: vigia.Client, s: Style) needs { std.sys.Host } fails { Failed, vigia.ClientError, std.sys.IoError } {
+priv fn ask(command: Command, client: vigia.Client, s: Style) needs { std.sys.Host, std.os.Libc } fails { Failed, vigia.ClientError, std.sys.IoError } {
     match command {
         .Run { only, force, dry_run, max, detach } =>
             run(client, vigia.RunRequest { only: only.clone(), force, dry_run, max: max.clone() }, detach, s)?
@@ -96,7 +96,7 @@ pub fn apart() -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails 
     let .Some(paths) = vigia.Paths.from_env() else { fail failed("HOME is not set") }
     let tooling = vigia.Tooling.detect(paths.home)
     let program = self_program()?
-    provide { std.Log.Null, log.Stderr(log.Stderr.Config { min_level: log_level() }), http.DnsLookup } { vigia.work_apart(paths, tooling, program) }
+    provide { std.Log.Null, log.Stderr(log.Stderr.Config { min_level: log_level() }), http.DnsLookup, tls.Unaudited } { vigia.work_apart(paths, tooling, program) }
 }
 
 /// Runs the service in the foreground.
@@ -107,7 +107,7 @@ priv fn serve(paths: vigia.Paths, scheduler: bool) needs { std.sys.Host, std.tas
     // Before any thread, so that all of them leave the signals to the watcher.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { signals.close() ?? () }
-    provide { std.Log.Null, log.Stderr(log.Stderr.Config { min_level: level }), http.DnsLookup, vigia.Zone.Local } {
+    provide { std.Log.Null, log.Stderr(log.Stderr.Config { min_level: level }), http.DnsLookup, tls.Unaudited, vigia.Zone.Local } {
         try { vigia.serve(paths, tooling, program, vigia.ServerOptions { scheduler }, signals)? } catch { vigia.ServeError { message } => fail failed(message) }
     }
 }
@@ -225,7 +225,7 @@ priv fn read_all() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 /// A line typed in the terminal without showing it.
-priv fn read_hidden(prompt: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Failed, std.sys.IoError } {
+priv fn read_hidden(prompt: str) -> str needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { Failed, std.sys.IoError } {
     say(prompt)?
     let input = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move input) }
@@ -251,7 +251,7 @@ priv fn read_hidden(prompt: str) -> str needs { std.sys.Stdio, std.sys.Tty } fai
     std.text.from_utf8_lossy(typed)
 }
 
-priv fn api_key(client: vigia.Client, action: ApiKeyAction, s: Style) needs { std.sys.Host } fails { Failed, vigia.ClientError, std.sys.IoError } {
+priv fn api_key(client: vigia.Client, action: ApiKeyAction, s: Style) needs { std.sys.Host, std.os.Libc } fails { Failed, vigia.ClientError, std.sys.IoError } {
     match action {
         .Set => {
             let key = if std.sys.Stdio.is_tty(0) {
