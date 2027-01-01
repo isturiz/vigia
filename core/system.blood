@@ -6,7 +6,7 @@ namespace vigia
 pub bundle System = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks }
 
 /// What reaching other machines takes, on top of [[vigia.System]].
-pub bundle Network = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, http.DnsLookup }
+pub bundle Network = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Unaudited }
 
 /// Commands that clean up after something else, once whoever needed it is gone. Nobody
 /// waits for them.

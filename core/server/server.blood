@@ -113,7 +113,7 @@ priv fn chore_worker() needs { System, std.Log, Chores, Runs } {
 }
 
 /// Looks at the schedule now and then.
-priv fn scheduler(options: ServerOptions, db: str) needs { std.sys.Fs, std.sys.Clock, std.Log, ConfigFile, Runs, Zone } {
+priv fn scheduler(options: ServerOptions, db: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, ConfigFile, Runs, Zone } {
     if Runs.wait_closing(options.first_tick) { return }
     loop {
         let started = try {

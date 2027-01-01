@@ -59,7 +59,7 @@ priv fn close_flag(move flag: std.sync.WaitFlag) { flag.close() }
 
 priv fn State.window_spec(s: State, w: f32, h: f32) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size.new(w, h), min: .Some(ui.app.Size.new(980.0, 600.0)), toolbar: .Unified { sidebar_w: 0.0 } }
+        kind: .Standard { initial_size: ui.Size.new(w, h), min: .Some(ui.Size.new(980.0, 600.0)), toolbar: .Unified { sidebar_w: 0.0 } }
         theme: if s.theme.dark { .Dark } else { .Light }, capacity: 4096
     }
 }
